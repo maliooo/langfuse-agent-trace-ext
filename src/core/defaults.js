@@ -6,9 +6,24 @@
  */
 
 export const STORAGE_KEY = 'lf_agent_trace_ext_config_v1';
+export const PRICING_STORAGE_KEY = 'lf_agent_trace_ext_pricing_v1';
 export const UPDATE_META_KEY = 'lf_agent_trace_ext_update_meta_v1';
 export const LOCAL_CONFIG_FILENAME = 'config.local.json';
+export const LOCAL_PRICING_FILENAME = 'pricing.local.json';
 export const DEFAULT_GITHUB_REPO = 'maliooo/langfuse-agent-trace-ext';
+
+export const DEFAULT_PRICING = {
+  version: 1,
+  currency: 'CNY',
+  symbol: '¥',
+  usdToCny: 6.71,
+  unit: 'per_1k',
+  models: [],
+};
+
+export function cloneDefaultPricing() {
+  return JSON.parse(JSON.stringify(DEFAULT_PRICING));
+}
 
 export const DEFAULT_CONFIG = {
   version: 1,

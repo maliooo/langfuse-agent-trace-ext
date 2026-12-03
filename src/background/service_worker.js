@@ -1,7 +1,9 @@
-import { cloneDefaultConfig } from '../core/defaults.js';
+import { cloneDefaultConfig, cloneDefaultPricing } from '../core/defaults.js';
 import {
   loadConfig,
   saveConfig,
+  loadPricing,
+  savePricing,
   loadUpdateMeta,
   saveUpdateMeta,
   getActiveEnv,
@@ -12,7 +14,9 @@ import {
   isConfigPopulated,
   parseConfigJsonText,
   tryLoadLocalConfigFile,
+  tryLoadLocalPricingFile,
 } from '../core/storage.js';
+import { isPricingPopulated, parsePricingJsonText } from '../core/pricing.js';
 import {
   testProjectConnection,
   fetchSessionRootTraces,
@@ -139,8 +143,8 @@ async function syncDynamicContentScripts(config) {
 }
 
 async function bootstrapConfigAndScripts() {
-  const cfg = await loadConfig();
-  await saveConfig(cfg);
+  const [cfg, pricing] = await Promise.all([loadConfig(), loadPricing()]);
+  await Promise.all([saveConfig(cfg), savePricing(pricing)]);
   await syncDynamicContentScripts(cfg);
 }
 
@@ -546,6 +550,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const reset = await saveConfig(cloneDefaultConfig());
         await syncDynamicContentScripts(reset);
         return { ...reset, _configured: false };
+      }
+
+      case 'GET_PRICING': {
+        const pricing = await loadPricing();
+        return { ...pricing, _populated: isPricingPopulated(pricing) };
+      }
+
+      case 'SAVE_PRICING': {
+        const saved = await savePricing(message.pricing);
+        return { ...saved, _populated: isPricingPopulated(saved) };
+      }
+
+      case 'IMPORT_PRICING_JSON': {
+        const parsed = parsePricingJsonText(message.jsonText);
+        const saved = await savePricing(parsed);
+        return { ...saved, _populated: isPricingPopulated(saved) };
+      }
+
+      case 'LOAD_LOCAL_PRICING': {
+        const localPricing = await tryLoadLocalPricingFile();
+        if (!localPricing) {
+          throw new Error('扩展根目录未找到有效的 pricing.local.json 文件，请先创建或改用上传/粘贴计费 JSON 导入');
+        }
+        const saved = await savePricing(localPricing);
+        return { ...saved, _populated: isPricingPopulated(saved) };
+      }
+
+      case 'RESET_PRICING': {
+        const reset = await savePricing(cloneDefaultPricing());
+        return { ...reset, _populated: false };
       }
 
       case 'CHECK_GITHUB_UPDATE': {

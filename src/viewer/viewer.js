@@ -2,6 +2,7 @@ import { renderMarkdown, escapeHtml } from '../core/markdown.js';
 import { formatDuration, formatNumber, splitGenerationInput, extractTextFromContent, VERIFIER_STAGE2_LABELS } from '../core/trace_parser.js';
 import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
 import { exportConversationToMarkdown, exportConversationToHtml } from '../core/exporter.js';
+import { calculateGenerationCost, calculateConversationsCost, formatCost, isPricingPopulated } from '../core/pricing.js';
 
 const state = {
   mode: 'tab', // 'tab' | 'sidepanel' | 'drawer'
@@ -9,6 +10,7 @@ const state = {
   projectId: '',
   project: null,
   chatSites: [],
+  pricing: null,
   sessionId: '',
   selectedTurnId: '',
   selectedTraceId: '',
@@ -480,6 +482,20 @@ function renderHeaderAndMetrics() {
   const sumParts = llmLat + execLat + otherToolLat + overheadLat;
   const denom = Math.max(sumParts, totalLat, 0.001);
   const parallelOverlap = llmLat + execLat + otherToolLat > totalLat * 1.05;
+  const costSummary = calculateConversationsCost(convs, state.pricing);
+
+  let costChipHtml = '';
+  if (costSummary.hasCost) {
+    const savedHint = costSummary.savedByCache >= 0.0005
+      ? ` · 缓存省 ${escapeHtml(formatCost(costSummary.savedByCache, costSummary.symbol))}`
+      : '';
+    const warnTag = costSummary.unmatchedModels.length > 0
+      ? ' · 含未匹配模型'
+      : (costSummary.usedDefaultFallback ? ' · 含兜底价' : '');
+    costChipHtml = `<button type="button" class="metric-chip cost" id="btn-cost-breakdown" title="点击查看按模型与分项的费用明细">💰 费用 <strong>${escapeHtml(formatCost(costSummary.totalCost, costSummary.symbol))}</strong>${savedHint}${warnTag}</button>`;
+  } else {
+    costChipHtml = `<button type="button" class="metric-chip cost-muted" id="btn-cost-breakdown" title="点击导入 pricing.local.json 即可实时核算人民币/美元费用">💰 费用 <strong>未配置单价</strong></button>`;
+  }
 
   const allMedia = getAllActiveMedia();
   if (allMedia.length > 0) {
@@ -499,6 +515,7 @@ function renderHeaderAndMetrics() {
       <span class="metric-chip">🔧 工具 <strong>${tools}</strong> 次</span>
       <span class="metric-chip">🧹 已折叠噪音 <strong>${noise}</strong> 个</span>
       <span class="metric-chip">📊 Tokens <strong>${formatNumber(tok.total)}</strong> (Cache <strong>${cachePct}%</strong>${tok.reasoning ? ` · 思考 ${formatNumber(tok.reasoning)}` : ''})</span>
+      ${costChipHtml}
       ${errors > 0 ? `<span class="metric-chip err" id="btn-jump-err">❌ <strong>${errors}</strong> 个报错 (点击筛选)</span>` : `<span class="metric-chip ok">✅ 无工具报错</span>`}
     </div>
     <div class="waterfall-wrap">
@@ -517,6 +534,10 @@ function renderHeaderAndMetrics() {
       </div>
     </div>
   `;
+
+  document.getElementById('btn-cost-breakdown')?.addEventListener('click', () => {
+    openCostBreakdownInspector(costSummary);
+  });
 
   document.getElementById('btn-jump-err')?.addEventListener('click', () => {
     state.onlyIssues = !state.onlyIssues;
@@ -694,8 +715,30 @@ function renderStepCard(step, conv, prefix = '') {
   const stepDomId = prefix ? `step-${prefix}-${step.stepIndex}` : `step-${conv.traceId}-${step.stepIndex}`;
 
   const tokStr = g
-    ? `in ${formatNumber(g.usage.input)}${g.usage.cacheRead ? ` + cache ${formatNumber(g.usage.cacheRead)}` : ''} → out ${formatNumber(g.usage.output)}${g.usage.reasoning ? ` (think ${formatNumber(g.usage.reasoning)})` : ''}`
+    ? `in ${formatNumber(g.usage.input)}${g.usage.cacheRead ? ` + cache ${formatNumber(g.usage.cacheRead)}` : ''}${g.usage.cacheWrite ? ` + cw ${formatNumber(g.usage.cacheWrite)}` : ''} → out ${formatNumber(g.usage.output)}${g.usage.reasoning ? ` (think ${formatNumber(g.usage.reasoning)})` : ''}`
     : '';
+  const stepCost = g ? calculateGenerationCost(g, state.pricing) : null;
+  let stepCostHtml = '';
+  if (stepCost?.hasCost) {
+    const sym = stepCost.symbol;
+    const tipParts = [];
+    if (stepCost.source === 'local_pricing') {
+      const b = stepCost.breakdown;
+      if (b.input > 0) tipParts.push(`输入 ${formatCost(b.input, sym)}`);
+      if (b.cacheRead > 0) tipParts.push(`缓存读 ${formatCost(b.cacheRead, sym)}`);
+      if (b.cacheWrite > 0) tipParts.push(`缓存写 ${formatCost(b.cacheWrite, sym)}`);
+      if (b.output > 0) tipParts.push(`输出 ${formatCost(b.output, sym)}`);
+      if (b.reasoning > 0) tipParts.push(`思考 ${formatCost(b.reasoning, sym)}`);
+      if (stepCost.savedByCache >= 0.0001) tipParts.push(`缓存省 ${formatCost(stepCost.savedByCache, sym)}`);
+      const ruleTag = stepCost.rule
+        ? `${stepCost.rule.provider ? `${stepCost.rule.provider}/` : ''}${stepCost.rule.model}`
+        : '';
+      if (ruleTag) tipParts.push(`规则: ${ruleTag} (${stepCost.matchedBy})`);
+    } else {
+      tipParts.push('来源: Langfuse 原生费用');
+    }
+    stepCostHtml = `<span class="cost-badge${stepCost.matchedBy === 'default' ? ' is-fallback' : ''}" title="${escapeHtml(tipParts.join(' · '))}">${escapeHtml(formatCost(stepCost.cost, sym))}${stepCost.matchedBy === 'default' ? ' 兜底' : ''}</span>`;
+  }
 
   let body = '';
 
@@ -766,6 +809,7 @@ function renderStepCard(step, conv, prefix = '') {
           ${g ? `<span class="lat-badge ${g.latency >= 30 ? 'very-slow' : g.latency >= 15 ? 'slow' : ''}">${formatDuration(g.latency)}</span>` : ''}
           ${g?.ttft ? `<span class="step-meta">TTFT ${formatDuration(g.ttft)}</span>` : ''}
           ${tokStr ? `<span class="step-meta">${tokStr}</span>` : ''}
+          ${stepCostHtml}
         </div>
         <div class="step-head-actions">
           ${g ? `<button class="mini-link" data-inspect-context="${escapeHtml(g.id)}" data-trace-id="${escapeHtml(conv.traceId)}">🔍 完整上下文 (${g.totalInputMessages}条)</button>` : ''}
@@ -783,11 +827,13 @@ function renderSingleConversation(conv, idx, total) {
   if (total > 1 || op.role !== 'main') {
     const cls = op.role === 'verifier' ? 'verifier' : op.role === 'retry' ? 'retry' : '';
     const icon = op.role === 'verifier' ? '🔍' : op.role === 'retry' ? '🔁' : '🚀';
+    const traceCost = calculateConversationsCost([conv], state.pricing);
+    const traceCostTxt = traceCost.hasCost ? ` · ${formatCost(traceCost.totalCost, traceCost.symbol)}` : '';
     parts.push(`
       <div class="trace-banner ${cls}">
         <span>${icon} 阶段 ${idx + 1}/${total} · ${escapeHtml(op.roleLabel)}</span>
         <div style="display:flex;align-items:center;gap:8px;font-weight:500">
-          <span>${formatDuration(conv.metrics.totalLatency)} · ${conv.steps.length} 步</span>
+          <span>${formatDuration(conv.metrics.totalLatency)} · ${conv.steps.length} 步${escapeHtml(traceCostTxt)}</span>
           <a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, conv.rootObsId))}" target="_blank" rel="noopener">↗ Langfuse 原 Trace</a>
         </div>
       </div>`);
@@ -1330,6 +1376,142 @@ function openSystemPromptInspector(convs) {
   renderPanel();
 }
 
+function openCostBreakdownInspector(summary) {
+  const sym = summary.symbol || '¥';
+  const matchLabel = (m) => {
+    const map = {
+      exact: '精确匹配 (渠道+模型)',
+      provider_bare: '渠道+去前缀匹配',
+      model: '按模型名匹配',
+      bare_model: '去前缀模型匹配',
+      pattern: '正则匹配',
+      default: '兜底默认单价',
+      langfuse: 'Langfuse 原生费用',
+      unmatched: '未匹配单价',
+    };
+    return map[m] || m;
+  };
+
+  const modelRows = summary.byModel
+    .map((m) => {
+      const ruleTxt = m.rule
+        ? `${m.rule.provider ? `${m.rule.provider}/` : ''}${m.rule.model} (in ${m.rule.inputPer1k} / out ${m.rule.outputPer1k})`
+        : matchLabel(m.matchedBy);
+      return `
+        <tr>
+          <td><code>${escapeHtml(m.model)}</code>${m.provider ? `<div style="font-size:11px;color:var(--muted)">${escapeHtml(m.provider)}</div>` : ''}</td>
+          <td style="text-align:center">${m.calls}</td>
+          <td class="cost-num">${formatNumber(m.tokens.input)}</td>
+          <td class="cost-num">${formatNumber(m.tokens.cacheRead)}${m.tokens.cacheWrite ? ` / +${formatNumber(m.tokens.cacheWrite)}` : ''}</td>
+          <td class="cost-num">${formatNumber(m.tokens.output + m.tokens.reasoning)}${m.tokens.reasoning ? `<div style="font-size:10.5px;color:var(--muted)">含思考 ${formatNumber(m.tokens.reasoning)}</div>` : ''}</td>
+          <td class="cost-num"><strong>${m.source !== 'none' ? escapeHtml(formatCost(m.cost, sym)) : '-'}</strong></td>
+          <td style="font-size:11.5px;color:var(--muted)" title="${escapeHtml(ruleTxt)}">${escapeHtml(matchLabel(m.matchedBy))}</td>
+        </tr>`;
+    })
+    .join('');
+
+  const stepRows = summary.perStep
+    .map(
+      (s) => `
+      <tr>
+        <td>${escapeHtml(s.traceLabel)} · #${s.stepIndex}</td>
+        <td><code>${escapeHtml(s.model || '-')}</code></td>
+        <td class="cost-num">${formatNumber(s.tokens.input)} / ${formatNumber(s.tokens.cacheRead)} / ${formatNumber(s.tokens.output + s.tokens.reasoning)}</td>
+        <td class="cost-num"><strong>${s.hasCost ? escapeHtml(formatCost(s.cost, s.symbol)) : '-'}</strong></td>
+      </tr>`,
+    )
+    .join('');
+
+  const b = summary.breakdown;
+  const html = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <div style="font-size:12.5px;color:var(--muted)">
+        ${summary.pricingLoaded
+          ? `计费表状态：<strong style="color:var(--green)">已加载 ${summary.pricingModelCount} 条模型单价</strong>（${escapeHtml(summary.currency)} ${escapeHtml(sym)}）`
+          : `计费表状态：<strong style="color:var(--amber)">尚未导入 pricing.local.json</strong>`}
+      </div>
+      <button type="button" class="tool-btn" id="btn-cost-open-options">⚙ 管理计费 JSON</button>
+    </div>
+
+    ${summary.hasCost ? `
+      <div class="cost-summary-grid">
+        <div class="cost-tile">
+          <div class="cost-tile-label">总费用估算</div>
+          <div class="cost-tile-val">${escapeHtml(formatCost(summary.totalCost, sym))}</div>
+        </div>
+        <div class="cost-tile">
+          <div class="cost-tile-label">输入 + 缓存读/写</div>
+          <div class="cost-tile-val">${escapeHtml(formatCost(b.input + b.cacheRead + b.cacheWrite, sym))}</div>
+          <div class="cost-tile-sub">输入 ${escapeHtml(formatCost(b.input, sym))} · 缓存 ${escapeHtml(formatCost(b.cacheRead + b.cacheWrite, sym))}</div>
+        </div>
+        <div class="cost-tile">
+          <div class="cost-tile-label">输出（含思考）</div>
+          <div class="cost-tile-val">${escapeHtml(formatCost(b.output + b.reasoning, sym))}</div>
+          <div class="cost-tile-sub">正文 ${escapeHtml(formatCost(b.output, sym))} · 思考 ${escapeHtml(formatCost(b.reasoning, sym))}</div>
+        </div>
+        <div class="cost-tile is-saved">
+          <div class="cost-tile-label">Prompt Cache 节省</div>
+          <div class="cost-tile-val">${escapeHtml(formatCost(summary.savedByCache, sym))}</div>
+          <div class="cost-tile-sub">缓存命中 ${formatNumber(summary.tokens.cacheRead)} tokens</div>
+        </div>
+      </div>` : `
+      <div class="v-legacy-note" style="margin-bottom:12px">
+        当前未匹配到本地模型单价且 Langfuse 原生费用为 0。请点击右上角 <strong>⚙ 管理计费 JSON</strong>，导入或读取扩展根目录的 <code>pricing.local.json</code> 即可对所有历史与实时 Trace 实时算价。
+      </div>`}
+
+    ${summary.unmatchedModels.length > 0 ? `<div class="v-fail-banner" style="margin-bottom:10px"><strong>未匹配单价的模型：</strong>${escapeHtml(summary.unmatchedModels.join(', '))}</div>` : ''}
+
+    <h4 style="margin:12px 0 6px;font-size:13px">按模型费用汇总</h4>
+    <div class="v-table-wrap">
+      <table class="v-rubric-table">
+        <thead>
+          <tr>
+            <th>模型 / 渠道</th>
+            <th style="text-align:center">次数</th>
+            <th style="text-align:right">Input</th>
+            <th style="text-align:right">Cache R/W</th>
+            <th style="text-align:right">Output+思考</th>
+            <th style="text-align:right">费用</th>
+            <th>匹配方式</th>
+          </tr>
+        </thead>
+        <tbody>${modelRows}</tbody>
+      </table>
+    </div>
+
+    <details style="margin-top:12px">
+      <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-2)">展开逐步骤费用明细 (${summary.perStep.length} 步)</summary>
+      <div class="v-table-wrap" style="margin-top:8px">
+        <table class="v-rubric-table">
+          <thead>
+            <tr>
+              <th>步骤</th>
+              <th>模型</th>
+              <th style="text-align:right">In / Cache / Out</th>
+              <th style="text-align:right">费用</th>
+            </tr>
+          </thead>
+          <tbody>${stepRows}</tbody>
+        </table>
+      </div>
+    </details>
+
+    <div style="margin-top:10px;font-size:11.5px;color:var(--muted)">
+      注：此处仅统计上报到 Langfuse 的 LLM 推理 Token 费用；沙箱内独立生图或未进 Langfuse 回调的内部 Bridge 调用不计入其中。
+    </div>
+  `;
+
+  openInspector(
+    '💰 Token 费用明细拆解',
+    summary.hasCost ? `总计 ${formatCost(summary.totalCost, sym)} (${summary.currency})` : '未配置单价',
+    html,
+    JSON.stringify(summary, null, 2),
+  );
+  document.getElementById('btn-cost-open-options')?.addEventListener('click', () => {
+    sendMsg({ type: 'OPEN_OPTIONS' });
+  });
+}
+
 function openInspector(title, subtitle, bodyHtml, copyText) {
   state.inspectorText = copyText || '';
   document.getElementById('inspector-title').textContent = title;
@@ -1565,6 +1747,7 @@ function bindGlobalUiEvents() {
       projectName: state.project?.name || '',
       sessionId: state.sessionId,
       langfuseUrl: document.getElementById('btn-open-lf').href,
+      pricing: state.pricing,
     });
     const name = `agent-trace-${(state.sessionId || convs[0].traceId).slice(0, 12)}.md`;
     downloadFile(name, md, 'text/markdown;charset=utf-8');
@@ -1579,6 +1762,7 @@ function bindGlobalUiEvents() {
       sessionId: state.sessionId,
       langfuseUrl: document.getElementById('btn-open-lf').href,
       mediaMap: state.mediaMap,
+      pricing: state.pricing,
     });
     const name = `agent-trace-${(state.sessionId || convs[0].traceId).slice(0, 12)}.html`;
     downloadFile(name, html, 'text/html;charset=utf-8');
@@ -1727,8 +1911,12 @@ async function init() {
   }
 
   try {
-    const cfg = await sendMsg({ type: 'GET_CONFIG' });
+    const [cfg, pricing] = await Promise.all([
+      sendMsg({ type: 'GET_CONFIG' }),
+      sendMsg({ type: 'GET_PRICING' }).catch(() => null),
+    ]);
     state.chatSites = Array.isArray(cfg?.chatSites) ? cfg.chatSites : [];
+    state.pricing = pricing;
     if (cfg?.preferences) {
       state.jumpMode = cfg.preferences.defaultLangfuseJump || 'peek';
       state.autoRefreshIntervalSec = cfg.preferences.autoRefreshIntervalSec || 5;
@@ -1750,6 +1938,17 @@ async function init() {
       loadTarget(msg.payload);
     }
   });
+
+  // Live-update displayed costs whenever pricing.local.json is updated in Options
+  if (chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && changes.lf_agent_trace_ext_pricing_v1) {
+        state.pricing = changes.lf_agent_trace_ext_pricing_v1.newValue || null;
+        renderHeaderAndMetrics();
+        renderActiveView();
+      }
+    });
+  }
 
   let target = {
     baseUrl: params.get('baseUrl') || '',

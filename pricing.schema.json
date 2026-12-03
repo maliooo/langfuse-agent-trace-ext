@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/maliooo/langfuse-agent-trace-ext/blob/main/pricing.schema.json",
+  "title": "Langfuse Agent Trace Viewer Pricing Configuration",
+  "description": "Dedicated model unit pricing table (pricing.local.json) for real-time per-step and session cost estimation on both historical and live Langfuse traces. Supports both camelCase and snake_case (e.g., direct agent_model_price SQL JSON exports).",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "currency": {
+      "type": "string",
+      "default": "CNY",
+      "description": "Display currency code (e.g., CNY, USD)."
+    },
+    "symbol": {
+      "type": "string",
+      "default": "¥",
+      "description": "Currency symbol prefix (e.g., ¥, $)."
+    },
+    "usdToCny": {
+      "type": "number",
+      "minimum": 0.01,
+      "default": 7.0,
+      "description": "Exchange rate used when converting native Langfuse USD costs to CNY."
+    },
+    "unit": {
+      "type": "string",
+      "enum": ["per_1k", "per_1m"],
+      "default": "per_1k",
+      "description": "Default price unit for numeric fields: per_1k (per 1,000 tokens) or per_1m (per 1,000,000 tokens)."
+    },
+    "updatedAt": {
+      "type": "string",
+      "description": "Optional timestamp or note recording when this price table was synced."
+    },
+    "models": {
+      "type": "array",
+      "description": "List of provider/model pricing rows.",
+      "items": {
+        "type": "object",
+        "required": ["model"],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "default": "",
+            "description": "Billing channel / provider name (e.g., anthropic, google, openai, or default)."
+          },
+          "model": {
+            "type": "string",
+            "description": "Model name reported in Langfuse observations (or 'default' for fallback row)."
+          },
+          "label": {
+            "type": ["string", "null"],
+            "description": "Optional human-readable display name."
+          },
+          "matchPattern": {
+            "type": ["string", "null"],
+            "description": "Optional regex string matched against model name if exact match fails."
+          },
+          "inputPer1k": { "type": "number", "minimum": 0 },
+          "outputPer1k": { "type": "number", "minimum": 0 },
+          "cacheReadPer1k": { "type": "number", "minimum": 0 },
+          "cacheWritePer1k": { "type": "number", "minimum": 0 },
+          "reasoningPer1k": { "type": "number", "minimum": 0 },
+          "input_per_1k": { "type": "number", "minimum": 0 },
+          "output_per_1k": { "type": "number", "minimum": 0 },
+          "cache_read_per_1k": { "type": "number", "minimum": 0 },
+          "cache_write_per_1k": { "type": "number", "minimum": 0 },
+          "reasoning_per_1k": { "type": "number", "minimum": 0 },
+          "inputPer1m": { "type": "number", "minimum": 0 },
+          "outputPer1m": { "type": "number", "minimum": 0 },
+          "cacheReadPer1m": { "type": "number", "minimum": 0 },
+          "cacheWritePer1m": { "type": "number", "minimum": 0 },
+          "reasoningPer1m": { "type": "number", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "required": ["models"]
+}

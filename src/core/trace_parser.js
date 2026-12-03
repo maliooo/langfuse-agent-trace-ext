@@ -257,11 +257,16 @@ export function extractTurnIdFromMetadata(meta) {
 
 export function extractProviderFromMetadata(meta) {
   if (!meta || typeof meta !== 'object') return '';
-  if (typeof meta.ls_provider === 'string' && meta.ls_provider) return meta.ls_provider;
-  if (typeof meta.provider === 'string' && meta.provider) return meta.provider;
-  for (const [k, v] of Object.entries(meta)) {
-    if (/_provider$/i.test(k) && typeof v === 'string' && v) return v;
+  // Prefer explicit custom billing/channel provider keys (e.g., billing_provider, *_provider other than wire protocol ls_provider)
+  for (const k of ['billing_provider', 'model_provider', 'channel', 'provider']) {
+    if (typeof meta[k] === 'string' && meta[k].trim()) return meta[k].trim();
   }
+  for (const [k, v] of Object.entries(meta)) {
+    if (k !== 'ls_provider' && /_provider$/i.test(k) && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  if (typeof meta.ls_provider === 'string' && meta.ls_provider.trim()) return meta.ls_provider.trim();
   return '';
 }
 
@@ -816,9 +821,11 @@ function extractUsage(obs) {
   const input = Number(u.input ?? obs?.inputUsage ?? 0);
   const output = Number(u.output ?? obs?.outputUsage ?? 0);
   const cacheRead = Number(u.input_cache_read ?? u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
+  const cacheWrite = Number(u.input_cache_creation ?? u.cache_creation_input_tokens ?? u.input_cache_write ?? 0);
   const reasoning = Number(u.output_reasoning ?? u.reasoning_tokens ?? 0);
-  const total = Number(u.total ?? obs?.totalUsage ?? input + output + cacheRead + reasoning);
-  return { input, output, cacheRead, reasoning, total };
+  const total = Number(u.total ?? obs?.totalUsage ?? input + output + cacheRead + cacheWrite + reasoning);
+  const langfuseCost = Number(obs?.calculatedTotalCost ?? obs?.totalCost ?? obs?.costDetails?.total ?? 0) || 0;
+  return { input, output, cacheRead, cacheWrite, reasoning, total, langfuseCost };
 }
 
 export const VERIFIER_DIM_NAMES = {
@@ -1200,7 +1207,7 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0) 
   let llmLatency = 0;
   let toolLatency = 0;
   let executeLatency = 0;
-  const tokenTotals = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 };
+  const tokenTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 };
 
   const opening = parseOpeningMessage(scopeRoot.input);
   for (const m of opening.media) {
@@ -1220,6 +1227,7 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0) 
     tokenTotals.input += usage.input;
     tokenTotals.output += usage.output;
     tokenTotals.cacheRead += usage.cacheRead;
+    tokenTotals.cacheWrite += usage.cacheWrite;
     tokenTotals.reasoning += usage.reasoning;
     tokenTotals.total += usage.total;
 
@@ -1271,6 +1279,8 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0) 
         latency: lat,
         ttft: genObs.timeToFirstToken ?? null,
         usage,
+        langfuseCost: usage.langfuseCost || 0,
+        langfuseCostDetails: genObs.costDetails || null,
         thinking: out.thinking,
         text: out.text,
         toolCalls: out.toolCalls,

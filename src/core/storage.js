@@ -1,11 +1,15 @@
 import {
   STORAGE_KEY,
+  PRICING_STORAGE_KEY,
   UPDATE_META_KEY,
   LOCAL_CONFIG_FILENAME,
+  LOCAL_PRICING_FILENAME,
   DEFAULT_GITHUB_REPO,
   cloneDefaultConfig,
+  cloneDefaultPricing,
 } from './defaults.js';
 import { normalizeGithubRepo } from './updater.js';
+import { normalizePricingConfig, isPricingPopulated } from './pricing.js';
 
 export function normalizeBaseUrl(url) {
   return String(url || '').trim().replace(/\/+$/, '');
@@ -221,4 +225,49 @@ export async function saveUpdateMeta(meta) {
     await chrome.storage.local.set({ [UPDATE_META_KEY]: meta || {} });
   }
   return meta || {};
+}
+
+export async function tryLoadLocalPricingFile(fetchImpl = globalThis.fetch) {
+  if (typeof chrome === 'undefined' || !chrome.runtime?.getURL || typeof fetchImpl !== 'function') {
+    return null;
+  }
+  try {
+    const url = chrome.runtime.getURL(LOCAL_PRICING_FILENAME);
+    const resp = await fetchImpl(url, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    const text = await resp.text();
+    const parsed = JSON.parse(text);
+    const normalized = normalizePricingConfig(parsed);
+    return isPricingPopulated(normalized) ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadPricing() {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) {
+    return cloneDefaultPricing();
+  }
+  const res = await chrome.storage.local.get(PRICING_STORAGE_KEY);
+  const storedRaw = res?.[PRICING_STORAGE_KEY];
+  if (storedRaw) {
+    const stored = normalizePricingConfig(storedRaw);
+    if (isPricingPopulated(stored)) return stored;
+  }
+
+  const localPricing = await tryLoadLocalPricingFile();
+  if (localPricing) {
+    await chrome.storage.local.set({ [PRICING_STORAGE_KEY]: localPricing });
+    return localPricing;
+  }
+
+  return storedRaw ? normalizePricingConfig(storedRaw) : cloneDefaultPricing();
+}
+
+export async function savePricing(pricing) {
+  const normalized = normalizePricingConfig(pricing);
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    await chrome.storage.local.set({ [PRICING_STORAGE_KEY]: normalized });
+  }
+  return normalized;
 }

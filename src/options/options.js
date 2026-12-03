@@ -1,6 +1,8 @@
 import { isConfigPopulated } from '../core/storage.js';
+import { isPricingPopulated } from '../core/pricing.js';
 
 let config = null;
+let pricing = null;
 
 function sendMsg(msg) {
   return new Promise((resolve, reject) => {
@@ -348,9 +350,85 @@ async function runGithubUpdateCheck() {
   }
 }
 
+function renderPricingPanel() {
+  const bar = document.getElementById('pricing-status-bar');
+  const summary = document.getElementById('pricing-preview-summary');
+  const wrap = document.getElementById('pricing-table-wrap');
+  const q = (document.getElementById('pricing-search-input')?.value || '').trim().toLowerCase();
+  if (!bar || !wrap) return;
+
+  const populated = isPricingPopulated(pricing);
+  const models = pricing?.models || [];
+  const sym = pricing?.symbol || '¥';
+  const cur = pricing?.currency || 'CNY';
+
+  if (populated) {
+    bar.className = 'pricing-status-bar ok';
+    bar.innerHTML = `<span>🟢 已加载 <strong>${models.length}</strong> 条模型单价（货币：<strong>${escapeAttr(cur)} ${escapeAttr(sym)}</strong> · 单位：每 1K tokens · 汇率：${escapeAttr(pricing.usdToCny || 6.71)}）</span>${pricing.updatedAt ? `<span style="font-size:11.5px;opacity:0.85">更新：${escapeAttr(pricing.updatedAt)}</span>` : ''}`;
+  } else {
+    bar.className = 'pricing-status-bar';
+    bar.innerHTML = `<span>⚪ 尚未加载本地模型单价表（将仅显示 Langfuse 原生费用；可点击上方「读取本地 pricing.local.json」或拖入计费 JSON）</span>`;
+  }
+
+  summary.textContent = `查看已加载的模型单价明细 (${models.length} 条)`;
+  const filtered = q
+    ? models.filter((m) => `${m.provider} ${m.model} ${m.label || ''}`.toLowerCase().includes(q))
+    : models;
+
+  if (filtered.length === 0) {
+    wrap.innerHTML = `<div style="padding:12px;text-align:center;color:#64748b;font-size:12px">${models.length ? '无匹配的模型行' : '暂无单价数据'}</div>`;
+    return;
+  }
+
+  const fmtP = (v) => (Number(v) > 0 ? `${sym}${Number(v).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}` : '-');
+  const rows = filtered
+    .map(
+      (m) => `
+      <tr>
+        <td>${escapeAttr(m.provider || '-')}</td>
+        <td><code>${escapeAttr(m.model)}</code>${m.label ? ` <span style="color:#64748b">(${escapeAttr(m.label)})</span>` : ''}</td>
+        <td class="num">${fmtP(m.inputPer1k)}</td>
+        <td class="num">${fmtP(m.outputPer1k)}</td>
+        <td class="num">${fmtP(m.cacheReadPer1k)}</td>
+        <td class="num">${fmtP(m.cacheWritePer1k)}</td>
+      </tr>`,
+    )
+    .join('');
+
+  wrap.innerHTML = `
+    <table class="pricing-table">
+      <thead>
+        <tr>
+          <th>渠道 (provider)</th>
+          <th>模型 (model)</th>
+          <th style="text-align:right">输入 /1k</th>
+          <th style="text-align:right">输出 /1k</th>
+          <th style="text-align:right">缓存读 /1k</th>
+          <th style="text-align:right">缓存写 /1k</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+async function importPricingJsonText(text, sourceLabel) {
+  try {
+    pricing = await sendMsg({ type: 'IMPORT_PRICING_JSON', jsonText: text });
+    renderPricingPanel();
+    document.getElementById('pricing-paste-details').open = false;
+    showToast(`✅ 已从 ${sourceLabel} 导入 ${pricing.models?.length || 0} 条模型单价`, 'ok');
+  } catch (err) {
+    showToast(`❌ 导入计费 JSON 失败：${err.message}`, 'err');
+  }
+}
+
 async function init() {
-  config = await sendMsg({ type: 'GET_CONFIG' });
+  [config, pricing] = await Promise.all([
+    sendMsg({ type: 'GET_CONFIG' }),
+    sendMsg({ type: 'GET_PRICING' }),
+  ]);
   renderAll();
+  renderPricingPanel();
   sendMsg({ type: 'PING_NATIVE_UPDATER' }).then(renderNativeUpdaterStatus).catch(() => renderNativeUpdaterStatus(null));
 
   document.getElementById('btn-native-update').addEventListener('click', () => runNativeOneClickUpdate(''));
@@ -499,6 +577,82 @@ async function init() {
   document.getElementById('btn-apply-paste').addEventListener('click', async () => {
     const text = document.getElementById('paste-json-input').value;
     await importJsonText(text, '粘贴的 JSON');
+  });
+
+  // Dedicated Pricing JSON events
+  document.getElementById('btn-pricing-load-local').addEventListener('click', async () => {
+    try {
+      pricing = await sendMsg({ type: 'LOAD_LOCAL_PRICING' });
+      renderPricingPanel();
+      showToast(`✅ 已加载本地 pricing.local.json（${pricing.models?.length || 0} 条模型单价）`, 'ok');
+    } catch (err) {
+      showToast(`❌ ${err.message}`, 'err');
+    }
+  });
+
+  document.getElementById('btn-pricing-export').addEventListener('click', () => {
+    const { _populated, ...clean } = pricing || { version: 1, currency: 'CNY', symbol: '¥', usdToCny: 6.71, unit: 'per_1k', models: [] };
+    const blob = new Blob([JSON.stringify(clean, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'pricing.local.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById('btn-pricing-template').addEventListener('click', async () => {
+    try {
+      const resp = await fetch(chrome.runtime.getURL('pricing.example.json'));
+      const text = await resp.text();
+      const blob = new Blob([text], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'pricing.local.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showToast(`下载计费模板失败：${err.message}`, 'err');
+    }
+  });
+
+  document.getElementById('btn-pricing-reset').addEventListener('click', async () => {
+    if (!confirm('确认清空当前浏览器保存的模型单价表？')) return;
+    pricing = await sendMsg({ type: 'RESET_PRICING' });
+    renderPricingPanel();
+    showToast('已清空模型单价表', 'ok');
+  });
+
+  const pricingFileInput = document.getElementById('file-import-pricing');
+  document.getElementById('btn-pricing-pick').addEventListener('click', () => pricingFileInput.click());
+  pricingFileInput.addEventListener('change', async () => {
+    const file = pricingFileInput.files?.[0];
+    if (!file) return;
+    await importPricingJsonText(await file.text(), `文件 ${file.name}`);
+    pricingFileInput.value = '';
+  });
+
+  const pdz = document.getElementById('pricing-dropzone');
+  pdz.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    pdz.classList.add('dragover');
+  });
+  pdz.addEventListener('dragleave', () => pdz.classList.remove('dragover'));
+  pdz.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    pdz.classList.remove('dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) await importPricingJsonText(await file.text(), `文件 ${file.name}`);
+  });
+
+  document.getElementById('btn-apply-pricing-paste').addEventListener('click', async () => {
+    const text = document.getElementById('paste-pricing-input').value;
+    await importPricingJsonText(text, '粘贴的计费 JSON');
+  });
+
+  document.getElementById('pricing-search-input').addEventListener('input', () => {
+    renderPricingPanel();
   });
 }
 

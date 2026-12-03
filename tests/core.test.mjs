@@ -24,8 +24,17 @@ import {
   parseGenerationOutput,
   parseTraceToConversation,
   groupSessionTracesByTurn,
+  extractProviderFromMetadata,
   formatDuration,
 } from '../src/core/trace_parser.js';
+import {
+  normalizePricingConfig,
+  parsePricingJsonText,
+  resolveModelPrice,
+  calculateGenerationCost,
+  calculateConversationsCost,
+  formatCost,
+} from '../src/core/pricing.js';
 import {
   normalizeConfig,
   isConfigPopulated,
@@ -598,4 +607,139 @@ test('Verifier response.json parses Stage 1 scored_items, Stage 2 subscores, and
   assert.ok(md.includes('A3 多框/多子项完整'));
   assert.ok(md.includes('必要 ×2'));
   assert.ok(md.includes('Stage 2 写实审美专审'));
+});
+
+test('Dedicated pricing JSON schema, provider priority, per-step & conversation cost calculation', () => {
+  // Verify pricing.example.json and pricing.schema.json exist and parse cleanly
+  const pricingExample = fs.readFileSync(path.join(ROOT_DIR, 'pricing.example.json'), 'utf8');
+  const pricingSchema = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'pricing.schema.json'), 'utf8'));
+  assert.equal(pricingSchema.properties.models.type, 'array');
+  const parsedExample = parsePricingJsonText(pricingExample);
+  assert.ok(parsedExample.models.length >= 3);
+
+  // Verify direct DB array export (snake_case) parses cleanly
+  const dbExportPricing = parsePricingJsonText(
+    JSON.stringify([
+      {
+        provider: 'default',
+        model: 'default',
+        input_per_1k: 0.01,
+        output_per_1k: 0.05,
+        cache_read_per_1k: 0.001,
+        cache_write_per_1k: 0.0125,
+      },
+      {
+        provider: 'gateway_a',
+        model: 'google/gemini-test',
+        input_per_1k: 0.02,
+        output_per_1k: 0.1,
+        cache_read_per_1k: 0.001,
+        cache_write_per_1k: 0,
+      },
+      {
+        provider: 'gateway_b',
+        model: 'gemini-test',
+        input_per_1k: 0.008,
+        output_per_1k: 0.04,
+        cache_read_per_1k: 0.0008,
+        cache_write_per_1k: 0,
+      },
+      {
+        provider: 'cloud_x',
+        model: 'vendor/model-solo',
+        input_per_1k: 0.006,
+        output_per_1k: 0.024,
+        cache_read_per_1k: 0.0006,
+        cache_write_per_1k: 0,
+      },
+    ]),
+  );
+
+  // Custom billing provider metadata takes precedence over generic wire protocol ls_provider
+  assert.equal(
+    extractProviderFromMetadata({ ls_provider: 'openai', custom_provider: 'gateway_a' }),
+    'gateway_a',
+  );
+  assert.equal(extractProviderFromMetadata({ ls_provider: 'openai' }), 'openai');
+
+  // Exact (provider, model) differentiation for same model across two channels
+  const mA = resolveModelPrice(dbExportPricing, { provider: 'gateway_a', model: 'google/gemini-test' });
+  assert.equal(mA.matchedBy, 'exact');
+  assert.equal(mA.rule.inputPer1k, 0.02);
+
+  const mB = resolveModelPrice(dbExportPricing, { provider: 'gateway_b', model: 'google/gemini-test' });
+  assert.equal(mB.matchedBy, 'provider_bare');
+  assert.equal(mB.rule.inputPer1k, 0.008);
+
+  // Unique model falls back cleanly when only generic ls_provider is present
+  const mSolo = resolveModelPrice(dbExportPricing, { provider: 'openai', model: 'vendor/model-solo' });
+  assert.equal(mSolo.matchedBy, 'model');
+  assert.equal(mSolo.rule.inputPer1k, 0.006);
+
+  // Exact generation cost math: input + cacheRead + cacheWrite + output + reasoning
+  const gCost = calculateGenerationCost(
+    {
+      provider: 'gateway_a',
+      model: 'google/gemini-test',
+      usage: { input: 2000, cacheRead: 5000, cacheWrite: 0, output: 300, reasoning: 200, total: 7500 },
+    },
+    dbExportPricing,
+  );
+  assert.equal(gCost.hasCost, true);
+  assert.equal(gCost.source, 'local_pricing');
+  // 2*0.02 + 5*0.001 + 0.3*0.1 + 0.2*0.1 = 0.04 + 0.005 + 0.03 + 0.02 = 0.095
+  assert.ok(Math.abs(gCost.cost - 0.095) < 1e-9);
+  // cache saved: 5 * (0.02 - 0.001) = 0.095
+  assert.ok(Math.abs(gCost.savedByCache - 0.095) < 1e-9);
+  assert.equal(formatCost(gCost.cost, '¥'), '¥0.0950');
+
+  // Native Langfuse USD cost fallback when no local pricing is loaded
+  const lfOnly = calculateGenerationCost(
+    {
+      provider: 'openai',
+      model: 'unlisted-model',
+      usage: { input: 1000, output: 100 },
+      langfuseCost: 0.0123,
+    },
+    normalizePricingConfig({ models: [] }),
+  );
+  assert.equal(lfOnly.source, 'langfuse');
+  assert.equal(lfOnly.currency, 'USD');
+  assert.equal(lfOnly.symbol, '$');
+  assert.ok(Math.abs(lfOnly.cost - 0.0123) < 1e-9);
+
+  // Conversation aggregation & Markdown export with cost table
+  const mockConv = {
+    traceId: 'tr-cost-1',
+    opening: { roleLabel: '主控 Agent', displayText: '测试计费' },
+    metrics: {
+      totalLatency: 5,
+      llmLatency: 5,
+      toolLatency: 0,
+      tokens: { input: 2000, output: 300, cacheRead: 5000, cacheWrite: 0, reasoning: 200, total: 7500, cacheHitRate: 0.71 },
+      generationCount: 1,
+      toolCount: 0,
+      noiseCount: 0,
+    },
+    steps: [
+      {
+        stepIndex: 1,
+        generation: {
+          model: 'google/gemini-test',
+          provider: 'gateway_a',
+          latency: 5,
+          usage: { input: 2000, cacheRead: 5000, cacheWrite: 0, output: 300, reasoning: 200, total: 7500 },
+          thinking: [],
+          text: 'done',
+        },
+        tools: [],
+      },
+    ],
+  };
+  const agg = calculateConversationsCost([mockConv], dbExportPricing);
+  assert.ok(Math.abs(agg.totalCost - 0.095) < 1e-9);
+  assert.equal(agg.byModel.length, 1);
+  const mdWithCost = exportConversationToMarkdown([mockConv], { pricing: dbExportPricing });
+  assert.ok(mdWithCost.includes('## 费用估算汇总'));
+  assert.ok(mdWithCost.includes('¥0.0950'));
 });

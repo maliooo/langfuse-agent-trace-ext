@@ -83,6 +83,46 @@
       </details>
     </section>
 
+    <!-- Dedicated Model Pricing JSON Card -->
+    <section id="pricing-loader-card" class="card">
+      <div class="section-head">
+        <div>
+          <h2>💰 模型计费单价（独立 JSON：pricing.local.json）</h2>
+          <p class="hint">与连接配置完全分离；导入后历史与实时 Trace 均可按步与整轮折算人民币（CNY）或美元费用（兼容 <code>pricing.schema.json</code> 与数据库直接导出的 <code>agent_model_price</code> 数组）。</p>
+        </div>
+        <div class="env-controls">
+          <button id="btn-pricing-load-local" class="btn btn-secondary btn-sm">📂 读取本地 pricing.local.json</button>
+          <button id="btn-pricing-export" class="btn btn-secondary btn-sm">💾 导出计费 JSON</button>
+          <button id="btn-pricing-template" class="btn btn-secondary btn-sm">📄 下载计费模板</button>
+          <button id="btn-pricing-reset" class="btn btn-danger-ghost btn-sm">清空计费表</button>
+        </div>
+      </div>
+
+      <div id="pricing-status-bar" class="pricing-status-bar">正在加载计费表状态…</div>
+
+      <div id="pricing-dropzone" class="dropzone">
+        <span>将 <code>pricing.local.json</code> 拖到此处，或 </span>
+        <button id="btn-pricing-pick" type="button" class="link-btn">点击选择计费 JSON 文件</button>
+        <input id="file-import-pricing" type="file" accept="application/json" hidden />
+      </div>
+
+      <details id="pricing-paste-details" class="paste-details">
+        <summary>或直接粘贴计费 JSON 文本导入</summary>
+        <textarea id="paste-pricing-input" class="json-textarea" rows="6" placeholder="粘贴 pricing.local.json 对象，或数据库导出的 [{provider, model, input_per_1k, output_per_1k, ...}] 数组…"></textarea>
+        <div style="margin-top:8px;display:flex;justify-content:flex-end;gap:8px">
+          <button id="btn-apply-pricing-paste" type="button" class="btn btn-primary btn-sm">解析并应用计费 JSON</button>
+        </div>
+      </details>
+
+      <details id="pricing-preview-details" class="paste-details">
+        <summary id="pricing-preview-summary">查看已加载的模型单价明细</summary>
+        <div style="margin-top:8px">
+          <input id="pricing-search-input" type="search" class="pricing-search" placeholder="搜索渠道或模型名…" />
+          <div id="pricing-table-wrap" class="pricing-table-wrap"></div>
+        </div>
+      </details>
+    </section>
+
     <section class="card">
       <h2>交互偏好</h2>
       <div class="pref-grid">

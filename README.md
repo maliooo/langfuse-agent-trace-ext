@@ -126,6 +126,19 @@
 
 ---
 
+## 独立模型计费配置（`pricing.local.json`，可选）
+
+如果你希望在回放页实时查看**每一步与整轮的 Token 费用（支持历史 Trace 与人民币 CNY，含 Prompt Cache 节省统计）**，可以独立维护第二份计费 JSON，与连接配置 `config.local.json` 完全解耦：
+
+- 字段定义见 [pricing.schema.json](./pricing.schema.json)，脱敏示例见 [pricing.example.json](./pricing.example.json)。
+- 支持 3 种加载方式（均在设置页「💰 模型计费单价」卡片中）：
+  1. 在插件根目录放置 `pricing.local.json`（已被 `.gitignore` 与一键更新助手保护，不会提交到 GitHub 也不会在更新时被覆盖），启动或点击「📂 读取本地 pricing.local.json」自动加载；
+  2. 拖拽或上传任意计费 `.json` 文件；
+  3. 直接粘贴计费 JSON 对象，或直接粘贴数据库导出的 `[{ provider, model, input_per_1k, output_per_1k, cache_read_per_1k, cache_write_per_1k }]` 数组。
+- 匹配优先级：精确 `(provider, model)` → `provider + 去前缀 model` → 唯一 `model` → 正则 `matchPattern` → Langfuse 原生 `totalCost` → `default` 兜底行。
+
+---
+
 ## 插件内一键更新（GitHub 自动拉取 + 自动重载）
 
 ### 首次开启（仅需一次，免管理员权限）
