@@ -1646,3 +1646,62 @@ export function formatNumber(n) {
   if (!Number.isFinite(v)) return '0';
   return v.toLocaleString('en-US');
 }
+
+/**
+ * Pick sensible default indices for Side-by-Side Image Comparison:
+ *   - leftIdx:  first input / opening image (uploads/ or step 0, else index 0)
+ *   - rightIdx: final deliverable image (tagKind==='deliver' / outputs/vN / final.*,
+ *               else last generated image, else last image)
+ */
+export function pickDefaultComparePair(mediaList) {
+  const list = Array.isArray(mediaList) ? mediaList : [];
+  if (list.length <= 1) return { leftIdx: 0, rightIdx: 0 };
+
+  const textOf = (m) => `${m?.pathHint || ''} ${m?.path || ''} ${m?.label || ''} ${m?.tag || ''}`;
+
+  // 1. Left = first original / input image (or simply index 0)
+  let leftIdx = list.findIndex((m) => {
+    if (m?.stepIndex === 0) return true;
+    const t = textOf(m);
+    return /用户输入图片|(?:^|\/)uploads\//i.test(t);
+  });
+  if (leftIdx < 0) leftIdx = 0;
+
+  // 2. Right = last deliverable image (prefer outputs/vN, final.*, tagKind === 'deliver')
+  let rightIdx = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    const t = textOf(m);
+    if (
+      m?.tagKind === 'deliver' ||
+      /交付成品|最终成品|(?:^|\/)outputs\/(?:v\d+|final)\./i.test(t)
+    ) {
+      rightIdx = i;
+      break;
+    }
+  }
+
+  // Fallback 1: last generated result (skipping annot / mask / grid / check collages)
+  if (rightIdx < 0) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m?.tagKind === 'annot' || m?.tagKind === 'mask' || m?.tagKind === 'grid' || m?.tagKind === 'check') {
+        continue;
+      }
+      const t = textOf(m);
+      if (m?.tagKind === 'gen' || /生图结果|(?:^|\/)(?:gen\d+|out_\d+|candidate)\./i.test(t)) {
+        rightIdx = i;
+        break;
+      }
+    }
+  }
+
+  // Fallback 2: very last image
+  if (rightIdx < 0) rightIdx = list.length - 1;
+
+  // Ensure two distinct images when >= 2 images exist
+  if (rightIdx === leftIdx) {
+    rightIdx = leftIdx === list.length - 1 ? 0 : list.length - 1;
+  }
+  return { leftIdx, rightIdx };
+}

@@ -1,5 +1,12 @@
 import { renderMarkdown, escapeHtml } from '../core/markdown.js';
-import { formatDuration, formatNumber, splitGenerationInput, extractTextFromContent, VERIFIER_STAGE2_LABELS } from '../core/trace_parser.js';
+import {
+  formatDuration,
+  formatNumber,
+  splitGenerationInput,
+  extractTextFromContent,
+  pickDefaultComparePair,
+  VERIFIER_STAGE2_LABELS,
+} from '../core/trace_parser.js';
 import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
 import { exportConversationToMarkdown, exportConversationToHtml } from '../core/exporter.js';
 import {
@@ -42,6 +49,14 @@ const state = {
   inspectorText: '',
   compareLeftIdx: 0,
   compareRightIdx: 1,
+  compareUserTouched: false,
+  lightbox: {
+    items: [],
+    index: 0,
+    scope: 'all', // 'compare' | 'all'
+    compareItems: null,
+    allItems: null,
+  },
 };
 
 function sendMsg(msg) {
@@ -515,6 +530,7 @@ function renderCompactNav() {
 }
 
 async function selectAndRenderTraces(traceIds, { sessionWide = false } = {}) {
+  state.compareUserTouched = false;
   const stage = document.getElementById('stage');
   const missing = traceIds.filter((id) => !state.loadedTraces.has(id));
   if (missing.length > 0) {
@@ -1403,6 +1419,12 @@ function renderGalleryView() {
     return;
   }
 
+  if (!state.compareUserTouched) {
+    const def = pickDefaultComparePair(media);
+    state.compareLeftIdx = def.leftIdx;
+    state.compareRightIdx = def.rightIdx;
+  }
+
   const leftIdx = Math.min(state.compareLeftIdx, media.length - 1);
   const rightIdx = Math.min(media.length > 1 ? state.compareRightIdx : 0, media.length - 1);
   const leftM = media[leftIdx];
@@ -1426,21 +1448,22 @@ function renderGalleryView() {
           <strong>⚖️ 双图并排对比</strong>
           <label>左图：<select id="sel-cmp-left">${optionsHtml(leftIdx)}</select></label>
           <label>右图：<select id="sel-cmp-right">${optionsHtml(rightIdx)}</select></label>
+          <button type="button" id="btn-cmp-reset" class="mini-link" title="重置为首图与最终交付图">↺ 首图 / 交付图</button>
         </div>
         <div class="compare-grid">
           <div class="compare-pane">
-            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="${escapeHtml(leftM.label || leftM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
-            <div class="compare-pane-cap">左图 · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}</div>
+            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}" data-lightbox-group="compare" data-lightbox-pos="0" />` : `<div class="media-placeholder">加载中…</div>`}
+            <div class="compare-pane-cap">左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}</div>
           </div>
           <div class="compare-pane">
-            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="${escapeHtml(rightM.label || rightM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
-            <div class="compare-pane-cap">右图 · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}</div>
+            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}" data-lightbox-group="compare" data-lightbox-pos="1" />` : `<div class="media-placeholder">加载中…</div>`}
+            <div class="compare-pane-cap">右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}</div>
           </div>
         </div>
       </div>` : ''}
 
       <div>
-        <h3 style="margin:0 0 10px;font-size:14px">全部视觉与产物图片 (${media.length} 张)</h3>
+        <h3 style="margin:0 0 10px;font-size:14px">全部视觉与产物图片 (${media.length} 张 · 点击大图支持 ← / → 左右切换)</h3>
         <div class="gallery-grid">
           ${media
             .map((m, i) => {
@@ -1463,11 +1486,17 @@ function renderGalleryView() {
     </div>`;
 
   document.getElementById('sel-cmp-left')?.addEventListener('change', (e) => {
+    state.compareUserTouched = true;
     state.compareLeftIdx = Number(e.target.value);
     renderGalleryView();
   });
   document.getElementById('sel-cmp-right')?.addEventListener('change', (e) => {
+    state.compareUserTouched = true;
     state.compareRightIdx = Number(e.target.value);
+    renderGalleryView();
+  });
+  document.getElementById('btn-cmp-reset')?.addEventListener('click', () => {
+    state.compareUserTouched = false;
     renderGalleryView();
   });
   bindStageEvents();
@@ -1774,10 +1803,111 @@ function openInspector(title, subtitle, bodyHtml, copyText) {
   document.getElementById('inspector-backdrop').hidden = false;
 }
 
-function openLightbox(url, caption) {
-  document.getElementById('lightbox-img').src = url;
-  document.getElementById('lightbox-caption').textContent = caption || '';
-  document.getElementById('lightbox-open-raw').href = url;
+function buildResolvedAllLightboxItems() {
+  const media = getAllActiveMedia();
+  const out = [];
+  media.forEach((m, i) => {
+    const url = getMediaUrl(m);
+    if (!url) return;
+    out.push({
+      url,
+      caption: `#${i + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId}`,
+    });
+  });
+  return out;
+}
+
+function renderLightboxCurrent() {
+  const lb = state.lightbox;
+  const items = lb.items || [];
+  if (items.length === 0) return;
+  const idx = ((lb.index % items.length) + items.length) % items.length;
+  lb.index = idx;
+  const cur = items[idx];
+
+  document.getElementById('lightbox-img').src = cur.url;
+  document.getElementById('lightbox-caption').textContent = cur.caption || '';
+  document.getElementById('lightbox-open-raw').href = cur.url;
+
+  const counter = document.getElementById('lightbox-counter');
+  const prevBtn = document.getElementById('btn-lightbox-prev');
+  const nextBtn = document.getElementById('btn-lightbox-next');
+  const multi = items.length > 1;
+  counter.textContent = `${idx + 1} / ${items.length}`;
+  counter.hidden = !multi;
+  prevBtn.hidden = !multi;
+  nextBtn.hidden = !multi;
+
+  const scopeBtn = document.getElementById('btn-lightbox-scope');
+  if (scopeBtn) {
+    const canToggleScope = Boolean(lb.compareItems?.length >= 2 && lb.allItems?.length > 2);
+    scopeBtn.hidden = !canToggleScope;
+    if (canToggleScope) {
+      scopeBtn.textContent = lb.scope === 'compare'
+        ? `当前：双图对比 (切到全部 ${lb.allItems.length} 张)`
+        : `当前：全部 ${lb.allItems.length} 张 (切回双图对比)`;
+    }
+  }
+}
+
+function stepLightbox(delta) {
+  if (!state.lightbox.items || state.lightbox.items.length <= 1) return;
+  state.lightbox.index += delta;
+  renderLightboxCurrent();
+}
+
+function toggleLightboxScope() {
+  const lb = state.lightbox;
+  if (!lb.compareItems?.length || !lb.allItems?.length) return;
+  const curUrl = lb.items[lb.index]?.url || '';
+  if (lb.scope === 'compare') {
+    lb.scope = 'all';
+    lb.items = lb.allItems;
+    const found = lb.items.findIndex((it) => it.url === curUrl);
+    lb.index = found >= 0 ? found : 0;
+  } else {
+    lb.scope = 'compare';
+    lb.items = lb.compareItems;
+    const found = lb.items.findIndex((it) => it.url === curUrl);
+    lb.index = found >= 0 ? found : 0;
+  }
+  renderLightboxCurrent();
+}
+
+function openLightbox(url, caption, { group = 'all', pos = -1 } = {}) {
+  const allItems = buildResolvedAllLightboxItems();
+  let items = allItems;
+  let index = -1;
+  let compareItems = null;
+  let scope = 'all';
+
+  if (group === 'compare') {
+    const cmpEls = Array.from(document.querySelectorAll('#stage [data-lightbox-group="compare"][data-lightbox-url]'));
+    const cmpList = cmpEls.map((el) => ({
+      url: el.dataset.lightboxUrl,
+      caption: el.dataset.lightboxCap || '',
+    }));
+    if (cmpList.length >= 2) {
+      compareItems = cmpList;
+      items = cmpList;
+      scope = 'compare';
+      index = pos >= 0 && pos < cmpList.length ? pos : cmpList.findIndex((it) => it.url === url);
+    }
+  }
+
+  if (index < 0) {
+    index = items.findIndex((it) => it.url === url && (!caption || it.caption === caption));
+  }
+  if (index < 0) {
+    index = items.findIndex((it) => it.url === url);
+  }
+  if (index < 0) {
+    items = [...items, { url, caption: caption || '' }];
+    index = items.length - 1;
+  }
+
+  state.lightbox = { items, index, scope, compareItems, allItems };
+  renderLightboxCurrent();
   document.getElementById('lightbox').hidden = false;
 }
 
@@ -1822,7 +1952,9 @@ function bindStageEvents() {
   stage.querySelectorAll('[data-lightbox-url]').forEach((el) => {
     el.addEventListener('click', (e) => {
       e.stopPropagation();
-      openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap);
+      const group = el.dataset.lightboxGroup || 'all';
+      const pos = el.dataset.lightboxPos != null ? Number(el.dataset.lightboxPos) : -1;
+      openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap, { group, pos });
     });
   });
 
@@ -2144,15 +2276,39 @@ function bindGlobalUiEvents() {
   document.getElementById('btn-close-lightbox').addEventListener('click', () => {
     document.getElementById('lightbox').hidden = true;
   });
+  document.getElementById('btn-lightbox-prev')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stepLightbox(-1);
+  });
+  document.getElementById('btn-lightbox-next')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stepLightbox(1);
+  });
+  document.getElementById('btn-lightbox-scope')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleLightboxScope();
+  });
   document.getElementById('lightbox').addEventListener('click', (e) => {
     if (e.target.id === 'lightbox') e.target.hidden = true;
   });
 
   document.addEventListener('keydown', (e) => {
+    const lb = document.getElementById('lightbox');
+    if (lb && !lb.hidden) {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stepLightbox(-1);
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        stepLightbox(1);
+        return;
+      }
+    }
     if (e.key === 'Escape') {
-      const lb = document.getElementById('lightbox');
       const ins = document.getElementById('inspector-backdrop');
-      if (!lb.hidden) {
+      if (lb && !lb.hidden) {
         lb.hidden = true;
       } else if (!ins.hidden) {
         ins.hidden = true;
@@ -2200,6 +2356,7 @@ async function init() {
       state.selectedTurnId = '';
       state.combineTurnMode = false;
       state.combineSessionMode = false;
+      state.compareUserTouched = false;
       loadTarget(msg.payload);
     }
   });

@@ -117,14 +117,20 @@
   <div id="lightbox" class="lightbox" hidden>
     <div class="lightbox-inner">
       <div class="lightbox-head">
-        <span id="lightbox-caption"></span>
-        <div style="display:flex;gap:8px;align-items:center">
+        <div class="lightbox-head-left">
+          <span id="lightbox-counter" class="lightbox-counter" hidden>1 / 1</span>
+          <span id="lightbox-caption"></span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-shrink:0">
+          <button id="btn-lightbox-scope" type="button" class="tool-btn" hidden>全部图片</button>
           <a id="lightbox-open-raw" class="tool-btn" href="#" target="_blank" rel="noopener">↗ 原图打开</a>
-          <button id="btn-close-lightbox" class="icon-btn">✕</button>
+          <button id="btn-close-lightbox" type="button" class="icon-btn" title="关闭 (Esc)">✕</button>
         </div>
       </div>
       <div class="lightbox-img-wrap">
+        <button id="btn-lightbox-prev" type="button" class="lightbox-nav lightbox-prev" title="上一张 (←)" hidden>‹</button>
         <img id="lightbox-img" alt="" />
+        <button id="btn-lightbox-next" type="button" class="lightbox-nav lightbox-next" title="下一张 (→)" hidden>›</button>
       </div>
     </div>
   </div>

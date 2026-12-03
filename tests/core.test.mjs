@@ -25,6 +25,7 @@ import {
   parseTraceToConversation,
   groupSessionTracesByTurn,
   extractProviderFromMetadata,
+  pickDefaultComparePair,
   formatDuration,
 } from '../src/core/trace_parser.js';
 import {
@@ -752,4 +753,34 @@ test('Dedicated pricing JSON schema, provider priority, per-step & conversation 
   assert.ok(mdWithCost.includes('## 费用估算汇总'));
   assert.ok(mdWithCost.includes('8 点数'));
   assert.ok(mdWithCost.includes('¥0.0950'));
+});
+
+test('pickDefaultComparePair defaults to first input image vs final deliverable image', () => {
+  // Typical multi-step trace: input -> annot -> gen1 -> collage -> deliverable v1 -> verifier check
+  const media1 = [
+    { stepIndex: 0, label: '用户输入图片', pathHint: 'uploads/input.png' },
+    { stepIndex: 2, label: '标注图', pathHint: 'work/t1/annot.png', tagKind: 'annot' },
+    { stepIndex: 3, label: '生图结果', pathHint: 'work/t1/gen1.png', tagKind: 'gen' },
+    { stepIndex: 4, label: '拼图核查', pathHint: 'work/t1/look.jpg', tagKind: 'check' },
+    { stepIndex: 5, label: '[交付成品] outputs/v1.png', pathHint: 'outputs/v1.png', tagKind: 'deliver' },
+    { stepIndex: 6, label: '验收标注', pathHint: 'work/t1_r1/check.png', tagKind: 'check' },
+  ];
+  assert.deepEqual(pickDefaultComparePair(media1), { leftIdx: 0, rightIdx: 4 });
+
+  // Multi-turn session: picks first input vs LAST turn deliverable (v3)
+  const mediaMultiTurn = [
+    { stepIndex: 1, label: '[第1轮] work/t1/gen1.png', pathHint: 'work/t1/gen1.png', tagKind: 'gen' },
+    { stepIndex: 2, label: '[第1轮] [交付成品] outputs/v1.png', pathHint: 'outputs/v1.png', tagKind: 'deliver' },
+    { stepIndex: 3, label: '[第2轮] [交付成品] outputs/v2.png', pathHint: 'outputs/v2.png', tagKind: 'deliver' },
+    { stepIndex: 4, label: '[第3轮] [交付成品] outputs/v3.png', pathHint: 'outputs/v3.png', tagKind: 'deliver' },
+  ];
+  assert.deepEqual(pickDefaultComparePair(mediaMultiTurn), { leftIdx: 0, rightIdx: 3 });
+
+  // No deliverable yet: falls back to last generated image (skipping annot/check)
+  const mediaNoDeliver = [
+    { stepIndex: 0, label: '用户输入图片', pathHint: 'uploads/a.png' },
+    { stepIndex: 2, label: '生图结果', pathHint: 'work/t1/out_01.png', tagKind: 'gen' },
+    { stepIndex: 3, label: '拼图核查', pathHint: 'work/t1/look.jpg', tagKind: 'check' },
+  ];
+  assert.deepEqual(pickDefaultComparePair(mediaNoDeliver), { leftIdx: 0, rightIdx: 1 });
 });
