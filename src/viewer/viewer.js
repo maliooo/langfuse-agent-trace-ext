@@ -1264,24 +1264,47 @@ function bindGlobalUiEvents() {
       const statusHtml = res.hasUpdate
         ? `<div style="padding:10px 12px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-weight:700;margin-bottom:12px">⬆ 发现 GitHub 新版本：当前 v${escapeHtml(res.currentVersion)} → 远端 v${escapeHtml(res.remoteVersion)}</div>`
         : `<div style="padding:10px 12px;border-radius:8px;background:var(--green-soft);color:var(--green);font-weight:700;margin-bottom:12px">✅ 已是最新 (v${escapeHtml(res.currentVersion)})</div>`;
+      const hasNative = Boolean(res.nativeUpdater?.installed);
+      const nativeHint = hasNative
+        ? `<span style="color:var(--green);font-weight:700">🟢 本地更新助手已就绪（${escapeHtml(res.nativeUpdater.mode === 'git' ? 'Git 模式' : 'ZIP 模式')}）</span>`
+        : `<span style="color:var(--amber)">⚪ 未注册本地更新助手（双击插件目录内 <code>install-updater.bat</code> / <code>install-updater.command</code> 即可启用一键直更）</span>`;
       const html = `
         ${statusHtml}
         <div style="font-size:13px;line-height:1.7;margin-bottom:12px">
           <div><strong>GitHub 仓库：</strong><a href="${escapeHtml(res.repoUrl)}" target="_blank" rel="noopener">${escapeHtml(res.repo)}</a></div>
           <div><strong>最新提交：</strong><code>${escapeHtml(commitInfo)}</code></div>
-          <div><strong>更新命令：</strong><code>${escapeHtml(res.gitPullCommand)}</code></div>
+          <div><strong>本地一键助手：</strong>${nativeHint}</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <a class="tool-btn accent" href="${escapeHtml(res.downloadZipUrl)}" target="_blank" rel="noopener">⬇ 下载最新 ZIP</a>
+          <button class="tool-btn accent" id="btn-ins-native-upd">⚡ 一键更新并重载</button>
+          <a class="tool-btn" href="${escapeHtml(res.downloadZipUrl)}" target="_blank" rel="noopener">⬇ 下载最新 ZIP</a>
           <button class="tool-btn" id="btn-ins-copy-pull">📋 复制 git pull</button>
           <a class="tool-btn" href="${escapeHtml(res.repoUrl)}" target="_blank" rel="noopener">↗ 打开 GitHub</a>
           ${res.hasUpdate && res.latestCommit?.sha ? `<button class="tool-btn" id="btn-ins-mark-seen">✓ 标记已知</button>` : ''}
-          <button class="tool-btn" id="btn-ins-reload">🔄 重载插件生效</button>
+          <button class="tool-btn" id="btn-ins-reload">🔄 重载插件</button>
         </div>
-        <p style="margin-top:12px;font-size:12px;color:var(--muted)">
-          拉取或解压覆盖本地目录后，点击「🔄 重载插件生效」（或在 <code>chrome://extensions</code> 点击刷新），本机已导入的 JSON 配置会保留在 <code>chrome.storage.local</code> 中，无需重新导入。
-        </p>`;
-      openInspector('GitHub 更新检查', res.repo, html, res.gitPullCommand);
+        <div id="ins-upd-msg" style="margin-top:12px;font-size:12.5px;color:var(--muted)">
+          已注册本地助手时，点击「⚡ 一键更新并重载」会自动同步最新代码并重载插件；浏览器内已导入的 JSON 配置会完整保留。
+        </div>`;
+      openInspector('GitHub 一键更新', res.repo, html, res.gitPullCommand);
+      document.getElementById('btn-ins-native-upd')?.addEventListener('click', async () => {
+        const uBtn = document.getElementById('btn-ins-native-upd');
+        const msgBox = document.getElementById('ins-upd-msg');
+        uBtn.disabled = true;
+        uBtn.textContent = '⏳ 正在更新…';
+        msgBox.textContent = '正在从 GitHub 同步最新代码到本地插件目录…';
+        try {
+          const upd = await sendMsg({ type: 'RUN_NATIVE_UPDATE', targetSha: res.latestCommit?.sha || '' });
+          msgBox.style.color = 'var(--green)';
+          msgBox.textContent = `✅ 更新成功（v${upd.previousVersion || res.currentVersion} → v${upd.newVersion || res.remoteVersion}），正在自动重载插件…`;
+          showToast('更新成功，正在重载插件…');
+        } catch (err) {
+          msgBox.style.color = 'var(--red)';
+          msgBox.textContent = `❌ ${err.message}`;
+          uBtn.disabled = false;
+          uBtn.textContent = '⚡ 一键更新并重载';
+        }
+      });
       document.getElementById('btn-ins-copy-pull')?.addEventListener('click', async () => {
         await navigator.clipboard.writeText(res.gitPullCommand);
         showToast(`已复制: ${res.gitPullCommand}`);

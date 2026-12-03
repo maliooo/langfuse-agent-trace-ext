@@ -31,11 +31,48 @@ import {
   buildLangfusePeekUrl,
   buildViewerParams,
 } from '../core/url_builder.js';
-import { checkGithubUpdate } from '../core/updater.js';
+import { checkGithubUpdate, normalizeGithubRepo } from '../core/updater.js';
 
 const LANGFUSE_SCRIPT_ID = 'lf-ext-langfuse-injector';
 const CHAT_SITE_SCRIPT_ID = 'lf-ext-chat-site-injector';
 const SIDEPANEL_TARGET_KEY = 'lf_ext_sidepanel_target';
+const NATIVE_UPDATER_HOST = 'com.langfuse_trace_ext.updater';
+
+function callNativeUpdater(payload) {
+  return new Promise((resolve) => {
+    if (!chrome.runtime?.sendNativeMessage) {
+      return resolve({ ok: false, installed: false, error: '当前浏览器不支持 Native Messaging' });
+    }
+    chrome.runtime.sendNativeMessage(NATIVE_UPDATER_HOST, payload, (resp) => {
+      if (chrome.runtime.lastError) {
+        const msg = chrome.runtime.lastError.message || 'Native host unavailable';
+        const notInstalled = /not found|forbidden|exited|specified native messaging host/i.test(msg);
+        return resolve({ ok: false, installed: false, notInstalled, error: msg });
+      }
+      if (!resp || typeof resp !== 'object') {
+        return resolve({ ok: false, installed: false, error: '本地更新助手返回空响应' });
+      }
+      resolve(resp);
+    });
+  });
+}
+
+async function pingNativeUpdater() {
+  const res = await callNativeUpdater({ action: 'ping' });
+  if (res.ok && res.installed) {
+    return {
+      installed: true,
+      mode: res.mode || 'zip',
+      platform: res.platform || '',
+      extDir: res.extDir || '',
+      currentVersion: res.currentVersion || '',
+    };
+  }
+  return {
+    installed: false,
+    error: res.error || '',
+  };
+}
 
 const sessionCache = new Map();
 const mediaCache = new Map();
@@ -515,18 +552,50 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const cfg = await loadConfig();
         const meta = await loadUpdateMeta();
         const manifest = chrome.runtime.getManifest();
-        const result = await checkGithubUpdate({
-          githubRepo: message.githubRepo || cfg.githubRepo,
-          currentVersion: manifest?.version || '1.0.0',
-          lastSeenSha: meta.lastSeenSha || '',
-        });
+        const [result, nativeUpdater] = await Promise.all([
+          checkGithubUpdate({
+            githubRepo: message.githubRepo || cfg.githubRepo,
+            currentVersion: manifest?.version || '1.0.0',
+            lastSeenSha: meta.lastSeenSha || '',
+          }),
+          pingNativeUpdater(),
+        ]);
         // Initialize lastSeenSha on very first check so initial state is clean
         if (!meta.lastSeenSha && result.latestCommit?.sha) {
           await saveUpdateMeta({ ...meta, lastSeenSha: result.latestCommit.sha, lastCheckedAt: result.checkedAt });
         } else {
           await saveUpdateMeta({ ...meta, lastCheckedAt: result.checkedAt });
         }
-        return result;
+        return { ...result, nativeUpdater };
+      }
+
+      case 'PING_NATIVE_UPDATER':
+        return await pingNativeUpdater();
+
+      case 'RUN_NATIVE_UPDATE': {
+        const cfg = await loadConfig();
+        const repo = normalizeGithubRepo(message.githubRepo || cfg.githubRepo);
+        const branch = message.branch || 'main';
+        const res = await callNativeUpdater({
+          action: 'update',
+          githubRepo: repo,
+          branch,
+        });
+        if (!res.ok) {
+          if (res.notInstalled) {
+            throw new Error(
+              '尚未注册本地一键更新助手：请打开插件所在文件夹，双击运行 install-updater.bat（macOS 双击 install-updater.command），注册一次后即可在插件内一键更新。',
+            );
+          }
+          throw new Error(res.error || '本地更新失败');
+        }
+        const meta = await loadUpdateMeta();
+        const newSha = res.sha || message.targetSha || meta.lastSeenSha || '';
+        await saveUpdateMeta({ ...meta, lastSeenSha: newSha, lastUpdatedAt: new Date().toISOString() });
+        if (message.autoReload !== false) {
+          setTimeout(() => chrome.runtime.reload(), 650);
+        }
+        return { ...res, reloading: message.autoReload !== false };
       }
 
       case 'MARK_UPDATE_SEEN': {

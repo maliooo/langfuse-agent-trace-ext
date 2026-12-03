@@ -31,12 +31,13 @@
     <section class="card">
       <div class="section-head">
         <div>
-          <h2>GitHub 更新管理</h2>
-          <p class="hint">点击检查 GitHub 最新版本 / 提交，支持一键下载最新 ZIP、复制 <code>git pull</code> 命令并在更新文件后一键重载插件（浏览器内的 JSON 配置不会丢失）。</p>
+          <h2>GitHub 一键更新</h2>
+          <p class="hint">首次双击插件目录中的 <code>install-updater.bat</code>（macOS 双击 <code>install-updater.command</code>）注册一次本地助手后，以后点「⚡ 一键更新」即可直接拉取 GitHub 最新版并自动重载生效（不会清空你的本地 JSON 配置）。</p>
         </div>
         <div class="env-controls">
-          <button id="btn-check-update" class="btn btn-primary btn-sm">⬆ 检查 GitHub 更新</button>
-          <button id="btn-reload-ext" class="btn btn-secondary btn-sm">🔄 重载插件生效</button>
+          <button id="btn-native-update" class="btn btn-primary btn-sm">⚡ 一键更新</button>
+          <button id="btn-check-update" class="btn btn-secondary btn-sm">⬆ 检查更新</button>
+          <button id="btn-reload-ext" class="btn btn-secondary btn-sm">🔄 重载插件</button>
         </div>
       </div>
       <div class="env-meta-grid">
@@ -45,8 +46,11 @@
           <input id="github-repo" type="text" placeholder="maliooo/langfuse-agent-trace-ext" />
         </label>
         <div class="field">
-          <span>当前安装版本</span>
-          <div id="local-version-text" style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;font-weight:600;color:#0f172a">v1.0.0</div>
+          <span>当前版本 &amp; 本地更新助手状态</span>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <div id="local-version-text" style="padding:7px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;font-weight:700;color:#0f172a">v1.2.0</div>
+            <div id="native-updater-status" style="font-size:12px;color:#64748b">检测本地更新助手中…</div>
+          </div>
         </div>
       </div>
       <div id="update-result" class="update-box" hidden></div>

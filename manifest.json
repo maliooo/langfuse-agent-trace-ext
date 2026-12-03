@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Langfuse Agent Trace Viewer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Quickly jump from web chat sessions to Langfuse v4 traces and visualize them as a clean Agent conversation stream (external JSON config).",
   "icons": {
     "16": "icons/icon16.png",
@@ -13,7 +13,8 @@
     "storage",
     "tabs",
     "sidePanel",
-    "scripting"
+    "scripting",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "http://*/*",
@@ -46,5 +47,6 @@
         "<all_urls>"
       ]
     }
-  ]
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuNr6GEySTIcFPezbDc0msZKBRZYBflHWusU2w5E9Qq+T+VAHCVzZJOL+EwARdoETDXM1oh7Sr7GyTeAzemYU/92IijFXZUR4bBcIsiaeisxXvEB/93XyB7tf3FqMZK06SPw1WNWyXQcDh7a9HTStFLfnJ58IqmZg/BCgrKRfmV/LTZKuMLS/Y+nAjxcxWuuPBTdAoQaLY3/cgKOBNn7Xf5NDEX7euke18DM/BXPk5AmhxXv0jrl93vxnKzXGUlyPWOwtTujmgKY4wPXPcxxMSXwDBQhVB187cIS30GJQE3ILqygxqo240odhhqQn+tKYFDL9XeSg8uYaDAcDVKhbkQIDAQAB"
 }

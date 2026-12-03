@@ -32,22 +32,35 @@ async function handleCheckUpdate() {
     const res = await sendMsg({ type: 'CHECK_GITHUB_UPDATE' });
     banner.className = `update-banner ${res.hasUpdate ? '' : 'ok'}`;
     const shortCommit = res.latestCommit ? ` · ${res.latestCommit.shortSha}` : '';
+    const hasNative = Boolean(res.nativeUpdater?.installed);
     banner.innerHTML = `
       <div><strong>${res.hasUpdate ? '🆕 发现 GitHub 更新' : '✅ 已是最新版本'}</strong> (v${escapeHtml(res.currentVersion)} / 远端 v${escapeHtml(res.remoteVersion)}${escapeHtml(shortCommit)})</div>
       ${res.latestCommit?.message ? `<div style="opacity:0.85">${escapeHtml(res.latestCommit.message)}</div>` : ''}
       <div class="update-banner-actions">
-        <button class="btn-mini accent" id="pop-upd-zip">⬇ 下载 ZIP</button>
+        <button class="btn-mini accent" id="pop-upd-native">${hasNative ? '⚡ 一键更新并重载' : '⚡ 一键更新'}</button>
+        <button class="btn-mini" id="pop-upd-zip">⬇ ZIP</button>
         <button class="btn-mini" id="pop-upd-git">⧉ git pull</button>
-        <button class="btn-mini" id="pop-upd-repo">↗ GitHub</button>
-        <button class="btn-mini" id="pop-upd-reload">🔄 重载插件</button>
+        <button class="btn-mini" id="pop-upd-reload">🔄 重载</button>
       </div>
     `;
+    document.getElementById('pop-upd-native')?.addEventListener('click', async () => {
+      const btn = document.getElementById('pop-upd-native');
+      btn.disabled = true;
+      btn.textContent = '⏳ 更新中…';
+      try {
+        const upd = await sendMsg({ type: 'RUN_NATIVE_UPDATE', targetSha: res.latestCommit?.sha || '' });
+        banner.className = 'update-banner up-to-date';
+        banner.textContent = `✅ 已更新至 v${upd.newVersion || res.remoteVersion}，正在自动重载插件…`;
+      } catch (err) {
+        banner.className = 'update-banner err';
+        banner.textContent = `❌ ${err.message}`;
+      }
+    });
     document.getElementById('pop-upd-zip')?.addEventListener('click', () => sendMsg({ type: 'OPEN_URL', url: res.downloadZipUrl }));
     document.getElementById('pop-upd-git')?.addEventListener('click', async () => {
       await navigator.clipboard.writeText(res.gitPullCommand);
       document.getElementById('pop-upd-git').textContent = '✓ 已复制';
     });
-    document.getElementById('pop-upd-repo')?.addEventListener('click', () => sendMsg({ type: 'OPEN_URL', url: res.repoUrl }));
     document.getElementById('pop-upd-reload')?.addEventListener('click', () => sendMsg({ type: 'RELOAD_EXTENSION' }).catch(() => {}));
   } catch (err) {
     banner.className = 'update-banner err';

@@ -6,3 +6,7 @@ config.local.json
 node_modules/
 .DS_Store
 Thumbs.db
+updater/host_manifest.json
+updater/*.log
+__pycache__/
+*.pyc

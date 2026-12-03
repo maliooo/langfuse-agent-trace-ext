@@ -250,6 +250,42 @@ async function importJsonText(text, sourceLabel) {
   }
 }
 
+function renderNativeUpdaterStatus(status) {
+  const el = document.getElementById('native-updater-status');
+  if (!el) return;
+  if (status?.installed) {
+    const modeText = status.mode === 'git' ? 'Git 自动拉取模式' : 'GitHub ZIP 自动覆盖模式';
+    el.style.color = '#15803d';
+    el.textContent = `🟢 本地一键更新已就绪（${modeText}）`;
+  } else {
+    el.style.color = '#b45309';
+    el.innerHTML = `⚪ 未注册本地助手：双击目录内 <code>install-updater.bat</code>（macOS 为 <code>.command</code>）即可启用一键直更`;
+  }
+}
+
+async function runNativeOneClickUpdate(targetSha = '') {
+  const box = document.getElementById('update-result');
+  const btn = document.getElementById('btn-native-update');
+  box.hidden = false;
+  box.className = 'update-box';
+  box.textContent = '⏳ 正在通过本地更新助手从 GitHub 拉取最新版本（不会修改你的 config.local.json）…';
+  if (btn) btn.disabled = true;
+
+  try {
+    const repoInput = document.getElementById('github-repo').value.trim();
+    const res = await sendMsg({ type: 'RUN_NATIVE_UPDATE', githubRepo: repoInput, targetSha });
+    const methodLabel = res.method === 'git' ? 'git pull' : 'GitHub ZIP';
+    box.className = 'update-box up-to-date';
+    box.innerHTML = `<strong>✅ 更新成功（${escapeAttr(methodLabel)}）！</strong> v${escapeAttr(res.previousVersion || '?')} → v${escapeAttr(res.newVersion || '?')}，正在自动重载插件使其生效…`;
+    showToast('✅ 更新完成，正在自动重载插件…', 'ok');
+  } catch (err) {
+    box.className = 'update-box err';
+    box.innerHTML = `<strong>❌ 一键更新未完成：</strong>${escapeAttr(err.message)}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function runGithubUpdateCheck() {
   const box = document.getElementById('update-result');
   box.hidden = false;
@@ -259,9 +295,11 @@ async function runGithubUpdateCheck() {
   try {
     const repoInput = document.getElementById('github-repo').value.trim();
     const res = await sendMsg({ type: 'CHECK_GITHUB_UPDATE', githubRepo: repoInput });
+    renderNativeUpdaterStatus(res.nativeUpdater);
     const commitInfo = res.latestCommit
       ? `最新提交 <code>${escapeAttr(res.latestCommit.shortSha)}</code>：${escapeAttr(res.latestCommit.message)} (${res.latestCommit.date ? new Date(res.latestCommit.date).toLocaleString('zh-CN') : ''})`
       : '';
+    const hasNative = Boolean(res.nativeUpdater?.installed);
 
     box.className = `update-box ${res.hasUpdate ? 'has-update' : 'up-to-date'}`;
     box.innerHTML = `
@@ -271,16 +309,24 @@ async function runGithubUpdateCheck() {
           <span style="margin-left:8px">本地 v${escapeAttr(res.currentVersion)} · 远端 v${escapeAttr(res.remoteVersion)}</span>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-upd-zip">⬇ 下载最新 ZIP</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-upd-native">${hasNative ? '⚡ 立即一键更新并重载' : '⚡ 一键更新（需先注册助手）'}</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-zip">⬇ 下载 ZIP</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-git">⧉ 复制 git pull</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-repo">↗ 打开 GitHub</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-repo">↗ GitHub</button>
           ${res.hasUpdate && res.latestCommit?.sha ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-upd-seen">✓ 标为已更新</button>` : ''}
         </div>
       </div>
       ${commitInfo ? `<div style="margin-top:6px;font-size:12px;color:#475569">${commitInfo}</div>` : ''}
-      <div style="margin-top:6px;font-size:11.5px;color:#64748b">更新方式：若使用 Git 克隆，在目录执行 <code>${escapeAttr(res.gitPullCommand)}</code>；或下载 ZIP 覆盖解压后点击右上角「🔄 重载插件生效」（已导入的 JSON 配置保存在浏览器中不受影响）。</div>
+      <div style="margin-top:6px;font-size:11.5px;color:#64748b">${
+        hasNative
+          ? '已检测到本地更新助手，点击「⚡ 立即一键更新并重载」将直接同步最新文件并自动重载插件（本地 JSON 配置保持不变）。'
+          : '想在插件内直接一键更新？双击插件目录中的 <code>install-updater.bat</code>（macOS 双击 <code>install-updater.command</code>）注册一次即可；或手动下载 ZIP / <code>git pull</code> 后点「🔄 重载插件」。'
+      }</div>
     `;
 
+    document.getElementById('btn-upd-native')?.addEventListener('click', () => {
+      runNativeOneClickUpdate(res.latestCommit?.sha || '');
+    });
     document.getElementById('btn-upd-zip')?.addEventListener('click', () => {
       sendMsg({ type: 'OPEN_URL', url: res.downloadZipUrl });
     });
@@ -305,7 +351,9 @@ async function runGithubUpdateCheck() {
 async function init() {
   config = await sendMsg({ type: 'GET_CONFIG' });
   renderAll();
+  sendMsg({ type: 'PING_NATIVE_UPDATER' }).then(renderNativeUpdaterStatus).catch(() => renderNativeUpdaterStatus(null));
 
+  document.getElementById('btn-native-update').addEventListener('click', () => runNativeOneClickUpdate(''));
   document.getElementById('btn-check-update').addEventListener('click', runGithubUpdateCheck);
   document.getElementById('btn-reload-ext').addEventListener('click', () => {
     showToast('正在重载插件…', 'ok');
