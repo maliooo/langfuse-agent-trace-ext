@@ -120,6 +120,99 @@ export function extractMediaTokens(value) {
   return found;
 }
 
+function classifyArtifactImage(img, art) {
+  const hint = `${img?.name || ''} ${img?.path || ''}`.toLowerCase();
+  const cat = String(art?.category || '').toLowerCase();
+  if (/annot|mark|stroke|bbox|overlay/.test(hint)) return { tag: '标注图', tagKind: 'annot' };
+  if (/mask/.test(hint)) return { tag: '遮罩 Mask', tagKind: 'mask' };
+  if (/grid/.test(hint)) return { tag: '坐标网格', tagKind: 'grid' };
+  if (cat === 'gen') return { tag: '生图结果', tagKind: 'gen' };
+  if (cat === 'show' || /^outputs\//i.test(img?.path || '')) return { tag: '交付成品', tagKind: 'output' };
+  if (cat === 'look' || /\blook/.test(hint)) return { tag: '拼图核查', tagKind: 'look' };
+  if (cat === 'check') return { tag: '过程图', tagKind: 'check' };
+  return { tag: '产物图片', tagKind: 'artifact' };
+}
+
+/**
+ * Extract direct HTTP(S) image URLs from structured tool `artifact` / `artifact.artifacts[]`
+ * payloads (e.g. annotated images, coordinate grids, generated outputs, side-by-side checks).
+ */
+export function extractArtifactImages(value, { toolCallId = null } = {}) {
+  const parsed = safeJsonParse(value);
+  if (!parsed || typeof parsed !== 'object') return [];
+
+  const targets = [];
+  if (Array.isArray(parsed.messages)) {
+    const matched = toolCallId
+      ? parsed.messages.filter((m) => m && m.tool_call_id === toolCallId)
+      : [];
+    targets.push(...(matched.length > 0 ? matched : parsed.messages));
+  } else if (Array.isArray(parsed)) {
+    targets.push(...parsed);
+  } else {
+    targets.push(parsed);
+  }
+
+  const found = [];
+  const seenUrls = new Set();
+
+  function collectFromArtifact(art) {
+    if (!art || typeof art !== 'object') return;
+    // Walk nested artifacts[] FIRST to preserve chronological step order (e.g. annot -> gen)
+    if (Array.isArray(art.artifacts)) {
+      for (const sub of art.artifacts) collectFromArtifact(sub);
+    }
+    const imgs = Array.isArray(art.images)
+      ? art.images
+      : (art.url && art.kind === 'image' ? [art] : []);
+    for (const img of imgs) {
+      const url = typeof img === 'string' ? img : img?.url;
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
+      if (seenUrls.has(url)) continue;
+      seenUrls.add(url);
+
+      const name = (typeof img === 'object' && img?.name) || url.split('/').pop()?.split('?')[0] || 'image';
+      const imgPath = (typeof img === 'object' && img?.path) || '';
+      const shortPath = shortenWorkspacePath(imgPath) || name;
+      const { tag, tagKind } = classifyArtifactImage(
+        typeof img === 'object' ? img : { name },
+        art,
+      );
+      const dims = (typeof img === 'object' && img?.width && img?.height)
+        ? `${img.width}×${img.height}`
+        : '';
+      const mime = /\.jpe?g(\?|$)/i.test(url)
+        ? 'image/jpeg'
+        : /\.webp(\?|$)/i.test(url)
+          ? 'image/webp'
+          : 'image/png';
+
+      found.push({
+        mediaId: `url:${url}`,
+        url,
+        mime,
+        source: 'artifact_url',
+        name,
+        path: imgPath || name,
+        width: (typeof img === 'object' && img?.width) || null,
+        height: (typeof img === 'object' && img?.height) || null,
+        category: art.category || '',
+        role: art.role || '',
+        tag,
+        tagKind,
+        label: `[${tag}] ${shortPath}${dims ? ` (${dims})` : ''}`,
+      });
+    }
+  }
+
+  for (const item of targets) {
+    if (item && typeof item === 'object' && item.artifact) {
+      collectFromArtifact(item.artifact);
+    }
+  }
+  return found;
+}
+
 export function extractTextFromContent(content) {
   if (content == null) return '';
   if (typeof content === 'string') return content;
@@ -499,11 +592,24 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     outputText = parsedOut;
   }
 
-  // Collect media from BOTH toolObs.output AND parent CHAIN:tools.output (VisualEvidence!)
+  // Collect media from BOTH toolObs.output AND parent CHAIN:tools.output
+  // (Langfuse VisualEvidence tokens + structured tool artifact image URLs such as annotated images!)
   const mediaFromTool = extractMediaTokens(toolObs.output);
-  const mediaFromChain = parentChainObs ? extractMediaTokens(parentChainObs.output) : [];
+  let mediaFromChain = [];
+  if (parentChainObs) {
+    const chainParsed = safeJsonParse(parentChainObs.output);
+    if (toolCallId && Array.isArray(chainParsed?.messages)) {
+      const matchedMsgs = chainParsed.messages.filter((m) => m && m.tool_call_id === toolCallId);
+      mediaFromChain = extractMediaTokens(matchedMsgs.length > 0 ? matchedMsgs : chainParsed.messages);
+    } else {
+      mediaFromChain = extractMediaTokens(parentChainObs.output);
+    }
+  }
+  const artifactFromTool = extractArtifactImages(toolObs.output, { toolCallId });
+  const artifactFromChain = parentChainObs ? extractArtifactImages(parentChainObs.output, { toolCallId }) : [];
+
   const mediaMap = new Map();
-  for (const m of [...mediaFromTool, ...mediaFromChain]) {
+  for (const m of [...mediaFromTool, ...mediaFromChain, ...artifactFromTool, ...artifactFromChain]) {
     if (!mediaMap.has(m.mediaId)) mediaMap.set(m.mediaId, m);
   }
   const media = Array.from(mediaMap.values());
@@ -592,6 +698,9 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     const cmd = args.command || '';
     summary = desc || (cmd.length > 80 ? `${cmd.slice(0, 80)}…` : cmd) || '执行命令';
 
+    const hasAnnotMedia = media.some((m) => m.tagKind === 'annot');
+    const hasGenMedia = media.some((m) => m.tagKind === 'gen');
+
     if (primaryJson) {
       if (primaryJson.ok === false) {
         badge = { text: `❌ ${primaryJson.status || '失败'}`, tone: 'red' };
@@ -599,16 +708,30 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
         badge = { text: `⏳ 后台轮询 ${primaryJson.rid || ''}`.trim(), tone: 'amber' };
       } else if (primaryJson.task_id || primaryJson.image_ids) {
         const outFile = primaryJson.output ? ` → ${primaryJson.output}` : '';
-        badge = { text: `🎨 生图完成 #${primaryJson.task_id || ''}${outFile}`, tone: 'green' };
+        badge = {
+          text: `${hasAnnotMedia ? '🏷 标注 + ' : ''}🎨 生图完成 #${primaryJson.task_id || ''}${outFile}`,
+          tone: 'green',
+        };
       } else if (primaryJson.saved === 'goal.json') {
         badge = { text: '🎯 生成规划 goal.json', tone: 'blue' };
       } else if (primaryJson.out && primaryJson.size) {
         badge = { text: `🖼 产出 ${primaryJson.out}`, tone: 'teal' };
       }
-    } else if (cmd.includes('gen.py')) {
-      badge = { text: '🎨 生图脚本', tone: 'indigo' };
-    } else if (cmd.includes('verify') || cmd.includes('eval')) {
-      badge = { text: '🔍 验收脚本', tone: 'purple' };
+    }
+    if (!badge) {
+      if (hasAnnotMedia && hasGenMedia) {
+        badge = { text: '🏷 标注图 + 🎨 生图', tone: 'green' };
+      } else if (hasAnnotMedia) {
+        badge = { text: '🏷 标注图', tone: 'amber' };
+      } else if (hasGenMedia) {
+        badge = { text: '🎨 生图完成', tone: 'green' };
+      } else if (media.length > 0) {
+        badge = { text: `🖼 ${media[0].tag || '产物图片'} (${media.length}图)`, tone: 'teal' };
+      } else if (cmd.includes('gen.py')) {
+        badge = { text: '🎨 生图脚本', tone: 'indigo' };
+      } else if (cmd.includes('verify') || cmd.includes('eval')) {
+        badge = { text: '🔍 验收脚本', tone: 'purple' };
+      }
     }
   } else if (name === 'task') {
     semanticKind = 'subagent';
@@ -876,8 +999,8 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0) 
         allMedia.push({
           ...m,
           stepIndex: currentStep ? currentStep.stepIndex : 0,
-          label: tool.pathHint ? shortenWorkspacePath(tool.pathHint) : tool.summary,
-          pathHint: tool.pathHint,
+          label: m.label || (tool.pathHint ? shortenWorkspacePath(tool.pathHint) : tool.summary),
+          pathHint: m.path || tool.pathHint,
         });
       }
     }
@@ -954,7 +1077,10 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0) 
         for (const t of tools) handleTool(t, child);
       } else {
         // Sometimes CHAIN:tools itself has output without child TOOL obs
-        const extraMedia = extractMediaTokens(child.output);
+        const extraMedia = [
+          ...extractMediaTokens(child.output),
+          ...extractArtifactImages(child.output),
+        ];
         if (extraMedia.length > 0) {
           for (const m of extraMedia) {
             if (!globalSeenMedia.has(m.mediaId)) {
@@ -962,8 +1088,8 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0) 
               allMedia.push({
                 ...m,
                 stepIndex: currentStep ? currentStep.stepIndex : 0,
-                label: '工具输出图片',
-                pathHint: null,
+                label: m.label || '工具输出图片',
+                pathHint: m.path || null,
               });
             }
           }

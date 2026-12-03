@@ -73,6 +73,13 @@ export function exportConversationToMarkdown(conversations, { projectName = '', 
           lines.push(`  ${tool.args.command}`);
           lines.push('  ```');
         }
+        if (tool.media?.length) {
+          for (const m of tool.media) {
+            if (m.url) {
+              lines.push(`  - ![${m.label || m.name || 'image'}](${m.url})`);
+            }
+          }
+        }
         if (tool.detailPreview) {
           const clipped = tool.detailPreview.length > 2000
             ? `${tool.detailPreview.slice(0, 2000)}\n... (已截断)`
@@ -115,11 +122,11 @@ export function exportConversationToHtml(conversations, { projectName = '', sess
   const mediaCards = [];
   for (const conv of list) {
     for (const item of conv.allMedia || []) {
-      const resolved = mediaMap[item.mediaId];
-      if (resolved?.url) {
+      const url = item.url || mediaMap[item.mediaId]?.url;
+      if (url) {
         mediaCards.push(
           `<figure style="margin:0;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff">` +
-          `<img src="${escapeHtml(resolved.url)}" style="width:100%;max-height:280px;object-fit:contain;background:#f8fafc" />` +
+          `<img src="${escapeHtml(url)}" style="width:100%;max-height:280px;object-fit:contain;background:#f8fafc" />` +
           `<figcaption style="padding:6px 10px;font-size:12px;color:#475569">Step ${item.stepIndex} · ${escapeHtml(item.label || item.mediaId)}</figcaption>` +
           `</figure>`,
         );

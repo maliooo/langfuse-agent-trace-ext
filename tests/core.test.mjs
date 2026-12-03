@@ -17,6 +17,7 @@ import {
 import {
   parsePythonDictFallback,
   extractMediaTokens,
+  extractArtifactImages,
   parseOpeningMessage,
   splitGenerationInput,
   parseGenerationOutput,
@@ -434,4 +435,71 @@ test('Markdown renderer escapes HTML safely and renders blocks', () => {
   assert.ok(html.includes('&lt;script&gt;'));
   assert.ok(html.includes('<strong>加粗</strong>'));
   assert.ok(html.includes('<ul class="md-ul">'));
+});
+
+test('extractArtifactImages parses nested annot + gen artifacts, preserves order, dedupes & exports', () => {
+  const chainOut = {
+    messages: [
+      {
+        type: 'tool',
+        name: 'execute',
+        tool_call_id: 'call_annot_1',
+        artifact: {
+          kind: 'image',
+          role: 'primary',
+          category: 'gen',
+          images: [{ name: 'gen1.png', url: 'https://cdn.example.com/work/out_01.png', path: 'work/out_01.png', width: 1024, height: 1024 }],
+          artifacts: [
+            {
+              kind: 'image',
+              role: 'process',
+              category: 'check',
+              images: [{ name: 'plan_annot.png', url: 'https://cdn.example.com/work/plan_annot.png', path: 'work/t1/plan_annot.png', width: 1557, height: 1884 }],
+            },
+            {
+              kind: 'image',
+              role: 'primary',
+              category: 'gen',
+              images: [{ name: 'gen1.png', url: 'https://cdn.example.com/work/out_01.png', path: 'work/out_01.png', width: 1024, height: 1024 }],
+            },
+          ],
+        },
+      },
+      {
+        type: 'tool',
+        name: 'execute',
+        tool_call_id: 'call_other_2',
+        artifact: {
+          kind: 'image',
+          role: 'process',
+          category: 'check',
+          images: [{ name: 'grid.jpg', url: 'https://cdn.example.com/work/grid.jpg', path: 'work/grid.jpg' }],
+        },
+      },
+    ],
+  };
+
+  const imgs = extractArtifactImages(chainOut, { toolCallId: 'call_annot_1' });
+  assert.equal(imgs.length, 2, 'dedupes outer gen1.png and isolates by toolCallId');
+  assert.equal(imgs[0].tag, '标注图');
+  assert.equal(imgs[0].tagKind, 'annot');
+  assert.equal(imgs[0].url, 'https://cdn.example.com/work/plan_annot.png');
+  assert.equal(imgs[1].tag, '生图结果');
+  assert.equal(imgs[1].tagKind, 'gen');
+
+  const conv = parseTraceToConversation([
+    { id: 'r1', traceId: 'tr-annot', isRootObservation: true, parentObservationId: null, type: 'CHAIN', name: 'LangGraph', startTime: '2026-12-03T07:00:00Z', latency: 30, input: '{"messages":[{"role":"user","content":"标注改图"}]}' },
+    { id: 'm1', traceId: 'tr-annot', parentObservationId: 'r1', type: 'CHAIN', name: 'model', startTime: '2026-12-03T07:00:01Z', latency: 2 },
+    { id: 'g1', traceId: 'tr-annot', parentObservationId: 'm1', type: 'GENERATION', name: 'ChatModel', startTime: '2026-12-03T07:00:01Z', latency: 2, output: JSON.stringify({ role: 'assistant', tool_calls: [{ id: 'call_annot_1', name: 'execute', args: { command: 'annot.py render && gen.py image', description: '标注并生图' } }] }) },
+    { id: 'c1', traceId: 'tr-annot', parentObservationId: 'r1', type: 'CHAIN', name: 'tools', startTime: '2026-12-03T07:00:03Z', latency: 20, output: JSON.stringify(chainOut) },
+    { id: 't1', traceId: 'tr-annot', parentObservationId: 'c1', type: 'TOOL', name: 'execute', startTime: '2026-12-03T07:00:03Z', latency: 20, metadata: { tool_call_id: 'call_annot_1' }, output: JSON.stringify({ content: '{"ok":true,"task_id":101,"output":"work/out_01.png"}', tool_call_id: 'call_annot_1', status: 'success' }) },
+  ]);
+  assert.equal(conv.steps[0].tools[0].media.length, 2);
+  assert.ok(conv.steps[0].tools[0].badge.text.includes('标注'));
+  assert.equal(conv.allMedia.length, 2);
+
+  const html = exportConversationToHtml([conv], { sessionId: 's1' });
+  assert.ok(html.includes('https://cdn.example.com/work/plan_annot.png'));
+  const md = exportConversationToMarkdown([conv], { sessionId: 's1' });
+  assert.ok(md.includes('https://cdn.example.com/work/plan_annot.png'));
 });

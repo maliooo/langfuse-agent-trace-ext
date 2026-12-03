@@ -64,22 +64,51 @@ function activeConversations() {
   return single ? [single] : [];
 }
 
+function normMediaPath(p) {
+  return String(p || '')
+    .replace(/^\/home\/user\/workspace\//, '')
+    .replace(/^\/+/, '')
+    .trim();
+}
+
 function getAllActiveMedia() {
-  const seen = new Set();
+  const seenIds = new Set();
   const list = [];
   for (const conv of activeConversations()) {
+    // Track artifact_url paths within this trace so immediately-following read_file copies don't duplicate in Gallery
+    const artifactPaths = new Set();
     for (const m of conv.allMedia || []) {
-      if (seen.has(m.mediaId)) continue;
-      seen.add(m.mediaId);
+      if (m.source === 'artifact_url' && m.pathHint) {
+        artifactPaths.add(normMediaPath(m.pathHint));
+      }
+    }
+    for (const m of conv.allMedia || []) {
+      if (seenIds.has(m.mediaId)) continue;
+      if (m.source !== 'artifact_url' && m.pathHint && artifactPaths.has(normMediaPath(m.pathHint))) {
+        continue;
+      }
+      seenIds.add(m.mediaId);
       list.push(m);
     }
   }
   return list;
 }
 
+function getMediaUrl(m) {
+  if (!m) return '';
+  return m.url || state.mediaMap[m.mediaId]?.url || '';
+}
+
 async function resolveMediaForActive() {
-  const media = getAllActiveMedia();
-  const missing = media.map((m) => m.mediaId).filter((id) => !state.mediaMap[id]?.url);
+  const missingSet = new Set();
+  for (const conv of activeConversations()) {
+    for (const m of conv.allMedia || []) {
+      if (!m.url && m.mediaId && !state.mediaMap[m.mediaId]?.url) {
+        missingSet.add(m.mediaId);
+      }
+    }
+  }
+  const missing = Array.from(missingSet);
   if (missing.length === 0 || !state.projectId) return;
   try {
     const res = await sendMsg({
@@ -495,17 +524,23 @@ function langfuseObsDeepLink(conv, obsId) {
 function renderMediaStrip(mediaList) {
   if (!mediaList || mediaList.length === 0) return '';
   const items = mediaList.map((m) => {
+    const url = getMediaUrl(m);
     const resolved = state.mediaMap[m.mediaId];
     const cap = m.label || m.pathHint || m.mediaId;
-    if (resolved?.url) {
+    const tagBadge = m.tag
+      ? `<span class="media-tag media-tag-${escapeHtml(m.tagKind || 'artifact')}">${escapeHtml(m.tag)}</span>`
+      : '';
+    if (url) {
       return `
-        <div class="media-thumb" data-lightbox-url="${escapeHtml(resolved.url)}" data-lightbox-cap="${escapeHtml(cap)}">
-          <img src="${escapeHtml(resolved.url)}" alt="${escapeHtml(cap)}" loading="lazy" />
+        <div class="media-thumb" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}">
+          ${tagBadge}
+          <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" />
           <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
         </div>`;
     }
     return `
       <div class="media-thumb">
+        ${tagBadge}
         <div class="media-placeholder">${resolved?.error ? `❌ ${escapeHtml(resolved.error)}` : '🖼 加载图片中…'}</div>
         <div class="media-thumb-cap">${escapeHtml(cap)}</div>
       </div>`;
@@ -521,11 +556,11 @@ function renderToolCard(tool, conv, stepKey) {
 
   let bodyHtml = '';
 
-  // VisualEvidence / Tool images
+  // VisualEvidence / Tool artifact images (annotations, grids, generated outputs, etc.)
   if (tool.media.length > 0) {
     bodyHtml += renderMediaStrip(tool.media.map((m) => ({
       ...m,
-      label: tool.pathHint ? `${tool.name} · ${tool.pathHint}` : tool.summary,
+      label: m.label || (tool.pathHint ? `${tool.name} · ${tool.pathHint}` : tool.summary),
     })));
   }
 
@@ -892,7 +927,7 @@ function renderGalleryView() {
   const stage = document.getElementById('stage');
   const media = getAllActiveMedia();
   if (media.length === 0) {
-    stage.innerHTML = `<div class="state-box"><div>当前 Trace 未检测到 Langfuse 内联媒体图片（<code>@@@langfuseMedia@@@</code>）。</div></div>`;
+    stage.innerHTML = `<div class="state-box"><div>当前 Trace 未检测到内联媒体图片或工具产物图片。</div></div>`;
     return;
   }
 
@@ -900,8 +935,8 @@ function renderGalleryView() {
   const rightIdx = Math.min(media.length > 1 ? state.compareRightIdx : 0, media.length - 1);
   const leftM = media[leftIdx];
   const rightM = media[rightIdx];
-  const leftRes = state.mediaMap[leftM.mediaId];
-  const rightRes = state.mediaMap[rightM.mediaId];
+  const leftUrl = getMediaUrl(leftM);
+  const rightUrl = getMediaUrl(rightM);
 
   const optionsHtml = (selectedIdx) =>
     media
@@ -922,26 +957,31 @@ function renderGalleryView() {
         </div>
         <div class="compare-grid">
           <div class="compare-pane">
-            ${leftRes?.url ? `<img src="${escapeHtml(leftRes.url)}" data-lightbox-url="${escapeHtml(leftRes.url)}" data-lightbox-cap="${escapeHtml(leftM.label || leftM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
+            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="${escapeHtml(leftM.label || leftM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
             <div class="compare-pane-cap">左图 · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}</div>
           </div>
           <div class="compare-pane">
-            ${rightRes?.url ? `<img src="${escapeHtml(rightRes.url)}" data-lightbox-url="${escapeHtml(rightRes.url)}" data-lightbox-cap="${escapeHtml(rightM.label || rightM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
+            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="${escapeHtml(rightM.label || rightM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
             <div class="compare-pane-cap">右图 · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}</div>
           </div>
         </div>
       </div>` : ''}
 
       <div>
-        <h3 style="margin:0 0 10px;font-size:14px">全部视觉图片 (${media.length} 张)</h3>
+        <h3 style="margin:0 0 10px;font-size:14px">全部视觉与产物图片 (${media.length} 张)</h3>
         <div class="gallery-grid">
           ${media
             .map((m, i) => {
+              const url = getMediaUrl(m);
               const res = state.mediaMap[m.mediaId];
               const cap = `#${i + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId}`;
+              const tagBadge = m.tag
+                ? `<span class="media-tag media-tag-${escapeHtml(m.tagKind || 'artifact')}">${escapeHtml(m.tag)}</span>`
+                : '';
               return `
-                <div class="media-thumb" ${res?.url ? `data-lightbox-url="${escapeHtml(res.url)}" data-lightbox-cap="${escapeHtml(cap)}"` : ''}>
-                  ${res?.url ? `<img src="${escapeHtml(res.url)}" alt="${escapeHtml(cap)}" />` : `<div class="media-placeholder">${res?.error || '加载中…'}</div>`}
+                <div class="media-thumb" ${url ? `data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}"` : ''}>
+                  ${tagBadge}
+                  ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" />` : `<div class="media-placeholder">${res?.error || '加载中…'}</div>`}
                   <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
                 </div>`;
             })
