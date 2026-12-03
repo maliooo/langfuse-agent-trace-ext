@@ -496,8 +496,11 @@ export function calculateConversationsCost(conversations, pricing) {
     }
   }
 
+  const distinctTurns = new Set(list.map((c) => c.turnNum).filter((n) => n != null));
+  const multiTurn = distinctTurns.size > 1;
   list.forEach((conv, idx) => {
-    const lbl = conv.opening?.roleLabel || `Trace ${idx + 1}`;
+    const roleLbl = conv.opening?.roleLabel || `Trace ${idx + 1}`;
+    const lbl = multiTurn && conv.turnNum != null ? `第${conv.turnNum}轮 · ${roleLbl}` : roleLbl;
     walkConversation(conv, lbl);
   });
 

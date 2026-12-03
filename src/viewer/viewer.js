@@ -24,6 +24,7 @@ const state = {
   selectedTurnId: '',
   selectedTraceId: '',
   combineTurnMode: false, // when true, renders all traces of selectedTurnId sequentially
+  combineSessionMode: false, // when true, renders ALL turns & traces across the whole session sequentially
   turns: [], // from LOAD_SESSION / RESOLVE_SESSION
   sessionUrl: '',
   loadedTraces: new Map(), // traceId -> { conversation, langfuseTraceUrl, langfusePeekUrl, truncated }
@@ -62,7 +63,16 @@ function showToast(text) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
 }
 
+function getAllSessionTraceIds() {
+  return state.turns.flatMap((t) => (t.traces || []).map((tr) => tr.traceId)).filter(Boolean);
+}
+
 function activeConversations() {
+  if (state.combineSessionMode && state.turns.length > 0) {
+    return getAllSessionTraceIds()
+      .map((id) => state.loadedTraces.get(id)?.conversation)
+      .filter(Boolean);
+  }
   if (state.combineTurnMode && state.selectedTurnId) {
     const turn = state.turns.find((t) => t.turnId === state.selectedTurnId);
     if (turn) {
@@ -85,6 +95,7 @@ function normMediaPath(p) {
 function getAllActiveMedia() {
   const seenIds = new Set();
   const list = [];
+  const multiTurn = state.combineSessionMode && state.turns.length > 1;
   for (const conv of activeConversations()) {
     // Track artifact_url paths within this trace so immediately-following read_file copies don't duplicate in Gallery
     const artifactPaths = new Set();
@@ -93,13 +104,14 @@ function getAllActiveMedia() {
         artifactPaths.add(normMediaPath(m.pathHint));
       }
     }
+    const turnPrefix = multiTurn && conv.turnNum != null ? `[第${conv.turnNum}轮] ` : '';
     for (const m of conv.allMedia || []) {
       if (seenIds.has(m.mediaId)) continue;
       if (m.source !== 'artifact_url' && m.pathHint && artifactPaths.has(normMediaPath(m.pathHint))) {
         continue;
       }
       seenIds.add(m.mediaId);
-      list.push(m);
+      list.push(turnPrefix ? { ...m, label: `${turnPrefix}${m.label || m.pathHint || m.mediaId}` } : m);
     }
   }
   return list;
@@ -153,6 +165,22 @@ async function ensureTraceLoaded(traceId, forceRefresh = false) {
   return res;
 }
 
+async function loadTracesBatched(traceIds, forceRefresh = false, { onProgress = null, concurrency = 4 } = {}) {
+  const unique = Array.from(new Set(traceIds.filter(Boolean)));
+  const total = unique.length;
+  let done = 0;
+  for (let i = 0; i < unique.length; i += concurrency) {
+    const batch = unique.slice(i, i + concurrency);
+    await Promise.all(
+      batch.map(async (id) => {
+        await ensureTraceLoaded(id, forceRefresh);
+        done++;
+        if (onProgress) onProgress(done, total);
+      }),
+    );
+  }
+}
+
 async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, observationId, forceRefresh = false, silent = false }) {
   const stage = document.getElementById('stage');
   const prevScrollTop = stage.scrollTop;
@@ -193,12 +221,13 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
         const t = state.turns.find((x) => x.turnId === turnId);
         if (t && t.traces.length > 0) {
           state.selectedTurnId = t.turnId;
+          state.combineSessionMode = false;
           state.combineTurnMode = !traceId && t.traces.length > 1;
           state.selectedTraceId = traceId || t.traces[0].traceId;
         }
       }
 
-      if (!state.selectedTraceId && state.turns.length > 0) {
+      if (!state.combineSessionMode && !state.selectedTraceId && state.turns.length > 0) {
         // Default to latest turn; if latest turn has multiple traces (e.g. Pass 1 + Verifier + Retry), show combined turn!
         const latest = state.turns[state.turns.length - 1];
         state.selectedTurnId = latest.turnId;
@@ -208,10 +237,20 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
     }
 
     // 3. Load the required trace(s)
-    if (state.combineTurnMode && state.selectedTurnId) {
+    if (state.combineSessionMode && state.turns.length > 0) {
+      const allIds = getAllSessionTraceIds();
+      await loadTracesBatched(allIds, forceRefresh, {
+        onProgress: !silent
+          ? (done, total) => {
+              const prog = document.getElementById('loading-progress-text');
+              if (prog) prog.textContent = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
+            }
+          : null,
+      });
+    } else if (state.combineTurnMode && state.selectedTurnId) {
       const turn = state.turns.find((t) => t.turnId === state.selectedTurnId);
       if (turn) {
-        await Promise.all(turn.traces.map((tr) => ensureTraceLoaded(tr.traceId, forceRefresh)));
+        await loadTracesBatched(turn.traces.map((tr) => tr.traceId), forceRefresh);
       }
     } else if (state.selectedTraceId) {
       await ensureTraceLoaded(state.selectedTraceId, forceRefresh);
@@ -293,6 +332,25 @@ function renderSidebar() {
       </button>
     </div>`;
   } else {
+    if (state.turns.length > 1) {
+      const totalTraces = state.turns.reduce((acc, t) => acc + t.traces.length, 0);
+      const totalSessLat = state.turns.reduce((acc, t) => acc + (t.totalLatency || 0), 0);
+      const allBtn = document.createElement('button');
+      allBtn.id = 'btn-combine-session';
+      allBtn.className = `session-combine-btn${state.combineSessionMode ? ' active' : ''}`;
+      allBtn.title = '按时间顺序串联当前 Session 的全部轮次，汇总整场总点数/费用、跨轮图片对比与整场导出';
+      allBtn.innerHTML = `
+        <span>📚 串联全部 ${state.turns.length} 轮 (${totalTraces} 条)</span>
+        <span class="session-combine-lat">${formatDuration(totalSessLat)}</span>
+      `;
+      allBtn.onclick = async () => {
+        state.combineSessionMode = true;
+        state.combineTurnMode = false;
+        await selectAndRenderTraces(getAllSessionTraceIds(), { sessionWide: true });
+      };
+      nav.appendChild(allBtn);
+    }
+
     for (let i = state.turns.length - 1; i >= 0; i--) {
       const turn = state.turns[i];
       const grp = document.createElement('div');
@@ -304,11 +362,12 @@ function renderSidebar() {
 
       if (turn.traces.length > 1) {
         const combBtn = document.createElement('button');
-        combBtn.className = `turn-combine-btn${state.combineTurnMode && state.selectedTurnId === turn.turnId ? ' active' : ''}`;
+        combBtn.className = `turn-combine-btn${!state.combineSessionMode && state.combineTurnMode && state.selectedTurnId === turn.turnId ? ' active' : ''}`;
         combBtn.textContent = `串联 ${turn.traces.length} 条`;
         combBtn.title = '将本轮主控 / Verifier / 重试按时间串联为一个完整对话流';
         combBtn.onclick = async () => {
           state.selectedTurnId = turn.turnId;
+          state.combineSessionMode = false;
           state.combineTurnMode = true;
           state.selectedTraceId = turn.traces[0].traceId;
           await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
@@ -319,7 +378,7 @@ function renderSidebar() {
 
       for (const tr of turn.traces) {
         const item = document.createElement('button');
-        const isActive = !state.combineTurnMode && state.selectedTraceId === tr.traceId;
+        const isActive = !state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId === tr.traceId;
         item.className = `trace-nav-item${isActive ? ' active' : ''}`;
         const pillCls =
           tr.role === 'verifier' ? 'pill-purple' : tr.role === 'retry' ? 'pill-amber' : 'pill-green';
@@ -332,6 +391,7 @@ function renderSidebar() {
         `;
         item.onclick = async () => {
           state.selectedTurnId = turn.turnId;
+          state.combineSessionMode = false;
           state.combineTurnMode = false;
           state.selectedTraceId = tr.traceId;
           await selectAndRenderTraces([tr.traceId]);
@@ -356,7 +416,33 @@ function renderStepsOutline() {
   wrap.hidden = false;
   box.innerHTML = '';
 
+  const isSessionWide = state.combineSessionMode && state.turns.length > 1;
+  let lastTurnKey = null;
+
   convs.forEach((conv, cIdx) => {
+    if (isSessionWide) {
+      const turnKey = conv.turnId || `turn-${conv.turnNum ?? cIdx}`;
+      if (turnKey !== lastTurnKey) {
+        lastTurnKey = turnKey;
+        const turnIdx = state.turns.findIndex((t) => t.turnId === conv.turnId || t.traces.some((tr) => tr.traceId === conv.traceId));
+        const turnObj = turnIdx >= 0 ? state.turns[turnIdx] : null;
+        const tHeader = document.createElement('button');
+        tHeader.className = 'step-outline-turn';
+        const tLabel = `第 ${turnObj?.turnNum ?? conv.turnNum ?? (turnIdx + 1)} 轮`;
+        tHeader.innerHTML = `<span>${escapeHtml(tLabel)}</span><span>${turnObj ? formatDuration(turnObj.totalLatency) : ''}</span>`;
+        tHeader.onclick = () => {
+          if (state.activeView !== 'conversation') switchView('conversation');
+          const target = document.getElementById(`turn-section-${turnIdx >= 0 ? turnIdx : cIdx}`);
+          if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        };
+        box.appendChild(tHeader);
+      }
+    }
+
+    const prefixTxt = isSessionWide
+      ? (conv.opening?.role === 'verifier' ? 'V·' : conv.opening?.role === 'retry' ? 'R·' : '')
+      : (convs.length > 1 ? `T${cIdx + 1}·` : '');
+
     for (const step of conv.steps) {
       const btn = document.createElement('button');
       const hasErr = step.tools.some((t) => t.status === 'error') || step.generation?.level === 'ERROR';
@@ -364,7 +450,7 @@ function renderStepsOutline() {
       const toolNames = step.tools.map((t) => t.name).join(', ') || (step.generation?.text ? '回复正文' : 'LLM');
       const totalStepLat = (step.generation?.latency || 0) + step.tools.reduce((a, t) => a + (t.latency || 0), 0);
       btn.innerHTML = `
-        <span class="step-outline-label">${convs.length > 1 ? `T${cIdx + 1}·` : ''}#${step.stepIndex} ${escapeHtml(toolNames)}${hasErr ? ' ❌' : ''}</span>
+        <span class="step-outline-label">${prefixTxt}#${step.stepIndex} ${escapeHtml(toolNames)}${hasErr ? ' ❌' : ''}</span>
         <span class="step-outline-lat">${formatDuration(totalStepLat)}</span>
       `;
       btn.onclick = () => {
@@ -384,7 +470,7 @@ function renderStepsOutline() {
         ? `${v.score}${v.grade ? `·${v.grade}` : ''}`
         : (v.decision || '');
       vBtn.innerHTML = `
-        <span class="step-outline-label">${convs.length > 1 ? `T${cIdx + 1}·` : ''}⚖️ 裁决与打分表</span>
+        <span class="step-outline-label">${prefixTxt}⚖️ 裁决与打分表</span>
         <span class="step-outline-lat">${escapeHtml(badge)}</span>
       `;
       vBtn.onclick = () => {
@@ -400,32 +486,52 @@ function renderStepsOutline() {
 function renderCompactNav() {
   const sel = document.getElementById('compact-trace-select');
   sel.innerHTML = '';
+  if (state.turns.length > 1) {
+    const totalTraces = state.turns.reduce((acc, t) => acc + t.traces.length, 0);
+    const totalLat = state.turns.reduce((acc, t) => acc + (t.totalLatency || 0), 0);
+    const optSess = document.createElement('option');
+    optSess.value = 'combine-session';
+    optSess.textContent = `📚 串联全部 ${state.turns.length} 轮 · 整场 Session (共 ${totalTraces} 条 · ${formatDuration(totalLat)})`;
+    optSess.selected = state.combineSessionMode;
+    sel.appendChild(optSess);
+  }
   for (let i = state.turns.length - 1; i >= 0; i--) {
     const turn = state.turns[i];
     if (turn.traces.length > 1) {
       const optAll = document.createElement('option');
       optAll.value = `combine:${turn.turnId}`;
       optAll.textContent = `第 ${turn.turnNum ?? '?'} 轮 · 串联全部 ${turn.traces.length} 条 Trace (${formatDuration(turn.totalLatency)})`;
-      optAll.selected = state.combineTurnMode && state.selectedTurnId === turn.turnId;
+      optAll.selected = !state.combineSessionMode && state.combineTurnMode && state.selectedTurnId === turn.turnId;
       sel.appendChild(optAll);
     }
     for (const tr of turn.traces) {
       const opt = document.createElement('option');
       opt.value = `trace|${turn.turnId}|${tr.traceId}`;
       opt.textContent = `第 ${turn.turnNum ?? '?'} 轮 · ${tr.passLabel || tr.roleLabel} (${formatDuration(tr.latency)})`;
-      opt.selected = !state.combineTurnMode && state.selectedTraceId === tr.traceId;
+      opt.selected = !state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId === tr.traceId;
       sel.appendChild(opt);
     }
   }
 }
 
-async function selectAndRenderTraces(traceIds) {
+async function selectAndRenderTraces(traceIds, { sessionWide = false } = {}) {
   const stage = document.getElementById('stage');
-  const needLoad = traceIds.some((id) => !state.loadedTraces.has(id));
-  if (needLoad) {
-    stage.innerHTML = `<div class="state-box"><div class="spinner"></div><div>正在加载 Trace…</div></div>`;
+  const missing = traceIds.filter((id) => !state.loadedTraces.has(id));
+  if (missing.length > 0) {
+    stage.innerHTML = `<div class="state-box"><div class="spinner"></div><div id="loading-progress-text">${
+      sessionWide
+        ? `正在加载整场多轮 Session（0 / ${traceIds.length} 条 Trace）…`
+        : `正在加载 Trace…`
+    }</div></div>`;
   }
-  await Promise.all(traceIds.map((id) => ensureTraceLoaded(id, false)));
+  await loadTracesBatched(traceIds, false, {
+    onProgress: sessionWide
+      ? (done, total) => {
+          const el = document.getElementById('loading-progress-text');
+          if (el) el.textContent = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
+        }
+      : null,
+  });
   renderSidebar();
   renderCompactNav();
   renderHeaderAndMetrics();
@@ -448,7 +554,7 @@ function renderHeaderAndMetrics() {
 
   // Update Langfuse jump link
   const firstEntry = state.loadedTraces.get(convs[0].traceId);
-  if (state.combineTurnMode && state.sessionUrl) {
+  if ((state.combineSessionMode || state.combineTurnMode) && state.sessionUrl) {
     openLfBtn.href = state.sessionUrl;
     openLfBtn.textContent = '↗ Langfuse Session';
   } else if (firstEntry) {
@@ -536,6 +642,7 @@ function renderHeaderAndMetrics() {
 
   strip.innerHTML = `
     <div class="metrics-row">
+      ${state.combineSessionMode && state.turns.length > 1 ? `<span class="metric-chip session-scope">📚 整场 <strong>${state.turns.length}</strong> 轮 (${convs.length} 条)</span>` : ''}
       <span class="metric-chip">⏱ 总耗时 <strong>${formatDuration(totalLat)}</strong></span>
       <span class="metric-chip">🧠 LLM <strong>${gens}</strong> 步</span>
       <span class="metric-chip">🔧 工具 <strong>${tools}</strong> 次</span>
@@ -1183,10 +1290,57 @@ function renderConversationView() {
     return;
   }
 
-  const html = `<div class="conv-container">${convs
-    .map((c, idx) => renderSingleConversation(c, idx, convs.length))
-    .join('\n')}</div>`;
-  stage.innerHTML = html;
+  let innerHtml = '';
+  if (state.combineSessionMode && state.turns.length > 1) {
+    const blocks = [];
+    state.turns.forEach((turn, tIdx) => {
+      const turnConvs = turn.traces
+        .map((tr) => state.loadedTraces.get(tr.traceId)?.conversation)
+        .filter(Boolean);
+      if (turnConvs.length === 0) return;
+
+      const turnLat = turnConvs.reduce((a, c) => a + (c.metrics?.totalLatency || 0), 0);
+      const turnCost = calculateConversationsCost(turnConvs, state.pricing);
+      const turnCostTxt = turnCost.hasCost
+        ? ` · ${formatCostByMode(turnCost, state.costDisplayMode || 'points', { isTotal: true })}`
+        : '';
+      const firstPreview = turn.traces[0]?.preview || turnConvs[0]?.opening?.displayText || '';
+      const shortPreview = firstPreview.length > 60 ? `${firstPreview.slice(0, 60)}…` : firstPreview;
+
+      blocks.push(`
+        <div id="turn-section-${tIdx}" class="turn-section-divider">
+          <div class="turn-section-left">
+            <span class="turn-section-badge">第 ${turn.turnNum ?? tIdx + 1} 轮</span>
+            ${shortPreview ? `<span class="turn-section-preview" title="${escapeHtml(firstPreview)}">${escapeHtml(shortPreview)}</span>` : ''}
+          </div>
+          <div class="turn-section-right">
+            <span>${turnConvs.length} 条 Trace · ${formatDuration(turnLat)}${escapeHtml(turnCostTxt)}</span>
+            <button type="button" class="mini-link" data-focus-turn="${escapeHtml(turn.turnId)}">仅看本轮</button>
+          </div>
+        </div>`);
+
+      turnConvs.forEach((c, idx) => {
+        blocks.push(renderSingleConversation(c, idx, turnConvs.length));
+      });
+    });
+    innerHtml = blocks.join('\n');
+  } else {
+    innerHtml = convs.map((c, idx) => renderSingleConversation(c, idx, convs.length)).join('\n');
+  }
+
+  stage.innerHTML = `<div class="conv-container">${innerHtml}</div>`;
+  stage.querySelectorAll('[data-focus-turn]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const tid = btn.dataset.focusTurn;
+      const turn = state.turns.find((t) => t.turnId === tid);
+      if (!turn) return;
+      state.selectedTurnId = turn.turnId;
+      state.combineSessionMode = false;
+      state.combineTurnMode = turn.traces.length > 1;
+      state.selectedTraceId = turn.traces[0].traceId;
+      await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
+    });
+  });
   bindStageEvents();
 }
 
@@ -1358,13 +1512,16 @@ function openSystemPromptInspector(convs) {
     const lineCount = text.split(/\r?\n/).length;
     const tools = conv?.toolSchemaNames || [];
 
+    const distinctTurns = new Set(convs.map((c) => c.turnNum).filter((n) => n != null));
+    const showTurnTag = distinctTurns.size > 1;
     const traceSwitcher = convs.length > 1
-      ? `<div class="seg-switch" role="tablist" aria-label="切换 Trace">
+      ? `<div class="seg-switch" role="tablist" aria-label="切换 Trace" style="flex-wrap:wrap">
           ${convs
             .map((c, i) => {
               const icon = c.opening?.role === 'verifier' ? '🔍' : c.opening?.role === 'retry' ? '🔁' : '🚀';
+              const rPrefix = showTurnTag && c.turnNum != null ? `R${c.turnNum}·` : '';
               const lbl = c.opening?.roleLabel || `Trace ${i + 1}`;
-              return `<button type="button" class="seg-btn${i === activeIdx ? ' active' : ''}" data-sys-trace-idx="${i}">${icon} ${escapeHtml(lbl)}</button>`;
+              return `<button type="button" class="seg-btn${i === activeIdx ? ' active' : ''}" data-sys-trace-idx="${i}">${icon} ${escapeHtml(rPrefix + lbl)}</button>`;
             })
             .join('')}
         </div>`
@@ -1760,8 +1917,8 @@ function toggleAutoRefresh() {
         baseUrl: state.baseUrl,
         projectId: state.projectId,
         sessionId: state.sessionId,
-        traceId: state.combineTurnMode ? undefined : state.selectedTraceId,
-        turnId: state.combineTurnMode ? state.selectedTurnId : undefined,
+        traceId: (state.combineSessionMode || state.combineTurnMode) ? undefined : state.selectedTraceId,
+        turnId: (!state.combineSessionMode && state.combineTurnMode) ? state.selectedTurnId : undefined,
         forceRefresh: true,
         silent: true,
       });
@@ -1797,11 +1954,16 @@ function bindGlobalUiEvents() {
 
   document.getElementById('compact-trace-select').addEventListener('change', async (e) => {
     const val = e.target.value;
-    if (val.startsWith('combine:')) {
+    if (val === 'combine-session') {
+      state.combineSessionMode = true;
+      state.combineTurnMode = false;
+      await selectAndRenderTraces(getAllSessionTraceIds(), { sessionWide: true });
+    } else if (val.startsWith('combine:')) {
       const turnId = val.slice('combine:'.length);
       const turn = state.turns.find((t) => t.turnId === turnId);
       if (turn) {
         state.selectedTurnId = turnId;
+        state.combineSessionMode = false;
         state.combineTurnMode = true;
         state.selectedTraceId = turn.traces[0].traceId;
         await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
@@ -1809,6 +1971,7 @@ function bindGlobalUiEvents() {
     } else if (val.startsWith('trace|')) {
       const [, turnId, traceId] = val.split('|');
       state.selectedTurnId = turnId;
+      state.combineSessionMode = false;
       state.combineTurnMode = false;
       state.selectedTraceId = traceId;
       await selectAndRenderTraces([traceId]);
@@ -1825,8 +1988,8 @@ function bindGlobalUiEvents() {
       baseUrl: state.baseUrl,
       projectId: state.projectId,
       sessionId: state.sessionId,
-      traceId: state.combineTurnMode ? undefined : state.selectedTraceId,
-      turnId: state.combineTurnMode ? state.selectedTurnId : undefined,
+      traceId: (state.combineSessionMode || state.combineTurnMode) ? undefined : state.selectedTraceId,
+      turnId: (!state.combineSessionMode && state.combineTurnMode) ? state.selectedTurnId : undefined,
       forceRefresh: true,
     });
   });
@@ -2036,6 +2199,7 @@ async function init() {
       state.selectedTraceId = '';
       state.selectedTurnId = '';
       state.combineTurnMode = false;
+      state.combineSessionMode = false;
       loadTarget(msg.payload);
     }
   });

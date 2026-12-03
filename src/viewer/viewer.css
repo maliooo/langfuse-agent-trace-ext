@@ -186,6 +186,108 @@ body {
   background: var(--accent);
   color: #fff;
 }
+.session-combine-btn {
+  width: 100%;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1.5px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  transition: background 0.15s, color 0.15s;
+}
+.session-combine-btn:hover, .session-combine-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.session-combine-lat {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+.step-outline-turn {
+  width: 100%;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.step-outline-turn:first-child { margin-top: 0; }
+.step-outline-turn:hover { background: var(--accent-soft); color: var(--accent); }
+.metric-chip.session-scope {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.metric-chip.session-scope strong { color: var(--accent); }
+.turn-section-divider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-top: 8px;
+  border-radius: 11px;
+  border: 1.5px solid var(--accent-border);
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface));
+  box-shadow: var(--shadow);
+}
+.turn-section-divider:first-child { margin-top: 0; }
+.turn-section-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+.turn-section-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.turn-section-preview {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-section-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  font-family: ui-monospace, monospace;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
 
 .trace-nav-item {
   width: 100%;
