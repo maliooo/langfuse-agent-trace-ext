@@ -1128,12 +1128,15 @@ body[data-theme="dark"] .v-sc-dot.sc-0 { color: #f87171; }
 .gallery-grid .media-thumb img { height: 200px; }
 
 /* Markdown elements */
-.md-h { margin: 10px 0 6px; font-weight: 700; }
-.md-h1 { font-size: 16px; }
-.md-h2 { font-size: 15px; }
+.md-h { margin: 12px 0 6px; font-weight: 700; line-height: 1.35; }
+.md-h1 { font-size: 16.5px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.md-h2 { font-size: 15px; padding-bottom: 3px; border-bottom: 1px solid var(--border); }
 .md-h3 { font-size: 14px; }
-.md-p { margin: 6px 0; }
+.md-h4, .md-h5, .md-h6 { font-size: 13px; color: var(--text-2); }
+.md-hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
+.md-p { margin: 6px 0; overflow-wrap: anywhere; }
 .md-ul, .md-ol { margin: 6px 0; padding-left: 20px; }
+.md-ul li, .md-ol li { margin: 3px 0; overflow-wrap: anywhere; }
 .md-inline-code {
   font-family: ui-monospace, Consolas, monospace;
   font-size: 12px;
@@ -1149,6 +1152,7 @@ body[data-theme="dark"] .v-sc-dot.sc-0 { color: #f87171; }
   border-radius: 8px;
   overflow-x: auto;
   font-size: 12px;
+  line-height: 1.5;
 }
 .md-quote {
   margin: 6px 0;
@@ -1160,6 +1164,81 @@ body[data-theme="dark"] .v-sc-dot.sc-0 { color: #f87171; }
 .md-table { border-collapse: collapse; width: 100%; font-size: 12px; }
 .md-table th, .md-table td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; }
 .md-table th { background: var(--surface-2); }
+
+/* System Prompt & Inspector Format Switch */
+.prompt-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.prompt-toolbar.compact {
+  margin-top: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+}
+.seg-switch {
+  display: inline-flex;
+  background: var(--surface-3);
+  padding: 2px;
+  border-radius: 8px;
+  gap: 2px;
+}
+.seg-btn {
+  padding: 4px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.seg-btn:hover { color: var(--text); }
+.seg-btn.active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow);
+}
+.prompt-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+}
+.sys-prompt-tools {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 12px;
+}
+.sys-prompt-tools summary { cursor: pointer; font-weight: 600; color: var(--text-2); }
+.sys-prompt-tools-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+.sys-prompt-md {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text);
+}
+.sys-prompt-md > :first-child { margin-top: 0; }
+.sys-prompt-md > :last-child { margin-bottom: 0; }
+.sys-prompt-raw {
+  margin: 0;
+  max-height: none;
+}
 
 /* Inspector Modal & Lightbox */
 .modal-backdrop, .lightbox {

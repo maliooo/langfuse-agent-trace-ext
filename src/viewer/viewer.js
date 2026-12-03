@@ -1,5 +1,5 @@
 import { renderMarkdown, escapeHtml } from '../core/markdown.js';
-import { formatDuration, formatNumber, splitGenerationInput, VERIFIER_STAGE2_LABELS } from '../core/trace_parser.js';
+import { formatDuration, formatNumber, splitGenerationInput, extractTextFromContent, VERIFIER_STAGE2_LABELS } from '../core/trace_parser.js';
 import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
 import { exportConversationToMarkdown, exportConversationToHtml } from '../core/exporter.js';
 
@@ -1235,6 +1235,101 @@ function renderActiveView() {
   else renderGalleryView();
 }
 
+function bindFormatSwitch(rootEl, defaultMode = 'md') {
+  if (!rootEl) return;
+  const applyMode = (mode) => {
+    rootEl.querySelectorAll('[data-fmt-mode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.fmtMode === mode);
+    });
+    rootEl.querySelectorAll('[data-fmt-pane]').forEach((pane) => {
+      pane.hidden = pane.dataset.fmtPane !== mode;
+    });
+  };
+  rootEl.querySelectorAll('[data-fmt-mode]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      applyMode(btn.dataset.fmtMode);
+    });
+  });
+  applyMode(defaultMode);
+}
+
+function openSystemPromptInspector(convs) {
+  if (!convs || convs.length === 0) return;
+  let activeIdx = 0;
+  let activeMode = 'md'; // default: Markdown view
+
+  const renderPanel = () => {
+    const conv = convs[activeIdx] || convs[0];
+    const hasPrompt = Boolean(conv?.systemPrompt);
+    const text = conv?.systemPrompt || '(当前 Trace 未捕获到 System Prompt)';
+    const lineCount = text.split(/\r?\n/).length;
+    const tools = conv?.toolSchemaNames || [];
+
+    const traceSwitcher = convs.length > 1
+      ? `<div class="seg-switch" role="tablist" aria-label="切换 Trace">
+          ${convs
+            .map((c, i) => {
+              const icon = c.opening?.role === 'verifier' ? '🔍' : c.opening?.role === 'retry' ? '🔁' : '🚀';
+              const lbl = c.opening?.roleLabel || `Trace ${i + 1}`;
+              return `<button type="button" class="seg-btn${i === activeIdx ? ' active' : ''}" data-sys-trace-idx="${i}">${icon} ${escapeHtml(lbl)}</button>`;
+            })
+            .join('')}
+        </div>`
+      : '';
+
+    const toolsHtml = tools.length
+      ? `<details class="sys-prompt-tools">
+          <summary>可用工具 (${tools.length})</summary>
+          <div class="sys-prompt-tools-chips">
+            ${tools.map((n) => `<span class="pill pill-gray">${escapeHtml(n)}</span>`).join('')}
+          </div>
+        </details>`
+      : '';
+
+    const bodyHtml = `
+      <div id="sys-prompt-viewer">
+        <div class="prompt-toolbar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="seg-switch" role="tablist" aria-label="显示格式">
+              <button type="button" class="seg-btn${activeMode === 'md' ? ' active' : ''}" data-fmt-mode="md">📝 Markdown</button>
+              <button type="button" class="seg-btn${activeMode === 'raw' ? ' active' : ''}" data-fmt-mode="raw">📄 原始文本</button>
+            </div>
+            ${traceSwitcher}
+          </div>
+          <span class="prompt-meta">${formatNumber(text.length)} 字符 · ${formatNumber(lineCount)} 行</span>
+        </div>
+        ${toolsHtml}
+        <div class="sys-prompt-md" data-fmt-pane="md"${activeMode === 'md' ? '' : ' hidden'}>${hasPrompt ? renderMarkdown(text) : `<p class="md-p" style="color:var(--muted)">${escapeHtml(text)}</p>`}</div>
+        <pre class="code-block light-pre sys-prompt-raw" data-fmt-pane="raw"${activeMode === 'raw' ? '' : ' hidden'}>${escapeHtml(text)}</pre>
+      </div>`;
+
+    const subtitle = convs.length > 1
+      ? `${conv.opening?.roleLabel || ''} · 工具 ${tools.length} 个`
+      : (tools.length ? `工具 ${tools.length} 个` : '');
+
+    openInspector('System Prompt 与可用工具', subtitle, bodyHtml, text);
+
+    const root = document.getElementById('sys-prompt-viewer');
+    root?.querySelectorAll('[data-fmt-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeMode = btn.dataset.fmtMode;
+        root.querySelectorAll('[data-fmt-mode]').forEach((b) => b.classList.toggle('active', b.dataset.fmtMode === activeMode));
+        root.querySelectorAll('[data-fmt-pane]').forEach((p) => { p.hidden = p.dataset.fmtPane !== activeMode; });
+      });
+    });
+    root?.querySelectorAll('[data-sys-trace-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeIdx = Number(btn.dataset.sysTraceIdx) || 0;
+        renderPanel();
+      });
+    });
+  };
+
+  renderPanel();
+}
+
 function openInspector(title, subtitle, bodyHtml, copyText) {
   state.inspectorText = copyText || '';
   document.getElementById('inspector-title').textContent = title;
@@ -1334,13 +1429,25 @@ function bindStageEvents() {
         )
         .join('');
 
+      const sysPromptText = systemMessages.map((m) => extractTextFromContent(m.content)).join('\n\n').trim();
+      const sysPromptJson = JSON.stringify(systemMessages, null, 2);
       openInspector(
         `完整上下文 · ${obs.model || obs.name}`,
         `对话消息 ${conversationMessages.length} 条 · 工具定义 ${toolSchemas.length} 个`,
         `
-          <details style="margin-bottom:10px;border:1px solid var(--accent-border);border-radius:8px;padding:8px 10px;background:var(--accent-soft)">
+          <details id="ctx-sys-prompt-box" style="margin-bottom:10px;border:1px solid var(--accent-border);border-radius:8px;padding:8px 10px;background:var(--accent-soft)">
             <summary style="cursor:pointer;font-weight:700;font-size:12.5px">System Prompt (${systemMessages.length})</summary>
-            <pre class="code-block light-pre" style="margin-top:8px">${escapeHtml(JSON.stringify(systemMessages, null, 2))}</pre>
+            <div class="prompt-toolbar compact">
+              <div class="seg-switch" role="tablist" aria-label="System Prompt 格式">
+                <button type="button" class="seg-btn active" data-fmt-mode="md">📝 Markdown</button>
+                <button type="button" class="seg-btn" data-fmt-mode="raw">📄 原始文本</button>
+                <button type="button" class="seg-btn" data-fmt-mode="json">{ } JSON</button>
+              </div>
+              <span class="prompt-meta">${formatNumber(sysPromptText.length)} 字符</span>
+            </div>
+            <div class="sys-prompt-md" data-fmt-pane="md">${sysPromptText ? renderMarkdown(sysPromptText) : '<p class="md-p" style="color:var(--muted)">(无 System Prompt)</p>'}</div>
+            <pre class="code-block light-pre sys-prompt-raw" data-fmt-pane="raw" hidden>${escapeHtml(sysPromptText || '(无 System Prompt)')}</pre>
+            <pre class="code-block light-pre sys-prompt-raw" data-fmt-pane="json" hidden>${escapeHtml(sysPromptJson)}</pre>
           </details>
           <details style="margin-bottom:10px;border:1px solid var(--border);border-radius:8px;padding:8px 10px">
             <summary style="cursor:pointer;font-weight:700;font-size:12.5px">Tool Schemas (${toolSchemas.length}: ${escapeHtml(toolSchemas.map((t) => t.name).join(', '))})</summary>
@@ -1351,6 +1458,7 @@ function bindStageEvents() {
         `,
         rawStr,
       );
+      bindFormatSwitch(document.getElementById('ctx-sys-prompt-box'), 'md');
     });
   });
 }
@@ -1447,15 +1555,7 @@ function bindGlobalUiEvents() {
   document.getElementById('btn-auto-refresh').addEventListener('click', toggleAutoRefresh);
 
   document.getElementById('btn-sys-prompt').addEventListener('click', () => {
-    const conv = activeConversations()[0];
-    if (!conv) return;
-    const text = conv.systemPrompt || '(当前 Trace 未捕获到 System Prompt)';
-    openInspector(
-      'System Prompt 与可用工具',
-      conv.toolSchemaNames?.length ? `工具 (${conv.toolSchemaNames.length}): ${conv.toolSchemaNames.join(', ')}` : '',
-      `<pre class="code-block light-pre">${escapeHtml(text)}</pre>`,
-      text,
-    );
+    openSystemPromptInspector(activeConversations());
   });
 
   document.getElementById('btn-export-md').addEventListener('click', () => {

@@ -37,6 +37,14 @@ function renderInline(text) {
   return s;
 }
 
+function isTableStart(lines, idx) {
+  return (
+    idx + 1 < lines.length &&
+    lines[idx].includes('|') &&
+    /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[idx + 1])
+  );
+}
+
 export function renderMarkdown(md) {
   if (!md || typeof md !== 'string') return '';
   const lines = md.replace(/\r\n/g, '\n').split('\n');
@@ -46,13 +54,13 @@ export function renderMarkdown(md) {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
-    const fenceM = line.match(/^```(\S*)\s*$/);
+    // Fenced code block (also allow indented fences)
+    const fenceM = line.match(/^\s*```(\S*)\s*$/);
     if (fenceM) {
       const lang = escapeHtml(fenceM[1] || '');
       const codeLines = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -69,11 +77,12 @@ export function renderMarkdown(md) {
       continue;
     }
 
-    // Headings
-    const headingM = line.match(/^(#{1,4})\s+(.+)$/);
+    // Headings (H1-H6)
+    const headingM = line.match(/^(#{1,6})\s+(.+)$/);
     if (headingM) {
       const lvl = headingM[1].length;
-      out.push(`<h${lvl + 1} class="md-h md-h${lvl}">${renderInline(headingM[2])}</h${lvl + 1}>`);
+      const tag = `h${Math.min(6, lvl + 1)}`;
+      out.push(`<${tag} class="md-h md-h${lvl}">${renderInline(headingM[2])}</${tag}>`);
       i++;
       continue;
     }
@@ -97,11 +106,7 @@ export function renderMarkdown(md) {
     }
 
     // Markdown table
-    if (
-      line.includes('|') &&
-      i + 1 < lines.length &&
-      /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])
-    ) {
+    if (isTableStart(lines, i)) {
       const parseRow = (r) =>
         r
           .trim()
@@ -151,7 +156,8 @@ export function renderMarkdown(md) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^(```|#{1,4}\s|\s*>\s?|\s*[-*+]\s+|\s*\d+\.\s+|(\*{3,}|-{3,}|_{3,})\s*$)/.test(lines[i])
+      !isTableStart(lines, i) &&
+      !/^(\s*```|#{1,6}\s|\s*>\s?|\s*[-*+]\s+|\s*\d+\.\s+|(\*{3,}|-{3,}|_{3,})\s*$)/.test(lines[i])
     ) {
       pLines.push(lines[i]);
       i++;

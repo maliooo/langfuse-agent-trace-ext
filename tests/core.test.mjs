@@ -431,10 +431,16 @@ test('Full trace parsing: noise filtering, VisualEvidence media preservation, Ve
 });
 
 test('Markdown renderer escapes HTML safely and renders blocks', () => {
-  const html = renderMarkdown('# 标题\n\n**加粗** `code` <script>alert(1)</script>\n\n- item 1\n- item 2');
+  const html = renderMarkdown(
+    '# 标题\n\n##### 五级标题\n\n**加粗** `code` <script>alert(1)</script> <rules>\n\n说明行\n| 列1 | 列2 |\n|---|---|\n| A | B |\n\n  ```json\n  {"a": 1}\n  ```\n\n- item 1\n- item 2',
+  );
   assert.ok(!html.includes('<script>'));
   assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('&lt;rules&gt;'));
+  assert.ok(html.includes('class="md-h md-h5"'));
   assert.ok(html.includes('<strong>加粗</strong>'));
+  assert.ok(html.includes('<table class="md-table">'));
+  assert.ok(html.includes('<pre class="md-pre">'));
   assert.ok(html.includes('<ul class="md-ul">'));
 });
 
