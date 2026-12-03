@@ -151,6 +151,14 @@
           <span>自动刷新间隔（秒）</span>
           <input id="pref-refresh-sec" type="number" min="2" max="60" value="5" />
         </label>
+        <label class="field">
+          <span>费用默认显示方式</span>
+          <select id="pref-cost-mode">
+            <option value="points">业务点数（默认，可在回放页随时切换）</option>
+            <option value="usd">美元成本 ($ USD)</option>
+            <option value="cny">人民币成本 (¥ CNY)</option>
+          </select>
+        </label>
       </div>
       <div class="checkbox-row">
         <label class="check"><input id="pref-per-turn" type="checkbox" /> 在已配置的对话站点每轮下方注入「Langfuse / 回放本轮」按钮</label>

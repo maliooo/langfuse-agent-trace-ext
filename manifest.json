@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Langfuse Agent Trace Viewer",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Quickly jump from web chat sessions to Langfuse v4 traces and visualize them as a clean Agent conversation stream (external JSON config).",
   "icons": {
     "16": "icons/icon16.png",

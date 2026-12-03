@@ -1,6 +1,12 @@
 import { formatDuration, formatNumber } from './trace_parser.js';
 import { escapeHtml } from './markdown.js';
-import { calculateConversationsCost, calculateGenerationCost, formatCost } from './pricing.js';
+import {
+  calculateConversationsCost,
+  calculateGenerationCost,
+  formatCost,
+  formatPoints,
+  formatCostByMode,
+} from './pricing.js';
 
 /**
  * Export one or more parsed conversations into a clean Markdown debug report
@@ -8,11 +14,12 @@ import { calculateConversationsCost, calculateGenerationCost, formatCost } from 
  */
 export function exportConversationToMarkdown(
   conversations,
-  { projectName = '', sessionId = '', langfuseUrl = '', pricing = null } = {},
+  { projectName = '', sessionId = '', langfuseUrl = '', pricing = null, costDisplayMode = 'points' } = {},
 ) {
   const list = Array.isArray(conversations) ? conversations : [conversations].filter(Boolean);
   const lines = [];
   const costSummary = calculateConversationsCost(list, pricing);
+  const ptsLbl = costSummary.pointsLabel || '点数';
 
   lines.push(`# Agent Trace 对话回放报告`);
   lines.push('');
@@ -21,10 +28,12 @@ export function exportConversationToMarkdown(
   if (langfuseUrl) lines.push(`- **Langfuse 链接**：${langfuseUrl}`);
   lines.push(`- **Trace 数量**：${list.length}`);
   if (costSummary.hasCost) {
-    const savedTxt = costSummary.savedByCache >= 0.0005
-      ? `（Prompt Cache 节省 ${formatCost(costSummary.savedByCache, costSummary.symbol)}）`
+    const savedTxt = costSummary.savedByCachePoints >= 1
+      ? `（Prompt Cache 节省 ${formatPoints(costSummary.savedByCachePoints, ptsLbl, { ceil: true })} / ${formatCost(costSummary.savedByCacheUsd, '$')} / ${formatCost(costSummary.savedByCacheCny, '¥')}）`
       : '';
-    lines.push(`- **Token 费用估算**：${formatCost(costSummary.totalCost, costSummary.symbol)} ${costSummary.currency}${savedTxt}`);
+    lines.push(
+      `- **Token 费用估算**：${formatPoints(costSummary.totalPointsRaw, ptsLbl, { ceil: true })} / ${formatCost(costSummary.totalCostUsd, '$')} USD / ${formatCost(costSummary.totalCostCny, '¥')} CNY${savedTxt}`,
+    );
   }
   lines.push(`- **导出时间**：${new Date().toISOString()}`);
   lines.push('');
@@ -32,11 +41,11 @@ export function exportConversationToMarkdown(
   if (costSummary.hasCost && costSummary.byModel.length > 0) {
     lines.push(`## 费用估算汇总`);
     lines.push('');
-    lines.push('| 模型 | 渠道 | 调用次数 | Input | Cache Read | Output+思考 | 费用 |');
-    lines.push('|---|---|---:|---:|---:|---:|---:|');
+    lines.push(`| 模型 | 渠道 | 调用次数 | Input | Cache Read | Output+思考 | ${ptsLbl} | USD | CNY |`);
+    lines.push('|---|---|---:|---:|---:|---:|---:|---:|---:|');
     for (const m of costSummary.byModel) {
       lines.push(
-        `| \`${m.model}\` | ${m.provider || '-'} | ${m.calls} | ${formatNumber(m.tokens.input)} | ${formatNumber(m.tokens.cacheRead)} | ${formatNumber(m.tokens.output + m.tokens.reasoning)} | ${formatCost(m.cost, costSummary.symbol)} |`,
+        `| \`${m.model}\` | ${m.provider || '-'} | ${m.calls} | ${formatNumber(m.tokens.input)} | ${formatNumber(m.tokens.cacheRead)} | ${formatNumber(m.tokens.output + m.tokens.reasoning)} | ${formatPoints(m.points, ptsLbl, { ceil: true })} | ${formatCost(m.costUsd, '$')} | ${formatCost(m.costCny, '¥')} |`,
       );
     }
     lines.push('');
@@ -70,7 +79,7 @@ export function exportConversationToMarkdown(
     for (const step of conv.steps) {
       const g = step.generation;
       const stepCost = g ? calculateGenerationCost(g, pricing) : null;
-      const costSuffix = stepCost?.hasCost ? ` · ${formatCost(stepCost.cost, stepCost.symbol)}` : '';
+      const costSuffix = stepCost?.hasCost ? ` · ${formatCostByMode(stepCost, costDisplayMode, { isTotal: false })}` : '';
       lines.push(
         `### Step ${step.stepIndex}` +
         (g ? ` · \`${g.model || g.name}\` (${formatDuration(g.latency)}${costSuffix})` : ''),
@@ -166,9 +175,9 @@ export function exportConversationToMarkdown(
  */
 export function exportConversationToHtml(
   conversations,
-  { projectName = '', sessionId = '', langfuseUrl = '', mediaMap = {}, pricing = null } = {},
+  { projectName = '', sessionId = '', langfuseUrl = '', mediaMap = {}, pricing = null, costDisplayMode = 'points' } = {},
 ) {
-  const md = exportConversationToMarkdown(conversations, { projectName, sessionId, langfuseUrl, pricing });
+  const md = exportConversationToMarkdown(conversations, { projectName, sessionId, langfuseUrl, pricing, costDisplayMode });
   const list = Array.isArray(conversations) ? conversations : [conversations].filter(Boolean);
   const mediaCards = [];
   for (const conv of list) {

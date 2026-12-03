@@ -411,6 +411,36 @@ body {
   color: var(--muted);
 }
 .metric-chip.cost-muted strong { color: var(--text-2); }
+.cost-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cost-mode-switch {
+  display: inline-flex;
+  background: var(--surface-3);
+  padding: 2px;
+  border-radius: 999px;
+  gap: 1px;
+  border: 1px solid var(--border);
+}
+.cost-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.45;
+}
+.cost-mode-btn:hover { color: var(--text); }
+.cost-mode-btn.active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow);
+}
 
 .cost-badge {
   display: inline-flex;

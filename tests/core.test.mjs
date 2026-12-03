@@ -34,6 +34,8 @@ import {
   calculateGenerationCost,
   calculateConversationsCost,
   formatCost,
+  formatPoints,
+  formatCostByMode,
 } from '../src/core/pricing.js';
 import {
   normalizeConfig,
@@ -689,6 +691,12 @@ test('Dedicated pricing JSON schema, provider priority, per-step & conversation 
   assert.equal(gCost.source, 'local_pricing');
   // 2*0.02 + 5*0.001 + 0.3*0.1 + 0.2*0.1 = 0.04 + 0.005 + 0.03 + 0.02 = 0.095
   assert.ok(Math.abs(gCost.cost - 0.095) < 1e-9);
+  assert.ok(Math.abs(gCost.costUsd - 0.095 / 6.71) < 1e-9);
+  // points = 0.095 * 2.0 / 0.027 = 7.037037...
+  assert.ok(Math.abs(gCost.points - (0.095 * 2.0) / 0.027) < 1e-9);
+  assert.equal(formatPoints(gCost.points, '点数', { ceil: true }), '8 点数');
+  assert.equal(formatCostByMode(gCost, 'usd'), formatCost(0.095 / 6.71, '$'));
+  assert.equal(formatCostByMode(gCost, 'cny'), '¥0.0950');
   // cache saved: 5 * (0.02 - 0.001) = 0.095
   assert.ok(Math.abs(gCost.savedByCache - 0.095) < 1e-9);
   assert.equal(formatCost(gCost.cost, '¥'), '¥0.0950');
@@ -738,8 +746,10 @@ test('Dedicated pricing JSON schema, provider priority, per-step & conversation 
   };
   const agg = calculateConversationsCost([mockConv], dbExportPricing);
   assert.ok(Math.abs(agg.totalCost - 0.095) < 1e-9);
+  assert.equal(agg.totalPoints, 8);
   assert.equal(agg.byModel.length, 1);
   const mdWithCost = exportConversationToMarkdown([mockConv], { pricing: dbExportPricing });
   assert.ok(mdWithCost.includes('## 费用估算汇总'));
+  assert.ok(mdWithCost.includes('8 点数'));
   assert.ok(mdWithCost.includes('¥0.0950'));
 });

@@ -18,6 +18,11 @@ export const DEFAULT_PRICING = {
   symbol: '¥',
   usdToCny: 6.71,
   unit: 'per_1k',
+  points: {
+    label: '点数',
+    unitPriceCny: 0.027,
+    defaultMultiplier: 2.0,
+  },
   models: [],
 };
 
@@ -39,6 +44,7 @@ export const DEFAULT_CONFIG = {
     autoRefreshRunning: false,
     autoRefreshIntervalSec: 5,
     theme: 'light', // 'light' | 'dark'
+    costDisplayMode: 'points', // 'points' | 'cny' | 'usd'
   },
   environments: [
     {

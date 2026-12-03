@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/maliooo/langfuse-agent-trace-ext/blob/main/pricing.schema.json",
   "title": "Langfuse Agent Trace Viewer Pricing Configuration",
-  "description": "Dedicated model unit pricing table (pricing.local.json) for real-time per-step and session cost estimation on both historical and live Langfuse traces. Supports both camelCase and snake_case (e.g., direct agent_model_price SQL JSON exports).",
+  "description": "Dedicated model unit pricing table (pricing.local.json) for real-time per-step and session cost estimation in Points/Credits, CNY, and USD on both historical and live Langfuse traces.",
   "type": "object",
   "properties": {
     "$schema": {
@@ -15,7 +15,7 @@
     "currency": {
       "type": "string",
       "default": "CNY",
-      "description": "Display currency code (e.g., CNY, USD)."
+      "description": "Base currency of the unit prices in models[] (CNY or USD)."
     },
     "symbol": {
       "type": "string",
@@ -25,14 +25,37 @@
     "usdToCny": {
       "type": "number",
       "minimum": 0.01,
-      "default": 7.0,
-      "description": "Exchange rate used when converting native Langfuse USD costs to CNY."
+      "default": 6.71,
+      "description": "Exchange rate used to convert between USD and CNY."
     },
     "unit": {
       "type": "string",
       "enum": ["per_1k", "per_1m"],
       "default": "per_1k",
       "description": "Default price unit for numeric fields: per_1k (per 1,000 tokens) or per_1m (per 1,000,000 tokens)."
+    },
+    "points": {
+      "type": "object",
+      "description": "Optional business points/credits conversion config: points = ceil(cnyCost * profitMultiplier / unitPriceCny).",
+      "properties": {
+        "label": {
+          "type": "string",
+          "default": "点数",
+          "description": "Display unit label (e.g., 点数, Credits)."
+        },
+        "unitPriceCny": {
+          "type": "number",
+          "minimum": 0.000001,
+          "default": 0.027,
+          "description": "Retail price of 1 point in CNY."
+        },
+        "defaultMultiplier": {
+          "type": "number",
+          "minimum": 0,
+          "default": 2.0,
+          "description": "Fallback profit multiplier when a model row omits profitMultiplier."
+        }
+      }
     },
     "updatedAt": {
       "type": "string",
@@ -67,11 +90,13 @@
           "cacheReadPer1k": { "type": "number", "minimum": 0 },
           "cacheWritePer1k": { "type": "number", "minimum": 0 },
           "reasoningPer1k": { "type": "number", "minimum": 0 },
+          "profitMultiplier": { "type": ["number", "null"], "minimum": 0 },
           "input_per_1k": { "type": "number", "minimum": 0 },
           "output_per_1k": { "type": "number", "minimum": 0 },
           "cache_read_per_1k": { "type": "number", "minimum": 0 },
           "cache_write_per_1k": { "type": "number", "minimum": 0 },
           "reasoning_per_1k": { "type": "number", "minimum": 0 },
+          "profit_multiplier": { "type": ["number", "null"], "minimum": 0 },
           "inputPer1m": { "type": "number", "minimum": 0 },
           "outputPer1m": { "type": "number", "minimum": 0 },
           "cacheReadPer1m": { "type": "number", "minimum": 0 },

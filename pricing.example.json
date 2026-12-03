@@ -5,6 +5,11 @@
   "symbol": "¥",
   "usdToCny": 7.0,
   "unit": "per_1k",
+  "points": {
+    "label": "点数",
+    "unitPriceCny": 0.027,
+    "defaultMultiplier": 2.0
+  },
   "models": [
     {
       "provider": "default",
@@ -13,7 +18,8 @@
       "inputPer1k": 0.021,
       "outputPer1k": 0.105,
       "cacheReadPer1k": 0.0021,
-      "cacheWritePer1k": 0.02625
+      "cacheWritePer1k": 0.02625,
+      "profitMultiplier": 2.0
     },
     {
       "provider": "anthropic",
@@ -22,7 +28,8 @@
       "inputPer1k": 0.021,
       "outputPer1k": 0.105,
       "cacheReadPer1k": 0.0021,
-      "cacheWritePer1k": 0.02625
+      "cacheWritePer1k": 0.02625,
+      "profitMultiplier": 2.0
     },
     {
       "provider": "google",
@@ -31,7 +38,8 @@
       "inputPer1k": 0.00875,
       "outputPer1k": 0.07,
       "cacheReadPer1k": 0.00219,
-      "cacheWritePer1k": 0
+      "cacheWritePer1k": 0,
+      "profitMultiplier": 2.0
     },
     {
       "provider": "openai",
@@ -40,7 +48,8 @@
       "inputPer1k": 0.0175,
       "outputPer1k": 0.07,
       "cacheReadPer1k": 0.00875,
-      "cacheWritePer1k": 0
+      "cacheWritePer1k": 0,
+      "profitMultiplier": 2.0
     }
   ]
 }

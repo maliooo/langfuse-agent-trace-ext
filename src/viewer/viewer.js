@@ -2,7 +2,15 @@ import { renderMarkdown, escapeHtml } from '../core/markdown.js';
 import { formatDuration, formatNumber, splitGenerationInput, extractTextFromContent, VERIFIER_STAGE2_LABELS } from '../core/trace_parser.js';
 import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
 import { exportConversationToMarkdown, exportConversationToHtml } from '../core/exporter.js';
-import { calculateGenerationCost, calculateConversationsCost, formatCost, isPricingPopulated } from '../core/pricing.js';
+import {
+  calculateGenerationCost,
+  calculateConversationsCost,
+  formatCost,
+  formatPoints,
+  formatCostByMode,
+} from '../core/pricing.js';
+
+const COST_MODE_STORAGE_KEY = 'lf_ext_cost_display_mode';
 
 const state = {
   mode: 'tab', // 'tab' | 'sidepanel' | 'drawer'
@@ -11,6 +19,7 @@ const state = {
   project: null,
   chatSites: [],
   pricing: null,
+  costDisplayMode: 'points', // 'points' | 'usd' | 'cny'
   sessionId: '',
   selectedTurnId: '',
   selectedTraceId: '',
@@ -483,18 +492,35 @@ function renderHeaderAndMetrics() {
   const denom = Math.max(sumParts, totalLat, 0.001);
   const parallelOverlap = llmLat + execLat + otherToolLat > totalLat * 1.05;
   const costSummary = calculateConversationsCost(convs, state.pricing);
+  const cMode = state.costDisplayMode || 'points';
+  const ptsLbl = costSummary.pointsLabel || '点数';
 
   let costChipHtml = '';
   if (costSummary.hasCost) {
-    const savedHint = costSummary.savedByCache >= 0.0005
-      ? ` · 缓存省 ${escapeHtml(formatCost(costSummary.savedByCache, costSummary.symbol))}`
-      : '';
+    const mainCostStr = formatCostByMode(costSummary, cMode, { isTotal: true, pointsLabel: ptsLbl });
+    let savedHint = '';
+    if (cMode === 'points' && costSummary.savedByCachePoints >= 1) {
+      savedHint = ` · 缓存省 ${escapeHtml(formatPoints(costSummary.savedByCachePoints, ptsLbl, { ceil: true }))}`;
+    } else if (cMode === 'usd' && costSummary.savedByCacheUsd >= 0.0001) {
+      savedHint = ` · 缓存省 ${escapeHtml(formatCost(costSummary.savedByCacheUsd, '$'))}`;
+    } else if (cMode === 'cny' && costSummary.savedByCacheCny >= 0.0005) {
+      savedHint = ` · 缓存省 ${escapeHtml(formatCost(costSummary.savedByCacheCny, '¥'))}`;
+    }
     const warnTag = costSummary.unmatchedModels.length > 0
       ? ' · 含未匹配模型'
       : (costSummary.usedDefaultFallback ? ' · 含兜底价' : '');
-    costChipHtml = `<button type="button" class="metric-chip cost" id="btn-cost-breakdown" title="点击查看按模型与分项的费用明细">💰 费用 <strong>${escapeHtml(formatCost(costSummary.totalCost, costSummary.symbol))}</strong>${savedHint}${warnTag}</button>`;
+    const allUnitsTip = `${formatPoints(costSummary.totalPointsRaw, ptsLbl, { ceil: true })} · ${formatCost(costSummary.totalCostUsd, '$')} USD · ${formatCost(costSummary.totalCostCny, '¥')} CNY（点击查看明细）`;
+    costChipHtml = `
+      <span class="cost-group">
+        <button type="button" class="metric-chip cost" id="btn-cost-breakdown" title="${escapeHtml(allUnitsTip)}">💰 费用 <strong>${escapeHtml(mainCostStr)}</strong>${savedHint}${warnTag}</button>
+        <span class="cost-mode-switch" role="group" aria-label="切换费用单位">
+          <button type="button" class="cost-mode-btn${cMode === 'points' ? ' active' : ''}" data-cost-mode="points" title="按业务${escapeHtml(ptsLbl)}显示">${escapeHtml(ptsLbl)}</button>
+          <button type="button" class="cost-mode-btn${cMode === 'usd' ? ' active' : ''}" data-cost-mode="usd" title="按美元上游成本显示">$</button>
+          <button type="button" class="cost-mode-btn${cMode === 'cny' ? ' active' : ''}" data-cost-mode="cny" title="按人民币上游成本显示">¥</button>
+        </span>
+      </span>`;
   } else {
-    costChipHtml = `<button type="button" class="metric-chip cost-muted" id="btn-cost-breakdown" title="点击导入 pricing.local.json 即可实时核算人民币/美元费用">💰 费用 <strong>未配置单价</strong></button>`;
+    costChipHtml = `<button type="button" class="metric-chip cost-muted" id="btn-cost-breakdown" title="点击导入 pricing.local.json 即可实时核算点数 / 美元 / 人民币费用">💰 费用 <strong>未配置单价</strong></button>`;
   }
 
   const allMedia = getAllActiveMedia();
@@ -537,6 +563,17 @@ function renderHeaderAndMetrics() {
 
   document.getElementById('btn-cost-breakdown')?.addEventListener('click', () => {
     openCostBreakdownInspector(costSummary);
+  });
+
+  strip.querySelectorAll('[data-cost-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.costMode;
+      if (!next || next === state.costDisplayMode) return;
+      state.costDisplayMode = next;
+      try { localStorage.setItem(COST_MODE_STORAGE_KEY, next); } catch {}
+      renderHeaderAndMetrics();
+      renderActiveView();
+    });
   });
 
   document.getElementById('btn-jump-err')?.addEventListener('click', () => {
@@ -720,16 +757,22 @@ function renderStepCard(step, conv, prefix = '') {
   const stepCost = g ? calculateGenerationCost(g, state.pricing) : null;
   let stepCostHtml = '';
   if (stepCost?.hasCost) {
-    const sym = stepCost.symbol;
-    const tipParts = [];
+    const cMode = state.costDisplayMode || 'points';
+    const ptsLbl = stepCost.pointsLabel || '点数';
+    const badgeLabel = formatCostByMode(stepCost, cMode, { isTotal: false, pointsLabel: ptsLbl });
+    const tipParts = [
+      `三口径: ${formatPoints(stepCost.points, ptsLbl)} / ${formatCost(stepCost.costUsd, '$')} / ${formatCost(stepCost.costCny, '¥')}`,
+    ];
     if (stepCost.source === 'local_pricing') {
-      const b = stepCost.breakdown;
-      if (b.input > 0) tipParts.push(`输入 ${formatCost(b.input, sym)}`);
-      if (b.cacheRead > 0) tipParts.push(`缓存读 ${formatCost(b.cacheRead, sym)}`);
-      if (b.cacheWrite > 0) tipParts.push(`缓存写 ${formatCost(b.cacheWrite, sym)}`);
-      if (b.output > 0) tipParts.push(`输出 ${formatCost(b.output, sym)}`);
-      if (b.reasoning > 0) tipParts.push(`思考 ${formatCost(b.reasoning, sym)}`);
-      if (stepCost.savedByCache >= 0.0001) tipParts.push(`缓存省 ${formatCost(stepCost.savedByCache, sym)}`);
+      const b = cMode === 'points' ? stepCost.breakdownPoints : (cMode === 'usd' ? stepCost.breakdownUsd : stepCost.breakdownCny);
+      const fmtPart = (v) => (cMode === 'points' ? formatPoints(v, ptsLbl) : formatCost(v, cMode === 'usd' ? '$' : '¥'));
+      if (b.input > 0) tipParts.push(`输入 ${fmtPart(b.input)}`);
+      if (b.cacheRead > 0) tipParts.push(`缓存读 ${fmtPart(b.cacheRead)}`);
+      if (b.cacheWrite > 0) tipParts.push(`缓存写 ${fmtPart(b.cacheWrite)}`);
+      if (b.output > 0) tipParts.push(`输出 ${fmtPart(b.output)}`);
+      if (b.reasoning > 0) tipParts.push(`思考 ${fmtPart(b.reasoning)}`);
+      const savedVal = cMode === 'points' ? stepCost.savedByCachePoints : (cMode === 'usd' ? stepCost.savedByCacheUsd : stepCost.savedByCacheCny);
+      if (savedVal >= (cMode === 'points' ? 0.05 : 0.0001)) tipParts.push(`缓存省 ${fmtPart(savedVal)}`);
       const ruleTag = stepCost.rule
         ? `${stepCost.rule.provider ? `${stepCost.rule.provider}/` : ''}${stepCost.rule.model}`
         : '';
@@ -737,7 +780,7 @@ function renderStepCard(step, conv, prefix = '') {
     } else {
       tipParts.push('来源: Langfuse 原生费用');
     }
-    stepCostHtml = `<span class="cost-badge${stepCost.matchedBy === 'default' ? ' is-fallback' : ''}" title="${escapeHtml(tipParts.join(' · '))}">${escapeHtml(formatCost(stepCost.cost, sym))}${stepCost.matchedBy === 'default' ? ' 兜底' : ''}</span>`;
+    stepCostHtml = `<span class="cost-badge${stepCost.matchedBy === 'default' ? ' is-fallback' : ''}" title="${escapeHtml(tipParts.join(' · '))}">${escapeHtml(badgeLabel)}${stepCost.matchedBy === 'default' ? ' 兜底' : ''}</span>`;
   }
 
   let body = '';
@@ -828,7 +871,9 @@ function renderSingleConversation(conv, idx, total) {
     const cls = op.role === 'verifier' ? 'verifier' : op.role === 'retry' ? 'retry' : '';
     const icon = op.role === 'verifier' ? '🔍' : op.role === 'retry' ? '🔁' : '🚀';
     const traceCost = calculateConversationsCost([conv], state.pricing);
-    const traceCostTxt = traceCost.hasCost ? ` · ${formatCost(traceCost.totalCost, traceCost.symbol)}` : '';
+    const traceCostTxt = traceCost.hasCost
+      ? ` · ${formatCostByMode(traceCost, state.costDisplayMode || 'points', { isTotal: true })}`
+      : '';
     parts.push(`
       <div class="trace-banner ${cls}">
         <span>${icon} 阶段 ${idx + 1}/${total} · ${escapeHtml(op.roleLabel)}</span>
@@ -1377,7 +1422,7 @@ function openSystemPromptInspector(convs) {
 }
 
 function openCostBreakdownInspector(summary) {
-  const sym = summary.symbol || '¥';
+  const ptsLbl = summary.pointsLabel || '点数';
   const matchLabel = (m) => {
     const map = {
       exact: '精确匹配 (渠道+模型)',
@@ -1392,124 +1437,176 @@ function openCostBreakdownInspector(summary) {
     return map[m] || m;
   };
 
-  const modelRows = summary.byModel
-    .map((m) => {
-      const ruleTxt = m.rule
-        ? `${m.rule.provider ? `${m.rule.provider}/` : ''}${m.rule.model} (in ${m.rule.inputPer1k} / out ${m.rule.outputPer1k})`
-        : matchLabel(m.matchedBy);
-      return `
-        <tr>
-          <td><code>${escapeHtml(m.model)}</code>${m.provider ? `<div style="font-size:11px;color:var(--muted)">${escapeHtml(m.provider)}</div>` : ''}</td>
-          <td style="text-align:center">${m.calls}</td>
-          <td class="cost-num">${formatNumber(m.tokens.input)}</td>
-          <td class="cost-num">${formatNumber(m.tokens.cacheRead)}${m.tokens.cacheWrite ? ` / +${formatNumber(m.tokens.cacheWrite)}` : ''}</td>
-          <td class="cost-num">${formatNumber(m.tokens.output + m.tokens.reasoning)}${m.tokens.reasoning ? `<div style="font-size:10.5px;color:var(--muted)">含思考 ${formatNumber(m.tokens.reasoning)}</div>` : ''}</td>
-          <td class="cost-num"><strong>${m.source !== 'none' ? escapeHtml(formatCost(m.cost, sym)) : '-'}</strong></td>
-          <td style="font-size:11.5px;color:var(--muted)" title="${escapeHtml(ruleTxt)}">${escapeHtml(matchLabel(m.matchedBy))}</td>
-        </tr>`;
-    })
-    .join('');
+  const renderDrawer = () => {
+    const mode = state.costDisplayMode || 'points';
+    const fmtVal = (v, { ceil = false } = {}) =>
+      mode === 'points'
+        ? formatPoints(v, ptsLbl, { ceil })
+        : formatCost(v, mode === 'usd' ? '$' : '¥');
+    const b = mode === 'points' ? summary.breakdownPoints : (mode === 'usd' ? summary.breakdownUsd : summary.breakdownCny);
+    const savedDisplay = mode === 'points'
+      ? formatPoints(summary.savedByCachePoints, ptsLbl, { ceil: true })
+      : formatCost(mode === 'usd' ? summary.savedByCacheUsd : summary.savedByCacheCny, mode === 'usd' ? '$' : '¥');
 
-  const stepRows = summary.perStep
-    .map(
-      (s) => `
-      <tr>
-        <td>${escapeHtml(s.traceLabel)} · #${s.stepIndex}</td>
-        <td><code>${escapeHtml(s.model || '-')}</code></td>
-        <td class="cost-num">${formatNumber(s.tokens.input)} / ${formatNumber(s.tokens.cacheRead)} / ${formatNumber(s.tokens.output + s.tokens.reasoning)}</td>
-        <td class="cost-num"><strong>${s.hasCost ? escapeHtml(formatCost(s.cost, s.symbol)) : '-'}</strong></td>
-      </tr>`,
-    )
-    .join('');
+    const secondaryLine = mode === 'points'
+      ? `上游成本 ${formatCost(summary.totalCostUsd, '$')} · ${formatCost(summary.totalCostCny, '¥')}`
+      : mode === 'usd'
+        ? `${formatPoints(summary.totalPointsRaw, ptsLbl, { ceil: true })} · ${formatCost(summary.totalCostCny, '¥')}`
+        : `${formatPoints(summary.totalPointsRaw, ptsLbl, { ceil: true })} · ${formatCost(summary.totalCostUsd, '$')}`;
 
-  const b = summary.breakdown;
-  const html = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
-      <div style="font-size:12.5px;color:var(--muted)">
-        ${summary.pricingLoaded
-          ? `计费表状态：<strong style="color:var(--green)">已加载 ${summary.pricingModelCount} 条模型单价</strong>（${escapeHtml(summary.currency)} ${escapeHtml(sym)}）`
-          : `计费表状态：<strong style="color:var(--amber)">尚未导入 pricing.local.json</strong>`}
-      </div>
-      <button type="button" class="tool-btn" id="btn-cost-open-options">⚙ 管理计费 JSON</button>
-    </div>
-
-    ${summary.hasCost ? `
-      <div class="cost-summary-grid">
-        <div class="cost-tile">
-          <div class="cost-tile-label">总费用估算</div>
-          <div class="cost-tile-val">${escapeHtml(formatCost(summary.totalCost, sym))}</div>
-        </div>
-        <div class="cost-tile">
-          <div class="cost-tile-label">输入 + 缓存读/写</div>
-          <div class="cost-tile-val">${escapeHtml(formatCost(b.input + b.cacheRead + b.cacheWrite, sym))}</div>
-          <div class="cost-tile-sub">输入 ${escapeHtml(formatCost(b.input, sym))} · 缓存 ${escapeHtml(formatCost(b.cacheRead + b.cacheWrite, sym))}</div>
-        </div>
-        <div class="cost-tile">
-          <div class="cost-tile-label">输出（含思考）</div>
-          <div class="cost-tile-val">${escapeHtml(formatCost(b.output + b.reasoning, sym))}</div>
-          <div class="cost-tile-sub">正文 ${escapeHtml(formatCost(b.output, sym))} · 思考 ${escapeHtml(formatCost(b.reasoning, sym))}</div>
-        </div>
-        <div class="cost-tile is-saved">
-          <div class="cost-tile-label">Prompt Cache 节省</div>
-          <div class="cost-tile-val">${escapeHtml(formatCost(summary.savedByCache, sym))}</div>
-          <div class="cost-tile-sub">缓存命中 ${formatNumber(summary.tokens.cacheRead)} tokens</div>
-        </div>
-      </div>` : `
-      <div class="v-legacy-note" style="margin-bottom:12px">
-        当前未匹配到本地模型单价且 Langfuse 原生费用为 0。请点击右上角 <strong>⚙ 管理计费 JSON</strong>，导入或读取扩展根目录的 <code>pricing.local.json</code> 即可对所有历史与实时 Trace 实时算价。
-      </div>`}
-
-    ${summary.unmatchedModels.length > 0 ? `<div class="v-fail-banner" style="margin-bottom:10px"><strong>未匹配单价的模型：</strong>${escapeHtml(summary.unmatchedModels.join(', '))}</div>` : ''}
-
-    <h4 style="margin:12px 0 6px;font-size:13px">按模型费用汇总</h4>
-    <div class="v-table-wrap">
-      <table class="v-rubric-table">
-        <thead>
+    const modelRows = summary.byModel
+      .map((m) => {
+        const ruleTxt = m.rule
+          ? `${m.rule.provider ? `${m.rule.provider}/` : ''}${m.rule.model} (in ${m.rule.inputPer1k} / out ${m.rule.outputPer1k} · ×${m.profitMultiplier})`
+          : matchLabel(m.matchedBy);
+        const primary = m.source !== 'none'
+          ? formatCostByMode(m, mode, { isTotal: true, pointsLabel: ptsLbl })
+          : '-';
+        const altSub = m.source !== 'none'
+          ? (mode === 'points'
+              ? `${formatCost(m.costUsd, '$')} / ${formatCost(m.costCny, '¥')}`
+              : `${formatPoints(m.points, ptsLbl, { ceil: true })}`)
+          : '';
+        return `
           <tr>
-            <th>模型 / 渠道</th>
-            <th style="text-align:center">次数</th>
-            <th style="text-align:right">Input</th>
-            <th style="text-align:right">Cache R/W</th>
-            <th style="text-align:right">Output+思考</th>
-            <th style="text-align:right">费用</th>
-            <th>匹配方式</th>
-          </tr>
-        </thead>
-        <tbody>${modelRows}</tbody>
-      </table>
-    </div>
+            <td><code>${escapeHtml(m.model)}</code>${m.provider ? `<div style="font-size:11px;color:var(--muted)">${escapeHtml(m.provider)}</div>` : ''}</td>
+            <td style="text-align:center">${m.calls}</td>
+            <td class="cost-num">${formatNumber(m.tokens.input)}</td>
+            <td class="cost-num">${formatNumber(m.tokens.cacheRead)}${m.tokens.cacheWrite ? ` / +${formatNumber(m.tokens.cacheWrite)}` : ''}</td>
+            <td class="cost-num">${formatNumber(m.tokens.output + m.tokens.reasoning)}${m.tokens.reasoning ? `<div style="font-size:10.5px;color:var(--muted)">含思考 ${formatNumber(m.tokens.reasoning)}</div>` : ''}</td>
+            <td class="cost-num"><strong>${escapeHtml(primary)}</strong>${altSub ? `<div style="font-size:10.5px;color:var(--muted)">${escapeHtml(altSub)}</div>` : ''}</td>
+            <td style="font-size:11.5px;color:var(--muted)" title="${escapeHtml(ruleTxt)}">${escapeHtml(matchLabel(m.matchedBy))}</td>
+          </tr>`;
+      })
+      .join('');
 
-    <details style="margin-top:12px">
-      <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-2)">展开逐步骤费用明细 (${summary.perStep.length} 步)</summary>
-      <div class="v-table-wrap" style="margin-top:8px">
+    const stepRows = summary.perStep
+      .map(
+        (s) => `
+        <tr>
+          <td>${escapeHtml(s.traceLabel)} · #${s.stepIndex}</td>
+          <td><code>${escapeHtml(s.model || '-')}</code></td>
+          <td class="cost-num">${formatNumber(s.tokens.input)} / ${formatNumber(s.tokens.cacheRead)} / ${formatNumber(s.tokens.output + s.tokens.reasoning)}</td>
+          <td class="cost-num"><strong>${s.hasCost ? escapeHtml(formatCostByMode(s, mode, { isTotal: false, pointsLabel: ptsLbl })) : '-'}</strong></td>
+        </tr>`,
+      )
+      .join('');
+
+    const ptsRatioUsd = summary.pointsConfig?.unitPriceCny > 0
+      ? ((summary.usdToCny * summary.pointsConfig.defaultMultiplier) / summary.pointsConfig.unitPriceCny).toFixed(1)
+      : '-';
+
+    const html = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="seg-switch" role="tablist" aria-label="切换显示单位">
+            <button type="button" class="seg-btn${mode === 'points' ? ' active' : ''}" data-drawer-cost-mode="points">✦ ${escapeHtml(ptsLbl)}</button>
+            <button type="button" class="seg-btn${mode === 'usd' ? ' active' : ''}" data-drawer-cost-mode="usd">$ 美元 USD</button>
+            <button type="button" class="seg-btn${mode === 'cny' ? ' active' : ''}" data-drawer-cost-mode="cny">¥ 人民币 CNY</button>
+          </div>
+          <span style="font-size:11.5px;color:var(--muted)">
+            ${summary.pricingLoaded
+              ? `已加载 ${summary.pricingModelCount} 条单价 · $1 ≈ ${ptsRatioUsd} ${escapeHtml(ptsLbl)} (×${summary.pointsConfig?.defaultMultiplier})`
+              : '尚未导入 pricing.local.json'}
+          </span>
+        </div>
+        <button type="button" class="tool-btn" id="btn-cost-open-options">⚙ 管理计费 JSON</button>
+      </div>
+
+      ${summary.hasCost ? `
+        <div class="cost-summary-grid">
+          <div class="cost-tile">
+            <div class="cost-tile-label">总费用估算</div>
+            <div class="cost-tile-val">${escapeHtml(formatCostByMode(summary, mode, { isTotal: true, pointsLabel: ptsLbl }))}</div>
+            <div class="cost-tile-sub">${escapeHtml(secondaryLine)}</div>
+          </div>
+          <div class="cost-tile">
+            <div class="cost-tile-label">输入 + 缓存读/写</div>
+            <div class="cost-tile-val">${escapeHtml(fmtVal(b.input + b.cacheRead + b.cacheWrite))}</div>
+            <div class="cost-tile-sub">输入 ${escapeHtml(fmtVal(b.input))} · 缓存 ${escapeHtml(fmtVal(b.cacheRead + b.cacheWrite))}</div>
+          </div>
+          <div class="cost-tile">
+            <div class="cost-tile-label">输出（含思考）</div>
+            <div class="cost-tile-val">${escapeHtml(fmtVal(b.output + b.reasoning))}</div>
+            <div class="cost-tile-sub">正文 ${escapeHtml(fmtVal(b.output))} · 思考 ${escapeHtml(fmtVal(b.reasoning))}</div>
+          </div>
+          <div class="cost-tile is-saved">
+            <div class="cost-tile-label">Prompt Cache 节省</div>
+            <div class="cost-tile-val">${escapeHtml(savedDisplay)}</div>
+            <div class="cost-tile-sub">缓存命中 ${formatNumber(summary.tokens.cacheRead)} tokens</div>
+          </div>
+        </div>` : `
+        <div class="v-legacy-note" style="margin-bottom:12px">
+          当前未匹配到本地模型单价且 Langfuse 原生费用为 0。请点击右上角 <strong>⚙ 管理计费 JSON</strong>，导入或读取扩展根目录的 <code>pricing.local.json</code> 即可对所有历史与实时 Trace 实时算价。
+        </div>`}
+
+      ${summary.unmatchedModels.length > 0 ? `<div class="v-fail-banner" style="margin-bottom:10px"><strong>未匹配单价的模型：</strong>${escapeHtml(summary.unmatchedModels.join(', '))}</div>` : ''}
+
+      <h4 style="margin:12px 0 6px;font-size:13px">按模型费用汇总</h4>
+      <div class="v-table-wrap">
         <table class="v-rubric-table">
           <thead>
             <tr>
-              <th>步骤</th>
-              <th>模型</th>
-              <th style="text-align:right">In / Cache / Out</th>
+              <th>模型 / 渠道</th>
+              <th style="text-align:center">次数</th>
+              <th style="text-align:right">Input</th>
+              <th style="text-align:right">Cache R/W</th>
+              <th style="text-align:right">Output+思考</th>
               <th style="text-align:right">费用</th>
+              <th>匹配方式</th>
             </tr>
           </thead>
-          <tbody>${stepRows}</tbody>
+          <tbody>${modelRows}</tbody>
         </table>
       </div>
-    </details>
 
-    <div style="margin-top:10px;font-size:11.5px;color:var(--muted)">
-      注：此处仅统计上报到 Langfuse 的 LLM 推理 Token 费用；沙箱内独立生图或未进 Langfuse 回调的内部 Bridge 调用不计入其中。
-    </div>
-  `;
+      <details style="margin-top:12px">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-2)">展开逐步骤费用明细 (${summary.perStep.length} 步)</summary>
+        <div class="v-table-wrap" style="margin-top:8px">
+          <table class="v-rubric-table">
+            <thead>
+              <tr>
+                <th>步骤</th>
+                <th>模型</th>
+                <th style="text-align:right">In / Cache / Out</th>
+                <th style="text-align:right">费用</th>
+              </tr>
+            </thead>
+            <tbody>${stepRows}</tbody>
+          </table>
+        </div>
+      </details>
 
-  openInspector(
-    '💰 Token 费用明细拆解',
-    summary.hasCost ? `总计 ${formatCost(summary.totalCost, sym)} (${summary.currency})` : '未配置单价',
-    html,
-    JSON.stringify(summary, null, 2),
-  );
-  document.getElementById('btn-cost-open-options')?.addEventListener('click', () => {
-    sendMsg({ type: 'OPEN_OPTIONS' });
-  });
+      <div style="margin-top:10px;font-size:11.5px;color:var(--muted)">
+        换算口径：${escapeHtml(ptsLbl)} = ceil(CNY成本 × 倍率 ÷ ¥${summary.pointsConfig?.unitPriceCny ?? 0.027})；美元 = CNY ÷ ${summary.usdToCny}。此处仅统计上报到 Langfuse 的 LLM 推理 Token，不含沙箱内独立生图扣点。
+      </div>
+    `;
+
+    openInspector(
+      '💰 Token 费用明细拆解',
+      summary.hasCost
+        ? `${formatPoints(summary.totalPointsRaw, ptsLbl, { ceil: true })} · ${formatCost(summary.totalCostUsd, '$')} · ${formatCost(summary.totalCostCny, '¥')}`
+        : '未配置单价',
+      html,
+      JSON.stringify(summary, null, 2),
+    );
+    document.getElementById('btn-cost-open-options')?.addEventListener('click', () => {
+      sendMsg({ type: 'OPEN_OPTIONS' });
+    });
+    document.querySelectorAll('[data-drawer-cost-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.drawerCostMode;
+        if (!next || next === state.costDisplayMode) return;
+        state.costDisplayMode = next;
+        try { localStorage.setItem(COST_MODE_STORAGE_KEY, next); } catch {}
+        renderHeaderAndMetrics();
+        renderActiveView();
+        renderDrawer();
+      });
+    });
+  };
+
+  renderDrawer();
 }
 
 function openInspector(title, subtitle, bodyHtml, copyText) {
@@ -1748,6 +1845,7 @@ function bindGlobalUiEvents() {
       sessionId: state.sessionId,
       langfuseUrl: document.getElementById('btn-open-lf').href,
       pricing: state.pricing,
+      costDisplayMode: state.costDisplayMode,
     });
     const name = `agent-trace-${(state.sessionId || convs[0].traceId).slice(0, 12)}.md`;
     downloadFile(name, md, 'text/markdown;charset=utf-8');
@@ -1763,6 +1861,7 @@ function bindGlobalUiEvents() {
       langfuseUrl: document.getElementById('btn-open-lf').href,
       mediaMap: state.mediaMap,
       pricing: state.pricing,
+      costDisplayMode: state.costDisplayMode,
     });
     const name = `agent-trace-${(state.sessionId || convs[0].traceId).slice(0, 12)}.html`;
     downloadFile(name, html, 'text/html;charset=utf-8');
@@ -1920,6 +2019,8 @@ async function init() {
     if (cfg?.preferences) {
       state.jumpMode = cfg.preferences.defaultLangfuseJump || 'peek';
       state.autoRefreshIntervalSec = cfg.preferences.autoRefreshIntervalSec || 5;
+      const savedMode = (() => { try { return localStorage.getItem(COST_MODE_STORAGE_KEY); } catch { return null; } })();
+      state.costDisplayMode = savedMode || cfg.preferences.costDisplayMode || 'points';
       const theme = cfg.preferences.theme || 'light';
       document.body.dataset.theme = theme;
       document.getElementById('btn-theme').textContent = theme === 'dark' ? '☀' : '🌙';

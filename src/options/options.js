@@ -72,6 +72,7 @@ function renderPreferences() {
   document.getElementById('pref-jump-mode').value = p.defaultLangfuseJump || 'peek';
   document.getElementById('pref-theme').value = p.theme || 'light';
   document.getElementById('pref-refresh-sec').value = p.autoRefreshIntervalSec || 5;
+  document.getElementById('pref-cost-mode').value = p.costDisplayMode || 'points';
   document.getElementById('pref-per-turn').checked = p.showPerTurnButtons !== false;
   document.getElementById('pref-sidebar').checked = p.showSidebarHoverButtons !== false;
   document.getElementById('pref-lf-btn').checked = p.showLangfuseOverlayButton !== false;
@@ -246,6 +247,7 @@ function syncFormToState() {
   config.preferences.defaultLangfuseJump = document.getElementById('pref-jump-mode').value;
   config.preferences.theme = document.getElementById('pref-theme').value;
   config.preferences.autoRefreshIntervalSec = Math.max(2, Number(document.getElementById('pref-refresh-sec').value) || 5);
+  config.preferences.costDisplayMode = document.getElementById('pref-cost-mode').value || 'points';
   config.preferences.showPerTurnButtons = document.getElementById('pref-per-turn').checked;
   config.preferences.showSidebarHoverButtons = document.getElementById('pref-sidebar').checked;
   config.preferences.showLangfuseOverlayButton = document.getElementById('pref-lf-btn').checked;
@@ -374,10 +376,11 @@ function renderPricingPanel() {
   const models = pricing?.models || [];
   const sym = pricing?.symbol || '¥';
   const cur = pricing?.currency || 'CNY';
+  const pts = pricing?.points || { label: '点数', unitPriceCny: 0.027, defaultMultiplier: 2.0 };
 
   if (populated) {
     bar.className = 'pricing-status-bar ok';
-    bar.innerHTML = `<span>🟢 已加载 <strong>${models.length}</strong> 条模型单价（货币：<strong>${escapeAttr(cur)} ${escapeAttr(sym)}</strong> · 单位：每 1K tokens · 汇率：${escapeAttr(pricing.usdToCny || 6.71)}）</span>${pricing.updatedAt ? `<span style="font-size:11.5px;opacity:0.85">更新：${escapeAttr(pricing.updatedAt)}</span>` : ''}`;
+    bar.innerHTML = `<span>🟢 已加载 <strong>${models.length}</strong> 条模型单价（${escapeAttr(cur)} ${escapeAttr(sym)} · 汇率 ${escapeAttr(pricing.usdToCny || 6.71)} · ${escapeAttr(pts.label)} ¥${escapeAttr(pts.unitPriceCny)}/点 · 默认倍率 ×${escapeAttr(pts.defaultMultiplier)}）</span>${pricing.updatedAt ? `<span style="font-size:11.5px;opacity:0.85">更新：${escapeAttr(pricing.updatedAt)}</span>` : ''}`;
   } else {
     bar.className = 'pricing-status-bar';
     bar.innerHTML = `<span>⚪ 尚未加载本地模型单价表（将仅显示 Langfuse 原生费用；可点击上方「读取本地 pricing.local.json」或拖入计费 JSON）</span>`;
@@ -404,6 +407,7 @@ function renderPricingPanel() {
         <td class="num">${fmtP(m.outputPer1k)}</td>
         <td class="num">${fmtP(m.cacheReadPer1k)}</td>
         <td class="num">${fmtP(m.cacheWritePer1k)}</td>
+        <td class="num">×${escapeAttr(m.profitMultiplier ?? pts.defaultMultiplier)}</td>
       </tr>`,
     )
     .join('');
@@ -418,6 +422,7 @@ function renderPricingPanel() {
           <th style="text-align:right">输出 /1k</th>
           <th style="text-align:right">缓存读 /1k</th>
           <th style="text-align:right">缓存写 /1k</th>
+          <th style="text-align:right">倍率</th>
         </tr>
       </thead>
       <tbody>${rows}</tbody>

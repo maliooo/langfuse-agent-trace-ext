@@ -1,6 +1,6 @@
 /**
  * Dedicated model pricing configuration & real-time cost calculator.
- * Works on both historical and live Langfuse traces without touching Langfuse server settings.
+ * Supports Points/Credits, CNY (¥), and USD ($) display modes simultaneously on historical and live traces.
  */
 
 import { DEFAULT_PRICING, cloneDefaultPricing } from './defaults.js';
@@ -23,6 +23,12 @@ function toNonNegNumber(v) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+function toOptionalNonNeg(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 function readUnitPrice(item, camel1k, snake1k, camel1m, snake1m, defaultDivisor) {
   if (item[camel1k] !== undefined && item[camel1k] !== null) return toNonNegNumber(item[camel1k]) / defaultDivisor;
   if (item[snake1k] !== undefined && item[snake1k] !== null) return toNonNegNumber(item[snake1k]) / defaultDivisor;
@@ -38,7 +44,7 @@ export function stripModelPrefix(model) {
 }
 
 function priceSignature(r) {
-  return `${r.inputPer1k}|${r.outputPer1k}|${r.cacheReadPer1k}|${r.cacheWritePer1k}|${r.reasoningPer1k}`;
+  return `${r.inputPer1k}|${r.outputPer1k}|${r.cacheReadPer1k}|${r.cacheWritePer1k}|${r.reasoningPer1k}|${r.profitMultiplier ?? ''}`;
 }
 
 export function normalizePricingConfig(raw) {
@@ -52,8 +58,18 @@ export function normalizePricingConfig(raw) {
 
   const currency = String(obj.currency || base.currency || 'CNY').trim().toUpperCase() || 'CNY';
   const symbol = String(obj.symbol || (currency === 'USD' ? '$' : '¥')).trim() || '¥';
-  const usdToCny = Number(obj.usdToCny ?? obj.usd_to_cny ?? base.usdToCny);
+  const usdToCnyRaw = Number(obj.usdToCny ?? obj.usd_to_cny ?? base.usdToCny);
+  const usdToCny = Number.isFinite(usdToCnyRaw) && usdToCnyRaw > 0 ? usdToCnyRaw : DEFAULT_PRICING.usdToCny;
   const updatedAt = obj.updatedAt ? String(obj.updatedAt) : '';
+
+  const rawPts = obj.points && typeof obj.points === 'object' ? obj.points : {};
+  const ptsUnitRaw = Number(rawPts.unitPriceCny ?? rawPts.unit_price_cny ?? obj.pointsUnitPriceCny ?? base.points.unitPriceCny);
+  const ptsMultRaw = toOptionalNonNeg(rawPts.defaultMultiplier ?? rawPts.default_multiplier ?? obj.defaultProfitMultiplier);
+  const points = {
+    label: String(rawPts.label || base.points.label || '点数').trim() || '点数',
+    unitPriceCny: Number.isFinite(ptsUnitRaw) && ptsUnitRaw > 0 ? ptsUnitRaw : DEFAULT_PRICING.points.unitPriceCny,
+    defaultMultiplier: ptsMultRaw !== null ? ptsMultRaw : DEFAULT_PRICING.points.defaultMultiplier,
+  };
 
   const rawModels = Array.isArray(obj.models) ? obj.models : [];
   const dedup = new Map();
@@ -65,6 +81,7 @@ export function normalizePricingConfig(raw) {
     const model = String(item.model || item.modelName || '').trim();
     if (!model) continue;
     const provider = String(item.provider || '').trim();
+    const profitMultiplier = toOptionalNonNeg(item.profitMultiplier ?? item.profit_multiplier);
     const row = {
       provider,
       model,
@@ -75,6 +92,7 @@ export function normalizePricingConfig(raw) {
       cacheReadPer1k: readUnitPrice(item, 'cacheReadPer1k', 'cache_read_per_1k', 'cacheReadPer1m', 'cache_read_per_1m', defaultDivisor),
       cacheWritePer1k: readUnitPrice(item, 'cacheWritePer1k', 'cache_write_per_1k', 'cacheWritePer1m', 'cache_write_per_1m', defaultDivisor),
       reasoningPer1k: readUnitPrice(item, 'reasoningPer1k', 'reasoning_per_1k', 'reasoningPer1m', 'reasoning_per_1m', defaultDivisor),
+      ...(profitMultiplier !== null ? { profitMultiplier } : {}),
     };
     const key = `${provider.toLowerCase()}::${model.toLowerCase()}`;
     if (!dedup.has(key)) order.push(key);
@@ -85,8 +103,9 @@ export function normalizePricingConfig(raw) {
     version: 1,
     currency,
     symbol,
-    usdToCny: Number.isFinite(usdToCny) && usdToCny > 0 ? usdToCny : DEFAULT_PRICING.usdToCny,
+    usdToCny,
     unit: 'per_1k',
+    points,
     ...(updatedAt ? { updatedAt } : {}),
     models: order.map((k) => dedup.get(k)),
   };
@@ -116,16 +135,6 @@ export function parsePricingJsonText(text) {
   return normalized;
 }
 
-/**
- * Resolve the best pricing rule for a (provider, model) pair.
- * Order:
- *   1. Exact (provider, model)
- *   2. Exact provider + vendor-stripped model (e.g. kimi + kimi/kimi-k2.6 -> kimi/kimi-k2.6 or kimi-k2.6)
- *   3. Exact model across providers (if unambiguous OR provider is generic wire protocol like openai/anthropic)
- *   4. Vendor-stripped bare model (if unambiguous)
- *   5. Regex matchPattern rule
- *   6. ("default", "default") fallback row
- */
 export function resolveModelPrice(pricing, { provider = '', model = '' } = {}) {
   if (!isPricingPopulated(pricing)) return { rule: null, matchedBy: 'unmatched' };
   const models = pricing.models;
@@ -140,14 +149,12 @@ export function resolveModelPrice(pricing, { provider = '', model = '' } = {}) {
   );
 
   if (normModel) {
-    // 1. Exact (provider, model)
     if (normProv) {
       const exact = nonDefault.find(
         (r) => r.provider.toLowerCase() === normProv && r.model.toLowerCase() === normModel,
       );
       if (exact) return { rule: exact, matchedBy: 'exact' };
 
-      // 2. Exact provider + bare model
       const provBare = nonDefault.find(
         (r) =>
           r.provider.toLowerCase() === normProv &&
@@ -156,7 +163,6 @@ export function resolveModelPrice(pricing, { provider = '', model = '' } = {}) {
       if (provBare) return { rule: provBare, matchedBy: 'provider_bare' };
     }
 
-    // 3. Exact model name across providers
     const sameModel = nonDefault.filter((r) => r.model.toLowerCase() === normModel);
     if (sameModel.length === 1) {
       return { rule: sameModel[0], matchedBy: 'model' };
@@ -166,14 +172,12 @@ export function resolveModelPrice(pricing, { provider = '', model = '' } = {}) {
       if (sigs.size === 1) {
         return { rule: sameModel[0], matchedBy: 'model' };
       }
-      // If provider was omitted or generic wire protocol, check if there is a provider-less row
       if (GENERIC_WIRE_PROVIDERS.has(normProv)) {
         const genericRow = sameModel.find((r) => !r.provider);
         if (genericRow) return { rule: genericRow, matchedBy: 'model' };
       }
     }
 
-    // 4. Bare model name (vendor/ prefix stripped)
     const sameBare = nonDefault.filter((r) => stripModelPrefix(r.model.toLowerCase()) === bareModel);
     if (sameBare.length === 1) {
       return { rule: sameBare[0], matchedBy: 'bare_model' };
@@ -185,7 +189,6 @@ export function resolveModelPrice(pricing, { provider = '', model = '' } = {}) {
       }
     }
 
-    // 5. Regex matchPattern
     for (const r of nonDefault) {
       if (!r.matchPattern) continue;
       try {
@@ -194,22 +197,36 @@ export function resolveModelPrice(pricing, { provider = '', model = '' } = {}) {
           return { rule: r, matchedBy: 'pattern' };
         }
       } catch {
-        // ignore invalid user regex
+        // ignore invalid regex
       }
     }
   }
 
-  // 6. Default fallback row
   if (defaultRow) {
     return { rule: defaultRow, matchedBy: 'default' };
   }
   return { rule: null, matchedBy: 'unmatched' };
 }
 
+function toCnyAndUsd(amount, baseCurrency, usdToCny) {
+  if (baseCurrency === 'USD') {
+    return { cny: amount * usdToCny, usd: amount };
+  }
+  return { cny: amount, usd: amount / usdToCny };
+}
+
+function scaleBreakdown(b, factor) {
+  return {
+    input: b.input * factor,
+    cacheRead: b.cacheRead * factor,
+    cacheWrite: b.cacheWrite * factor,
+    output: b.output * factor,
+    reasoning: b.reasoning * factor,
+  };
+}
+
 /**
- * Calculate cost for a single LLM generation step.
- * Follows Langfuse v4 usageDetails semantics (input excludes cacheRead/cacheWrite; output excludes reasoning)
- * and backend billing_calc.py fallback rules (cache price <= 0 falls back to input price).
+ * Calculate cost for a single LLM generation step across CNY, USD, and Points.
  */
 export function calculateGenerationCost(gen, pricing) {
   const cfg = normalizePricingConfig(pricing);
@@ -228,8 +245,12 @@ export function calculateGenerationCost(gen, pricing) {
 
   const isStrongLocalMatch =
     Boolean(rule) && matchedBy !== 'default' && matchedBy !== 'unmatched';
+  const mult = rule?.profitMultiplier !== undefined && rule?.profitMultiplier !== null
+    ? rule.profitMultiplier
+    : cfg.points.defaultMultiplier;
+  const ptsUnit = cfg.points.unitPriceCny;
+  const ptsFactor = ptsUnit > 0 ? mult / ptsUnit : 0;
 
-  // Prefer strong local pricing match; else if Langfuse returned native cost > 0, use it; else default fallback
   if (isStrongLocalMatch || (rule && matchedBy === 'default' && lfUsdCost <= 0)) {
     const inP = rule.inputPer1k;
     const outP = rule.outputPer1k;
@@ -237,27 +258,43 @@ export function calculateGenerationCost(gen, pricing) {
     const cwP = rule.cacheWritePer1k > 0 ? rule.cacheWritePer1k : inP;
     const reP = rule.reasoningPer1k > 0 ? rule.reasoningPer1k : outP;
 
-    const inputCost = (input * inP) / 1000;
-    const cacheReadCost = (cacheRead * crP) / 1000;
-    const cacheWriteCost = (cacheWrite * cwP) / 1000;
-    const outputCost = (output * outP) / 1000;
-    const reasoningCost = (reasoning * reP) / 1000;
-    const totalCost = inputCost + cacheReadCost + cacheWriteCost + outputCost + reasoningCost;
-    const savedByCache = cacheRead > 0 && crP < inP ? (cacheRead * (inP - crP)) / 1000 : 0;
+    const rawB = {
+      input: (input * inP) / 1000,
+      cacheRead: (cacheRead * crP) / 1000,
+      cacheWrite: (cacheWrite * cwP) / 1000,
+      output: (output * outP) / 1000,
+      reasoning: (reasoning * reP) / 1000,
+    };
+    const totalRaw = rawB.input + rawB.cacheRead + rawB.cacheWrite + rawB.output + rawB.reasoning;
+    const savedRaw = cacheRead > 0 && crP < inP ? (cacheRead * (inP - crP)) / 1000 : 0;
+
+    const toCnyFactor = cfg.currency === 'USD' ? cfg.usdToCny : 1;
+    const toUsdFactor = cfg.currency === 'USD' ? 1 : 1 / cfg.usdToCny;
+    const { cny: costCny, usd: costUsd } = toCnyAndUsd(totalRaw, cfg.currency, cfg.usdToCny);
+    const { cny: savedCny, usd: savedUsd } = toCnyAndUsd(savedRaw, cfg.currency, cfg.usdToCny);
+
+    const breakdownCny = scaleBreakdown(rawB, toCnyFactor);
+    const breakdownUsd = scaleBreakdown(rawB, toUsdFactor);
+    const breakdownPoints = scaleBreakdown(breakdownCny, ptsFactor);
 
     return {
       hasCost: true,
-      cost: totalCost,
+      cost: totalRaw,
+      costCny,
+      costUsd,
+      points: costCny * ptsFactor,
+      pointsLabel: cfg.points.label,
+      profitMultiplier: mult,
       currency: cfg.currency,
       symbol: cfg.symbol,
-      savedByCache,
-      breakdown: {
-        input: inputCost,
-        cacheRead: cacheReadCost,
-        cacheWrite: cacheWriteCost,
-        output: outputCost,
-        reasoning: reasoningCost,
-      },
+      savedByCache: savedRaw,
+      savedByCacheCny: savedCny,
+      savedByCacheUsd: savedUsd,
+      savedByCachePoints: savedCny * ptsFactor,
+      breakdown: rawB,
+      breakdownCny,
+      breakdownUsd,
+      breakdownPoints,
       source: 'local_pricing',
       matchedBy,
       rule,
@@ -266,35 +303,54 @@ export function calculateGenerationCost(gen, pricing) {
 
   if (lfUsdCost > 0) {
     const hasLocalCny = isPricingPopulated(cfg) && cfg.currency === 'CNY';
-    const cost = hasLocalCny ? lfUsdCost * cfg.usdToCny : lfUsdCost;
+    const costCny = lfUsdCost * cfg.usdToCny;
+    const cost = hasLocalCny ? costCny : lfUsdCost;
     const currency = hasLocalCny ? 'CNY' : 'USD';
     const symbol = hasLocalCny ? cfg.symbol : '$';
+    const zeroB = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
     return {
       hasCost: true,
       cost,
+      costCny,
+      costUsd: lfUsdCost,
+      points: costCny * ptsFactor,
+      pointsLabel: cfg.points.label,
+      profitMultiplier: mult,
       currency,
       symbol,
       savedByCache: 0,
-      breakdown: {
-        input: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        output: 0,
-        reasoning: 0,
-      },
+      savedByCacheCny: 0,
+      savedByCacheUsd: 0,
+      savedByCachePoints: 0,
+      breakdown: zeroB,
+      breakdownCny: zeroB,
+      breakdownUsd: zeroB,
+      breakdownPoints: zeroB,
       source: 'langfuse',
       matchedBy: 'langfuse',
       rule: null,
     };
   }
 
+  const zeroB = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
   return {
     hasCost: false,
     cost: 0,
+    costCny: 0,
+    costUsd: 0,
+    points: 0,
+    pointsLabel: cfg.points.label,
+    profitMultiplier: mult,
     currency: cfg.currency,
     symbol: cfg.symbol,
     savedByCache: 0,
-    breakdown: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+    savedByCacheCny: 0,
+    savedByCacheUsd: 0,
+    savedByCachePoints: 0,
+    breakdown: zeroB,
+    breakdownCny: zeroB,
+    breakdownUsd: zeroB,
+    breakdownPoints: zeroB,
     source: 'none',
     matchedBy: 'unmatched',
     rule: null,
@@ -309,16 +365,33 @@ export function calculateConversationsCost(conversations, pricing) {
   const list = Array.isArray(conversations) ? conversations : [conversations].filter(Boolean);
 
   let totalCost = 0;
+  let totalCostCny = 0;
+  let totalCostUsd = 0;
+  let totalPointsRaw = 0;
   let savedByCache = 0;
+  let savedByCacheCny = 0;
+  let savedByCacheUsd = 0;
+  let savedByCachePointsRaw = 0;
   let hasCost = false;
   let currency = cfg.currency;
   let symbol = cfg.symbol;
   let usedDefaultFallback = false;
   const breakdown = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
+  const breakdownCny = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
+  const breakdownUsd = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
+  const breakdownPoints = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
   const tokens = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, total: 0 };
   const byModelMap = new Map();
   const perStep = [];
   const unmatchedSet = new Set();
+
+  function addBreakdown(target, src) {
+    target.input += src.input;
+    target.cacheRead += src.cacheRead;
+    target.cacheWrite += src.cacheWrite;
+    target.output += src.output;
+    target.reasoning += src.reasoning;
+  }
 
   function walkConversation(conv, traceLabel) {
     if (!conv || !Array.isArray(conv.steps)) return;
@@ -337,14 +410,19 @@ export function calculateConversationsCost(conversations, pricing) {
         if (res.hasCost) {
           hasCost = true;
           totalCost += res.cost;
+          totalCostCny += res.costCny;
+          totalCostUsd += res.costUsd;
+          totalPointsRaw += res.points;
           savedByCache += res.savedByCache;
+          savedByCacheCny += res.savedByCacheCny;
+          savedByCacheUsd += res.savedByCacheUsd;
+          savedByCachePointsRaw += res.savedByCachePoints;
           currency = res.currency;
           symbol = res.symbol;
-          breakdown.input += res.breakdown.input;
-          breakdown.cacheRead += res.breakdown.cacheRead;
-          breakdown.cacheWrite += res.breakdown.cacheWrite;
-          breakdown.output += res.breakdown.output;
-          breakdown.reasoning += res.breakdown.reasoning;
+          addBreakdown(breakdown, res.breakdown);
+          addBreakdown(breakdownCny, res.breakdownCny);
+          addBreakdown(breakdownUsd, res.breakdownUsd);
+          addBreakdown(breakdownPoints, res.breakdownPoints);
         }
         if (res.matchedBy === 'default') usedDefaultFallback = true;
         if (res.matchedBy === 'unmatched' && g.model) {
@@ -360,7 +438,15 @@ export function calculateConversationsCost(conversations, pricing) {
             calls: 0,
             tokens: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, total: 0 },
             cost: 0,
+            costCny: 0,
+            costUsd: 0,
+            points: 0,
+            pointsCeil: 0,
             savedByCache: 0,
+            savedByCacheCny: 0,
+            savedByCacheUsd: 0,
+            savedByCachePoints: 0,
+            profitMultiplier: res.profitMultiplier,
             matchedBy: res.matchedBy,
             source: res.source,
             rule: res.rule,
@@ -375,7 +461,14 @@ export function calculateConversationsCost(conversations, pricing) {
         entry.tokens.reasoning += Number(u.reasoning || 0);
         entry.tokens.total += Number(u.total || 0);
         entry.cost += res.cost;
+        entry.costCny += res.costCny;
+        entry.costUsd += res.costUsd;
+        entry.points += res.points;
+        entry.pointsCeil = entry.points > 0 ? Math.ceil(entry.points) : 0;
         entry.savedByCache += res.savedByCache;
+        entry.savedByCacheCny += res.savedByCacheCny;
+        entry.savedByCacheUsd += res.savedByCacheUsd;
+        entry.savedByCachePoints += res.savedByCachePoints;
 
         perStep.push({
           traceId: conv.traceId,
@@ -408,14 +501,28 @@ export function calculateConversationsCost(conversations, pricing) {
     walkConversation(conv, lbl);
   });
 
-  const byModel = Array.from(byModelMap.values()).sort((a, b) => b.cost - a.cost);
+  const byModel = Array.from(byModelMap.values()).sort((a, b) => b.costCny - a.costCny);
   return {
     hasCost,
     totalCost,
+    totalCostCny,
+    totalCostUsd,
+    totalPoints: totalPointsRaw > 0 ? Math.ceil(totalPointsRaw) : 0,
+    totalPointsRaw,
+    pointsLabel: cfg.points.label,
+    pointsConfig: cfg.points,
+    usdToCny: cfg.usdToCny,
     savedByCache,
+    savedByCacheCny,
+    savedByCacheUsd,
+    savedByCachePoints: savedByCachePointsRaw > 0 ? Math.round(savedByCachePointsRaw) : 0,
+    savedByCachePointsRaw,
     currency,
     symbol,
     breakdown,
+    breakdownCny,
+    breakdownUsd,
+    breakdownPoints,
     tokens,
     byModel,
     perStep,
@@ -433,4 +540,28 @@ export function formatCost(amount, symbol = '¥') {
   if (n < 1) return `${symbol}${n.toFixed(4)}`;
   if (n < 100) return `${symbol}${n.toFixed(3)}`;
   return `${symbol}${n.toFixed(2)}`;
+}
+
+export function formatPoints(pts, label = '点数', { ceil = false } = {}) {
+  const n = Number(pts);
+  if (!Number.isFinite(n) || n <= 0) return `0 ${label}`;
+  if (ceil) return `${Math.ceil(n).toLocaleString('en-US')} ${label}`;
+  if (n >= 100) return `${Math.round(n).toLocaleString('en-US')} ${label}`;
+  if (n >= 10) return `${n.toFixed(1)} ${label}`;
+  if (n >= 0.1) return `${n.toFixed(2)} ${label}`;
+  return `${n.toFixed(3)} ${label}`;
+}
+
+export function formatCostByMode(item, mode = 'points', { isTotal = false, pointsLabel = '' } = {}) {
+  const lbl = pointsLabel || item?.pointsLabel || '点数';
+  if (mode === 'usd') {
+    const val = isTotal ? (item?.totalCostUsd ?? item?.costUsd ?? 0) : (item?.costUsd ?? 0);
+    return formatCost(val, '$');
+  }
+  if (mode === 'cny') {
+    const val = isTotal ? (item?.totalCostCny ?? item?.costCny ?? item?.totalCost ?? item?.cost ?? 0) : (item?.costCny ?? item?.cost ?? 0);
+    return formatCost(val, '¥');
+  }
+  const pts = isTotal ? (item?.totalPointsRaw ?? item?.points ?? 0) : (item?.points ?? 0);
+  return formatPoints(pts, lbl, { ceil: isTotal });
 }
