@@ -241,6 +241,19 @@ body {
 }
 .step-outline-item:hover { background: var(--surface-3); color: var(--text); }
 .step-outline-item.has-err { color: var(--red); }
+.step-outline-item.is-verdict {
+  margin-top: 2px;
+  font-weight: 600;
+  color: var(--purple);
+  background: color-mix(in srgb, var(--purple) 6%, transparent);
+}
+.step-outline-item.is-verdict.has-err {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 6%, transparent);
+}
+.step-outline-item.is-verdict:hover {
+  background: color-mix(in srgb, var(--purple) 12%, transparent);
+}
 .step-outline-label {
   overflow: hidden;
   text-overflow: ellipsis;

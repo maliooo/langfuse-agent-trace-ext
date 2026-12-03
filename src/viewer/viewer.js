@@ -363,6 +363,26 @@ function renderStepsOutline() {
       };
       box.appendChild(btn);
     }
+
+    if (conv.verdict) {
+      const vBtn = document.createElement('button');
+      const v = conv.verdict;
+      const isPass = /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
+      vBtn.className = `step-outline-item is-verdict${v.decision && !isPass ? ' has-err' : ''}`;
+      const badge = v.score != null
+        ? `${v.score}${v.grade ? `·${v.grade}` : ''}`
+        : (v.decision || '');
+      vBtn.innerHTML = `
+        <span class="step-outline-label">${convs.length > 1 ? `T${cIdx + 1}·` : ''}⚖️ 裁决与打分表</span>
+        <span class="step-outline-lat">${escapeHtml(badge)}</span>
+      `;
+      vBtn.onclick = () => {
+        if (state.activeView !== 'conversation') switchView('conversation');
+        const target = document.getElementById(`verdict-${conv.traceId}`);
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+      box.appendChild(vBtn);
+    }
   });
 }
 
@@ -811,19 +831,34 @@ function renderSingleConversation(conv, idx, total) {
       ${op.systemNotes ? `<details style="margin-top:10px;font-size:12px;color:var(--muted)"><summary style="cursor:pointer">查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
     </section>`);
 
-  // For Verifier traces, place the visual Verdict / Stage 1 / Stage 2 scoring card
-  // RIGHT AT THE TOP (immediately under the opening card) so reviewers don't have to scroll past raw steps!
-  if (conv.verdict) {
-    parts.push(renderVerdictCard(conv.verdict, conv.traceId));
-  }
-
-  // ReAct Steps
+  // ReAct Steps (strict chronological order matching the Agent's execution flow)
   const renderedSteps = conv.steps.map((st) => renderStepCard(st, conv)).filter(Boolean);
   if (renderedSteps.length === 0 && (state.searchQuery || state.onlyIssues)) {
     parts.push(`<div class="state-box" style="margin:20px auto">当前筛选条件下没有匹配的步骤</div>`);
   } else {
     parts.push(...renderedSteps);
   }
+
+  // Verifier Verdict + Stage 1 / Stage 2 visual scoring card at the end of the trace
+  if (conv.verdict) {
+    parts.push(renderVerdictCard(conv.verdict, conv.traceId));
+  }
+
+  // Final Answer Card (if not already the lone text of the last step without tools)
+  const lastStep = conv.steps[conv.steps.length - 1];
+  const alreadyShownAsLast = lastStep && lastStep.tools.length === 0 && lastStep.generation?.text === conv.finalAnswer;
+  if (conv.finalAnswer && !alreadyShownAsLast && op.role !== 'verifier') {
+    parts.push(`
+      <section class="final-card">
+        <div class="card-kicker">
+          <span style="color:var(--green)">✅ 最终回复</span>
+        </div>
+        <div class="assistant-text">${renderMarkdown(conv.finalAnswer)}</div>
+      </section>`);
+  }
+
+  return parts.join('\n');
+}
 
 function renderVerdictCard(v, traceId) {
   const isPass = /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
@@ -1021,7 +1056,7 @@ function renderVerdictCard(v, traceId) {
     : '';
 
   return `
-    <section class="verdict-card">
+    <section id="verdict-${escapeHtml(traceId || 'v')}" class="verdict-card">
       <div class="card-kicker">
         <span>⚖️ Verifier 最终裁决 (${escapeHtml(v.source)})</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
@@ -1047,22 +1082,6 @@ function renderVerdictCard(v, traceId) {
         </details>` : ''}
       </div>
     </section>`;
-}
-
-  // Final Answer Card (if not already the lone text of the last step without tools)
-  const lastStep = conv.steps[conv.steps.length - 1];
-  const alreadyShownAsLast = lastStep && lastStep.tools.length === 0 && lastStep.generation?.text === conv.finalAnswer;
-  if (conv.finalAnswer && !alreadyShownAsLast && op.role !== 'verifier') {
-    parts.push(`
-      <section class="final-card">
-        <div class="card-kicker">
-          <span style="color:var(--green)">✅ 最终回复</span>
-        </div>
-        <div class="assistant-text">${renderMarkdown(conv.finalAnswer)}</div>
-      </section>`);
-  }
-
-  return parts.join('\n');
 }
 
 function renderConversationView() {
