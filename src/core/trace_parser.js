@@ -911,9 +911,53 @@ function extractBalancedJsonValue(text, startIndex) {
   return null;
 }
 
+function repairTruncatedJson(raw) {
+  let s = String(raw || '').trim();
+  if (!s.startsWith('{')) return null;
+
+  // Try closing brackets/braces directly, trimming incomplete trailing lines if needed (up to 6 attempts)
+  const lines = s.split(/\r?\n/);
+  for (let trim = 0; trim <= Math.min(6, lines.length - 1); trim++) {
+    let candidate = (trim === 0 ? s : lines.slice(0, lines.length - trim).join('\n')).trim();
+    // Strip dangling trailing comma or colon-without-value line
+    candidate = candidate.replace(/,\s*$/, '');
+    const stack = [];
+    let inStr = false;
+    let escaped = false;
+    for (let i = 0; i < candidate.length; i++) {
+      const ch = candidate[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        stack.push('}');
+      } else if (ch === '[') {
+        stack.push(']');
+      } else if (ch === '}' || ch === ']') {
+        if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+      }
+    }
+    if (inStr) continue; // truncated mid-string; trim one line and retry
+    const closed = candidate + stack.reverse().join('');
+    try {
+      const parsed = JSON.parse(closed);
+      if (parsed && typeof parsed === 'object') {
+        parsed._truncated = true;
+        return parsed;
+      }
+    } catch {
+      // trim another incomplete line and retry
+    }
+  }
+  return null;
+}
+
 /**
- * Parse verifier `response.json` text even when `read_file` truncated the last few lines
- * (e.g. `@@ lines 1-300 of 302 @@` cutting off the tail of `telemetry`).
+ * Parse verifier `response.json` text even when `read_file` truncated the output
+ * (e.g. `@@ lines 1-200 of 234 @@` cutting off mid-`stage2_result`, or `1-300 of 302`).
  */
 export function parseVerifierResponseJson(rawText) {
   if (!rawText || typeof rawText !== 'string') return null;
@@ -924,7 +968,12 @@ export function parseVerifierResponseJson(rawText) {
     const full = JSON.parse(cleaned);
     if (full && typeof full === 'object') return full;
   } catch {
-    // Fall through to resilient section extraction for tail-truncated read_file outputs
+    // Fall through to resilient recovery
+  }
+
+  const repaired = repairTruncatedJson(cleaned);
+  if (repaired && (repaired.stage1_result || repaired.stage2_result || repaired.ranked_outputs)) {
+    return repaired;
   }
 
   const out = { _truncated: true };

@@ -114,6 +114,17 @@ export function exportConversationToMarkdown(conversations, { projectName = '', 
         }
         lines.push('');
       }
+      if (conv.verdict.stage2?.triggered && conv.verdict.stage2.subscores) {
+        const s2 = conv.verdict.stage2;
+        lines.push(`**Stage 2 写实审美专审**（得分 ${s2.score ?? '-'} / 100 · Tier ${s2.tier || '-'}${s2.vsPro95 ? ` · ${s2.vsPro95}` : ''}）：`);
+        lines.push('');
+        lines.push('| 审美维度 | 得分 |');
+        lines.push('|---|---|');
+        for (const [k, val] of Object.entries(s2.subscores)) {
+          lines.push(`| ${k} | ${val} / 25 |`);
+        }
+        lines.push('');
+      }
       lines.push('```json');
       lines.push(JSON.stringify(conv.verdict.raw || conv.verdict, null, 2));
       lines.push('```');

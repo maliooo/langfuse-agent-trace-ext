@@ -811,6 +811,12 @@ function renderSingleConversation(conv, idx, total) {
       ${op.systemNotes ? `<details style="margin-top:10px;font-size:12px;color:var(--muted)"><summary style="cursor:pointer">查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
     </section>`);
 
+  // For Verifier traces, place the visual Verdict / Stage 1 / Stage 2 scoring card
+  // RIGHT AT THE TOP (immediately under the opening card) so reviewers don't have to scroll past raw steps!
+  if (conv.verdict) {
+    parts.push(renderVerdictCard(conv.verdict, conv.traceId));
+  }
+
   // ReAct Steps
   const renderedSteps = conv.steps.map((st) => renderStepCard(st, conv)).filter(Boolean);
   if (renderedSteps.length === 0 && (state.searchQuery || state.onlyIssues)) {
@@ -941,38 +947,70 @@ function renderVerdictCard(v, traceId) {
 
   let stage2Html = '';
   if (s2 && s2.triggered) {
-    const subEntries = s2.subscores
+    const s2MetaChips = [];
+    if (s2.anchorSlot) s2MetaChips.push(`<span class="v-chip v-chip-purple">标杆槽位：${escapeHtml(s2.anchorSlot)}</span>`);
+    if (s2.vsPro95) s2MetaChips.push(`<span class="v-chip v-chip-blue">对标 95 分标杆：${escapeHtml(s2.vsPro95)}</span>`);
+    if (s2.decision) s2MetaChips.push(`<span class="v-chip">Stage 2 决策：${escapeHtml(s2.decision)}</span>`);
+
+    const s2Rows = s2.subscores
       ? Object.entries(s2.subscores).map(([k, val]) => {
           const num = Number(val || 0);
           const pct = Math.max(0, Math.min(100, Math.round((num / 25) * 100)));
           const barCls = num <= 10 ? 'v-bar-red' : num < 17 ? 'v-bar-amber' : 'v-bar-green';
+          const statusPill = num <= 10
+            ? `<span class="pill pill-red">硬伤 (≤10)</span>`
+            : num < 17
+              ? `<span class="pill pill-amber">偏弱</span>`
+              : num >= 22
+                ? `<span class="pill pill-green">优秀</span>`
+                : `<span class="pill pill-blue">良好</span>`;
           return `
-            <div class="v-s2-tile">
-              <div class="v-s2-tile-top">
-                <span>${escapeHtml(VERIFIER_STAGE2_LABELS[k] || k)}</span>
-                <strong>${num} / 25</strong>
-              </div>
-              <div class="v-s2-bar"><div class="${barCls}" style="width:${pct}%"></div></div>
-            </div>`;
+            <tr class="${num <= 10 ? 'row-sc-0' : num < 17 ? 'row-sc-1' : 'row-sc-2'}">
+              <td class="v-col-dim"><strong>${escapeHtml(VERIFIER_STAGE2_LABELS[k] || k)}</strong></td>
+              <td class="v-col-sc"><strong>${num}</strong> <span style="color:var(--muted);font-weight:400">/ 25</span></td>
+              <td style="min-width:180px;vertical-align:middle">
+                <div class="v-s2-bar"><div class="${barCls}" style="width:${pct}%"></div></div>
+              </td>
+              <td class="v-col-weight">${statusPill}</td>
+            </tr>`;
         }).join('')
       : '';
 
+    const s2Hints = (s2.rewriteHints?.length ? s2.rewriteHints : v.rewriteHints) || [];
+    const s2HintsHtml = s2Hints.length
+      ? `<div style="margin-top:8px;font-size:12px"><strong>审美 / 改图建议：</strong><ul class="v-issues-list">${s2Hints.map((h) => `<li>${escapeHtml(h)}</li>`).join('')}</ul></div>`
+      : '';
+
     stage2Html = `
-      <div class="v-stage-box">
+      <div class="v-stage-box${s2.hardDefect ? ' is-blocked' : ''}">
         <div class="v-stage-head">
           <div class="v-stage-title">
             <span class="v-step-badge v-step-badge-s2">STEP 3</span>
             <strong>Stage 2 写实审美专审 (${escapeHtml(s2.imageId)})</strong>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            ${s2.score != null ? `<span class="pill ${s2.score >= 70 ? 'pill-green' : 'pill-amber'}">得分 ${s2.score}${s2.tier ? ` · Tier ${escapeHtml(s2.tier)}` : ''}</span>` : ''}
-            ${s2.vsPro95 ? `<span class="pill pill-indigo">${escapeHtml(s2.vsPro95)}</span>` : ''}
-            ${s2.anchorSlot ? `<span class="pill pill-gray">标杆：${escapeHtml(s2.anchorSlot)}</span>` : ''}
+            ${s2.score != null ? `<span class="pill ${s2.score >= 70 ? 'pill-green' : s2.score >= 60 ? 'pill-amber' : 'pill-red'}">得分 ${s2.score} / 100${s2.tier ? ` · Tier ${escapeHtml(s2.tier)}` : ''}</span>` : ''}
+            ${s2.decision ? `<span class="pill ${s2.decision === 'PASS' ? 'pill-green' : 'pill-amber'}">${escapeHtml(s2.decision)}</span>` : ''}
           </div>
         </div>
-        ${subEntries ? `<div class="v-s2-grid">${subEntries}</div>` : ''}
-        ${s2.hardDefect ? `<div class="v-fail-banner"><strong>审美硬伤：</strong>${escapeHtml(s2.hardDefect)}</div>` : ''}
+        ${s2MetaChips.length ? `<div class="v-chips-row">${s2MetaChips.join('')}</div>` : ''}
+        ${s2.hardDefect ? `<div class="v-fail-banner"><strong>审美硬伤触发：</strong>${escapeHtml(s2.hardDefect)}</div>` : ''}
+        ${s2Rows ? `
+          <div class="v-table-wrap">
+            <table class="v-rubric-table">
+              <thead>
+                <tr>
+                  <th>审美维度</th>
+                  <th>得分</th>
+                  <th>分值进度</th>
+                  <th>评级</th>
+                </tr>
+              </thead>
+              <tbody>${s2Rows}</tbody>
+            </table>
+          </div>` : ''}
         ${s2.critique ? `<div style="font-size:12.5px;margin-top:8px;color:var(--text-2)"><strong>审美评语：</strong>${escapeHtml(s2.critique)}</div>` : ''}
+        ${s2HintsHtml}
       </div>`;
   } else if (s2 && !s2.triggered && s2.skipReason) {
     stage2Html = `<div style="font-size:11.5px;color:var(--muted);margin-top:8px">ℹ Stage 2 写实审美专审未触发（<code>${escapeHtml(s2.skipReason)}</code>）</div>`;
@@ -990,6 +1028,7 @@ function renderVerdictCard(v, traceId) {
           ${v.decision ? `<span class="pill ${isPass ? 'pill-green' : 'pill-red'}">${escapeHtml(v.decision)}</span>` : ''}
           ${v.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(v.grade)}</span>` : ''}
           ${v.score != null ? `<span class="pill pill-blue">综合分 ${v.score}</span>` : ''}
+          ${v.stage1Score != null && v.stage2Score != null ? `<span class="pill pill-gray">S1=${v.stage1Score} · S2=${v.stage2Score}</span>` : ''}
           ${telMeta}
         </div>
       </div>
@@ -1003,17 +1042,12 @@ function renderVerdictCard(v, traceId) {
         </details>
         ${v.responseRaw ? `
         <details style="flex:1;min-width:240px">
-          <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开原始 response.json${v.responseTruncated ? '（已从 300 行截断文本自动恢复结构）' : ''}</summary>
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开原始 response.json${v.responseTruncated ? '（已从截断文本自动恢复 Stage 1 / Stage 2 结构）' : ''}</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.responseRaw, null, 2))}</pre>
         </details>` : ''}
       </div>
     </section>`;
 }
-
-  // Verifier Verdict Card (with Stage 1 per-dimension table & Stage 2 subscores)
-  if (conv.verdict) {
-    parts.push(renderVerdictCard(conv.verdict, conv.traceId));
-  }
 
   // Final Answer Card (if not already the lone text of the last step without tools)
   const lastStep = conv.steps[conv.steps.length - 1];

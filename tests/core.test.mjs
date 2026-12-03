@@ -577,7 +577,19 @@ test('Verifier response.json parses Stage 1 scored_items, Stage 2 subscores, and
   assert.equal(conv.verdict.stage1.failReasons[0], 'A3_req_zero');
   assert.equal(conv.verdict.stage2.subscores.material, 19);
 
+  // Simulate read_file 200-line truncation cutting right inside stage2_result after vs_pro95!
+  const midStage2Trunc = `@@ lines 1-200 of 234 | next offset 200 @@\n${JSON.stringify(fullResp, null, 2)}`.slice(
+    0,
+    `@@ lines 1-200 of 234 | next offset 200 @@\n${JSON.stringify(fullResp, null, 2)}`.indexOf('"critique"'),
+  );
+  const recMid = parseVerifierResponseJson(midStage2Trunc);
+  assert.ok(recMid && recMid._truncated);
+  assert.equal(recMid.stage2_result.triggered, true);
+  assert.equal(recMid.stage2_result.per_output[0].subscores.lighting, 19);
+  assert.equal(recMid.stage2_result.per_output[0].vs_pro95, 'A_commercial_solid');
+
   const md = exportConversationToMarkdown([conv], { sessionId: 's-ver' });
   assert.ok(md.includes('A3 多框/多子项完整'));
   assert.ok(md.includes('必要 ×2'));
+  assert.ok(md.includes('Stage 2 写实审美专审'));
 });
