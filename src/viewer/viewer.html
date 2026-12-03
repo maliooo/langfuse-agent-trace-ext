@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent 对话回放 · Langfuse Agent Trace Viewer</title>
+  <link rel="stylesheet" href="viewer.css" />
+</head>
+<body data-theme="light">
+  <div id="app" class="app">
+    <!-- Left Rail: Session Turns & Step Outline -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <div class="sidebar-brand">
+          <img src="../../icons/icon32.png" alt="" />
+          <div>
+            <div class="brand-title">Agent 对话回放</div>
+            <div id="project-subtitle" class="brand-sub">正在加载…</div>
+          </div>
+        </div>
+        <button id="btn-toggle-sidebar" class="icon-btn" title="收起/展开侧栏">☰</button>
+      </div>
+
+      <div id="session-box" class="session-box" hidden>
+        <div class="session-id-row">
+          <span class="muted-label">Session</span>
+          <code id="session-id-text" class="mono-id"></code>
+          <button id="btn-copy-session" class="mini-icon" title="复制 chatId">⧉</button>
+        </div>
+        <div class="session-links">
+          <a id="link-open-chat" href="#" target="_blank" rel="noopener" hidden>↗ 原对话页</a>
+          <a id="link-open-lf-session" href="#" target="_blank" rel="noopener">↗ Langfuse Session</a>
+        </div>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div class="rail-section-title">轮次与 Trace</div>
+        <div id="turns-nav" class="turns-nav"></div>
+
+        <div id="steps-outline-wrap" hidden>
+          <div class="rail-section-title" style="margin-top:14px">步骤快速定位</div>
+          <div id="steps-outline" class="steps-outline"></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <div class="main">
+      <!-- Top Command Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-show-sidebar" class="icon-btn" title="展开侧栏" hidden>☰</button>
+          <div class="view-tabs" role="tablist">
+            <button class="tab-btn active" data-view="conversation" role="tab">💬 Agent 对话流</button>
+            <button class="tab-btn" data-view="raw" role="tab">🌲 原始 Span 树</button>
+            <button class="tab-btn" data-view="gallery" role="tab">🖼 图片对比 <span id="media-count-pill" class="count-pill" hidden>0</span></button>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button id="btn-sys-prompt" class="tool-btn" title="查看 System Prompt 与工具清单">📜 System</button>
+          <button id="btn-auto-refresh" class="tool-btn" title="每隔几秒自动拉取最新 Trace（适合监控运行中的任务）">🔄 自动刷新</button>
+          <button id="btn-refresh" class="tool-btn" title="立即重新拉取">↻ 刷新</button>
+          <button id="btn-export-md" class="tool-btn" title="导出为 Markdown 报告">⬇ MD</button>
+          <button id="btn-export-html" class="tool-btn" title="导出为带图 HTML 报告">⬇ HTML</button>
+          <a id="btn-open-lf" class="tool-btn accent" href="#" target="_blank" rel="noopener">↗ Langfuse</a>
+          <button id="btn-theme" class="icon-btn" title="切换浅色/深色主题">🌙</button>
+          <button id="btn-check-update" class="icon-btn" title="检查 GitHub 更新">⬆</button>
+          <button id="btn-options" class="icon-btn" title="插件设置">⚙</button>
+        </div>
+      </header>
+
+      <!-- Narrow mode turn switcher (shown in Side Panel or when sidebar hidden) -->
+      <div id="compact-nav" class="compact-nav" hidden>
+        <select id="compact-trace-select"></select>
+      </div>
+
+      <!-- Metrics & Latency Waterfall Strip -->
+      <section id="metrics-strip" class="metrics-strip" hidden></section>
+
+      <!-- Filter Bar (for Conversation View) -->
+      <section id="filter-bar" class="filter-bar" hidden>
+        <input id="search-input" type="search" class="search-input" placeholder="搜索思考过程、命令、提示词、输出内容…" />
+        <label class="chip-toggle"><input id="chk-thinking" type="checkbox" checked /> 💭 显示思考</label>
+        <label class="chip-toggle"><input id="chk-expand-tools" type="checkbox" /> 🔓 展开全部工具详情</label>
+        <label class="chip-toggle"><input id="chk-only-issues" type="checkbox" /> ⚠ 仅看错误 / 慢步骤(≥15s)</label>
+      </section>
+
+      <!-- Dynamic Stage -->
+      <main id="stage" class="stage">
+        <div class="state-box">
+          <div class="spinner"></div>
+          <div>正在从 Langfuse 加载 Trace 数据…</div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Context / Raw JSON Inspector Slide-Over -->
+  <div id="inspector-backdrop" class="modal-backdrop" hidden>
+    <div class="inspector-panel">
+      <div class="inspector-head">
+        <div>
+          <strong id="inspector-title">上下文检查器</strong>
+          <span id="inspector-subtitle" class="muted-inline"></span>
+        </div>
+        <div class="inspector-actions">
+          <button id="btn-copy-inspector" class="tool-btn">⧉ 复制内容</button>
+          <button id="btn-close-inspector" class="icon-btn">✕</button>
+        </div>
+      </div>
+      <div id="inspector-body" class="inspector-body"></div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div id="lightbox" class="lightbox" hidden>
+    <div class="lightbox-inner">
+      <div class="lightbox-head">
+        <span id="lightbox-caption"></span>
+        <div style="display:flex;gap:8px;align-items:center">
+          <a id="lightbox-open-raw" class="tool-btn" href="#" target="_blank" rel="noopener">↗ 原图打开</a>
+          <button id="btn-close-lightbox" class="icon-btn">✕</button>
+        </div>
+      </div>
+      <div class="lightbox-img-wrap">
+        <img id="lightbox-img" alt="" />
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="viewer.js"></script>
+</body>
+</html>

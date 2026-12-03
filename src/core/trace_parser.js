@@ -1,0 +1,1197 @@
+/**
+ * Core parser converting Langfuse v4 observations into a clean, noise-filtered
+ * Agent Conversation model for LangGraph / DeepAgents multi-turn traces.
+ */
+
+const MEDIA_TOKEN_RE = /@@@langfuseMedia:type=([^|@]+)\|id=([^|@]+)\|source=([^@]+)@@@/g;
+
+const NOISE_NAME_PATTERNS = [
+  /\.before_agent$/i,
+  /\.after_agent$/i,
+  /\.before_model$/i,
+  /\.after_model$/i,
+  /^__start__$/i,
+  /^__end__$/i,
+];
+
+export function safeJsonParse(value) {
+  if (value == null) return null;
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      // Handle double-encoded JSON strings occasionally stored in OTel attributes
+      if (typeof parsed === 'string') {
+        const inner = parsed.trim();
+        if (
+          (inner.startsWith('{') && inner.endsWith('}')) ||
+          (inner.startsWith('[') && inner.endsWith(']'))
+        ) {
+          try {
+            return JSON.parse(inner);
+          } catch {
+            return parsed;
+          }
+        }
+      }
+      return parsed;
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+/**
+ * Best-effort parser for Python single-quoted dict strings emitted by LangChain
+ * on_tool_start (e.g. "{'file_path': '/a/b.txt', 'content': '...'}").
+ */
+export function parsePythonDictFallback(str) {
+  if (typeof str !== 'string') return null;
+  const t = str.trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) return null;
+
+  const result = {};
+  // Match top-level 'key': value for common fields
+  const keyRe = /['"]([a-zA-Z0-9_]+)['"]\s*:\s*/g;
+  const matches = [];
+  let m;
+  while ((m = keyRe.exec(t)) !== null) {
+    matches.push({ key: m[1], valueStart: m.index + m[0].length, keyStart: m.index });
+  }
+  if (matches.length === 0) return null;
+
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    const nextStart = i + 1 < matches.length ? matches[i + 1].keyStart : t.length - 1;
+    let rawVal = t.slice(cur.valueStart, nextStart).trim().replace(/,\s*$/, '').trim();
+    if (!rawVal) continue;
+
+    if ((rawVal.startsWith("'") && rawVal.endsWith("'")) || (rawVal.startsWith('"') && rawVal.endsWith('"'))) {
+      const quote = rawVal[0];
+      let inner = rawVal.slice(1, -1);
+      inner = inner
+        .replace(/\\n/g, '\n')
+        .replace(/\\t/g, '\t')
+        .replace(/\\r/g, '\r')
+        .replace(quote === "'" ? /\\'/g : /\\"/g, quote)
+        .replace(/\\\\/g, '\\');
+      result[cur.key] = inner;
+    } else if (/^-?\d+(\.\d+)?$/.test(rawVal)) {
+      result[cur.key] = Number(rawVal);
+    } else if (rawVal === 'True') {
+      result[cur.key] = true;
+    } else if (rawVal === 'False') {
+      result[cur.key] = false;
+    } else if (rawVal === 'None') {
+      result[cur.key] = null;
+    } else {
+      result[cur.key] = rawVal;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+export function extractMediaTokens(value) {
+  if (value == null) return [];
+  const str = typeof value === 'string' ? value : JSON.stringify(value);
+  if (!str || !str.includes('@@@langfuseMedia:')) return [];
+  const found = [];
+  const seen = new Set();
+  MEDIA_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = MEDIA_TOKEN_RE.exec(str)) !== null) {
+    const mediaId = m[2];
+    if (seen.has(mediaId)) continue;
+    seen.add(mediaId);
+    found.push({
+      mime: m[1],
+      mediaId,
+      source: m[3],
+      token: m[0],
+    });
+  }
+  return found;
+}
+
+export function extractTextFromContent(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const block of content) {
+      if (typeof block === 'string') {
+        parts.push(block);
+      } else if (block && typeof block === 'object') {
+        if (block.type === 'text' && typeof block.text === 'string') {
+          parts.push(block.text);
+        }
+      }
+    }
+    return parts.join('\n').trim();
+  }
+  if (typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text;
+    if (typeof content.content === 'string') return content.content;
+    return JSON.stringify(content, null, 2);
+  }
+  return String(content);
+}
+
+export function isNoiseObservation(obs) {
+  if (!obs) return true;
+  const name = String(obs.name || '');
+  if (NOISE_NAME_PATTERNS.some((re) => re.test(name))) return true;
+  if (obs.type === 'CHAIN' && (name === 'model' || name === 'tools')) return true;
+  return false;
+}
+
+export function extractTurnIdFromMetadata(meta) {
+  if (!meta || typeof meta !== 'object') return '';
+  if (typeof meta.turnId === 'string' && meta.turnId) return meta.turnId;
+  if (typeof meta.turn_id === 'string' && meta.turn_id) return meta.turn_id;
+  for (const [k, v] of Object.entries(meta)) {
+    if (/turn_?id$/i.test(k) && typeof v === 'string' && v) return v;
+  }
+  return '';
+}
+
+export function extractProviderFromMetadata(meta) {
+  if (!meta || typeof meta !== 'object') return '';
+  if (typeof meta.ls_provider === 'string' && meta.ls_provider) return meta.ls_provider;
+  if (typeof meta.provider === 'string' && meta.provider) return meta.provider;
+  for (const [k, v] of Object.entries(meta)) {
+    if (/_provider$/i.test(k) && typeof v === 'string' && v) return v;
+  }
+  return '';
+}
+
+export function parseTurnNumFromTurnId(turnId) {
+  if (!turnId || typeof turnId !== 'string') return null;
+  const m = turnId.match(/#(\d+)$/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Parse opening prompt text to separate clean user requirement, <scene> block,
+ * uploaded image paths, verifier feedback, or verifier instruction.
+ */
+export function parseOpeningMessage(rawInput) {
+  const parsed = safeJsonParse(rawInput);
+  let text = '';
+  let media = extractMediaTokens(parsed);
+
+  if (parsed && typeof parsed === 'object') {
+    const msgs = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed.messages)
+        ? parsed.messages
+        : null;
+    if (msgs && msgs.length > 0) {
+      // Find first human/user message or fallback to first message
+      const userMsg =
+        msgs.find((m) => m && (m.role === 'user' || m.type === 'human')) || msgs[0];
+      text = extractTextFromContent(userMsg?.content ?? userMsg);
+    } else if (typeof parsed.resume !== 'undefined') {
+      return {
+        role: 'resume',
+        roleLabel: '澄清续跑',
+        displayText: JSON.stringify(parsed.resume, null, 2),
+        rawText: JSON.stringify(parsed, null, 2),
+        scene: null,
+        uploadedImages: [],
+        systemNotes: '',
+        verifierFeedback: null,
+        verifyRound: null,
+        media,
+      };
+    } else {
+      text = extractTextFromContent(parsed);
+    }
+  } else if (typeof parsed === 'string') {
+    text = parsed;
+  }
+
+  const trimmed = String(text || '').trim();
+
+  // 1. Verifier trace detection
+  const verifyMatch = trimmed.match(/执行第\s*(\d+)\s*轮独立质量验收/);
+  if (verifyMatch || (trimmed.includes('candidate.png') && trimmed.includes('verdict.json'))) {
+    const workdirMatch = trimmed.match(/`([^`]+)`/);
+    return {
+      role: 'verifier',
+      roleLabel: `独立验收 Verifier${verifyMatch ? ` (第 ${verifyMatch[1]} 轮)` : ''}`,
+      displayText: trimmed,
+      rawText: trimmed,
+      scene: null,
+      uploadedImages: [],
+      systemNotes: '',
+      verifierFeedback: null,
+      verifyRound: verifyMatch ? Number(verifyMatch[1]) : 1,
+      verifyWorkdir: workdirMatch ? workdirMatch[1] : null,
+      media,
+    };
+  }
+
+  // 2. Verifier-rejected retry pass detection
+  if (trimmed.startsWith('[校验器退回意见')) {
+    const roundM = trimmed.match(/第\s*(\d+)\s*轮验收未通过/);
+    const decisionM = trimmed.match(/决策码[：:]\s*([A-Z0-9_]+)/);
+    const gradeM = trimmed.match(/档位[：:]\s*([A-Z+-]+)/);
+    const scoreM = trimmed.match(/综合分[：:]\s*(\d+(?:\.\d+)?)/);
+    const summaryM = trimmed.match(/总体意见[：:]\s*(.+)/);
+    return {
+      role: 'retry',
+      roleLabel: `退回重试 Pass${roundM ? ` (回应第 ${roundM[1]} 轮验收)` : ''}`,
+      displayText: trimmed,
+      rawText: trimmed,
+      scene: null,
+      uploadedImages: [],
+      systemNotes: '',
+      verifierFeedback: {
+        round: roundM ? Number(roundM[1]) : null,
+        decision: decisionM ? decisionM[1] : null,
+        grade: gradeM ? gradeM[1] : null,
+        score: scoreM ? Number(scoreM[1]) : null,
+        summary: summaryM ? summaryM[1].trim() : null,
+      },
+      verifyRound: roundM ? Number(roundM[1]) : null,
+      media,
+    };
+  }
+
+  // 3. Standard user turn (image or general agent)
+  let scene = null;
+  const sceneMatch = trimmed.match(/<scene([^>]*)>([\s\S]*?)<\/scene>/i);
+  if (sceneMatch) {
+    const attrs = sceneMatch[1] || '';
+    const toolAttr = attrs.match(/tool="([^"]+)"/);
+    const body = (sceneMatch[2] || '').trim();
+    const drawModeM = body.match(/drawMode:\s*(\w+)/);
+    const entryM = body.match(/entry:\s*(\w+)/);
+    scene = {
+      tool: toolAttr ? toolAttr[1] : null,
+      drawMode: drawModeM ? drawModeM[1] : null,
+      entry: entryM ? entryM[1] : null,
+      raw: sceneMatch[0],
+      body,
+    };
+  }
+
+  const uploadedImages = [];
+  const imgLineRe = /^-\s*图(\d+)[（(]([^）)]+)[）)][：:]\s*`?"?([^`"\n]+)"?`?/gm;
+  let im;
+  while ((im = imgLineRe.exec(trimmed)) !== null) {
+    uploadedImages.push({
+      index: Number(im[1]),
+      name: im[2].trim(),
+      path: im[3].trim(),
+    });
+  }
+
+  // Extract clean user requirement if formatted as "用户需求：...\n本轮输入图片..." or "当前为第 N 轮追问修改..."
+  let displayText = trimmed;
+  let systemNotes = '';
+  const reqMatch = trimmed.match(/^用户需求[：:]\s*([\s\S]*?)(?=\n当前为第\s*\d+\s*轮追问修改|\n本轮输入图片|\n【本轮执行模式|\n<scene|$)/);
+  if (reqMatch) {
+    displayText = reqMatch[1].trim();
+    systemNotes = trimmed.slice(reqMatch[0].length).trim();
+  } else if (sceneMatch) {
+    displayText = trimmed.replace(sceneMatch[0], '').trim();
+    systemNotes = sceneMatch[0];
+  }
+
+  return {
+    role: 'main',
+    roleLabel: scene?.drawMode ? `主控 Agent (${scene.drawMode.toUpperCase()})` : '主控 Agent',
+    displayText: displayText || trimmed,
+    rawText: trimmed,
+    scene,
+    uploadedImages,
+    systemNotes,
+    verifierFeedback: null,
+    verifyRound: null,
+    media,
+  };
+}
+
+/**
+ * Filter Langfuse GENERATION.input array to separate conversation messages from
+ * trailing tool function schema definitions.
+ */
+export function splitGenerationInput(rawInput) {
+  const parsed = safeJsonParse(rawInput);
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.messages)
+      ? parsed.messages
+      : [];
+
+  const systemMessages = [];
+  const conversationMessages = [];
+  const toolSchemas = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    if (
+      item.role === 'tool' &&
+      item.content &&
+      typeof item.content === 'object' &&
+      !Array.isArray(item.content) &&
+      item.content.type === 'function'
+    ) {
+      toolSchemas.push(item.content.function || item.content);
+      continue;
+    }
+    if (item.role === 'system') {
+      systemMessages.push(item);
+      continue;
+    }
+    conversationMessages.push(item);
+  }
+
+  return { systemMessages, conversationMessages, toolSchemas };
+}
+
+/**
+ * Normalize GENERATION output across Gemini (ChatGoogleGenerativeAI),
+ * Anthropic/DeepSeek (ChatAnthropic), and OpenAI formats.
+ */
+export function parseGenerationOutput(rawOutput) {
+  const parsed = safeJsonParse(rawOutput);
+  const thinking = [];
+  const textParts = [];
+  const toolCalls = [];
+  const seenToolCallIds = new Set();
+
+  if (!parsed) {
+    return { thinking, text: '', toolCalls, raw: rawOutput };
+  }
+
+  if (typeof parsed === 'string') {
+    return { thinking, text: parsed, toolCalls, raw: parsed };
+  }
+
+  // Some providers wrap output in { choices: [...] } or { generations: [...] }
+  const msg = parsed.role || parsed.content !== undefined || parsed.tool_calls !== undefined
+    ? parsed
+    : parsed.message || parsed.choices?.[0]?.message || parsed;
+
+  // Reasoning from additional_kwargs (OpenAI / DeepSeek / DashScope style)
+  const extraReasoning =
+    msg?.additional_kwargs?.reasoning_content ||
+    msg?.additional_kwargs?.reasoning ||
+    msg?.reasoning_content ||
+    msg?.reasoning;
+  if (typeof extraReasoning === 'string' && extraReasoning.trim()) {
+    thinking.push(extraReasoning.trim());
+  }
+
+  // Parse content blocks
+  const content = msg?.content;
+  if (typeof content === 'string') {
+    if (content.trim()) textParts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (typeof block === 'string') {
+        if (block.trim()) textParts.push(block);
+        continue;
+      }
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'thinking' || block.type === 'reasoning') {
+        const t = block.thinking || block.reasoning || block.text || '';
+        if (typeof t === 'string' && t.trim()) thinking.push(t.trim());
+      } else if (block.type === 'text') {
+        if (typeof block.text === 'string' && block.text.trim()) {
+          textParts.push(block.text);
+        }
+      } else if (block.type === 'tool_use') {
+        const id = block.id || null;
+        let args = block.input;
+        if (
+          (!args || (typeof args === 'object' && Object.keys(args).length === 0)) &&
+          typeof block.partial_json === 'string' &&
+          block.partial_json.trim()
+        ) {
+          args = safeJsonParse(block.partial_json);
+        }
+        if (id) seenToolCallIds.add(id);
+        toolCalls.push({
+          id,
+          name: block.name || 'tool',
+          args: args && typeof args === 'object' ? args : {},
+        });
+      }
+    }
+  }
+
+  // Preferred structured tool_calls (LangChain AIMessage standard)
+  if (Array.isArray(msg?.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      if (!tc || typeof tc !== 'object') continue;
+      const id = tc.id || null;
+      const args = typeof tc.args === 'string' ? safeJsonParse(tc.args) : tc.args || {};
+      if (id && seenToolCallIds.has(id)) {
+        // Update existing tool_use entry with cleaner parsed args
+        const existing = toolCalls.find((x) => x.id === id);
+        if (existing && args && typeof args === 'object' && Object.keys(args).length > 0) {
+          existing.args = args;
+        }
+        continue;
+      }
+      if (id) seenToolCallIds.add(id);
+      toolCalls.push({
+        id,
+        name: tc.name || tc.function?.name || 'tool',
+        args: args && typeof args === 'object' ? args : {},
+      });
+    }
+  }
+
+  return {
+    thinking,
+    text: textParts.join('\n\n').trim(),
+    toolCalls,
+    raw: parsed,
+  };
+}
+
+/**
+ * Parse a TOOL observation output (LangChain ToolMessage JSON or plain text)
+ * and enrich with semantic badges for write_file, read_file, execute, etc.
+ */
+export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = null) {
+  const name = String(toolObs.name || 'tool');
+  const meta = (toolObs.metadata && typeof toolObs.metadata === 'object') ? toolObs.metadata : {};
+
+  // Parse args: prefer matched GENERATION.tool_calls args (exact JSON), fallback to toolObs.input
+  let args = matchedCallArgs && typeof matchedCallArgs === 'object' && Object.keys(matchedCallArgs).length > 0
+    ? matchedCallArgs
+    : null;
+  if (!args) {
+    const parsedIn = safeJsonParse(toolObs.input);
+    if (parsedIn && typeof parsedIn === 'object') {
+      args = parsedIn;
+    } else if (typeof toolObs.input === 'string') {
+      args = parsePythonDictFallback(toolObs.input) || { raw: toolObs.input };
+    } else {
+      args = {};
+    }
+  }
+
+  // Parse output
+  const parsedOut = safeJsonParse(toolObs.output);
+  let toolCallId = meta.tool_call_id || null;
+  let outputStatus = null;
+  let outputText = '';
+
+  if (parsedOut && typeof parsedOut === 'object') {
+    if (!toolCallId && parsedOut.tool_call_id) toolCallId = parsedOut.tool_call_id;
+    if (parsedOut.status) outputStatus = parsedOut.status;
+    outputText = extractTextFromContent(parsedOut.content ?? parsedOut);
+  } else if (typeof parsedOut === 'string') {
+    outputText = parsedOut;
+  }
+
+  // Collect media from BOTH toolObs.output AND parent CHAIN:tools.output (VisualEvidence!)
+  const mediaFromTool = extractMediaTokens(toolObs.output);
+  const mediaFromChain = parentChainObs ? extractMediaTokens(parentChainObs.output) : [];
+  const mediaMap = new Map();
+  for (const m of [...mediaFromTool, ...mediaFromChain]) {
+    if (!mediaMap.has(m.mediaId)) mediaMap.set(m.mediaId, m);
+  }
+  const media = Array.from(mediaMap.values());
+
+  // Extract visual note if CHAIN:tools wrapped image with descriptive text
+  let visualNote = '';
+  if (parentChainObs && mediaFromChain.length > 0) {
+    const chainOut = safeJsonParse(parentChainObs.output);
+    const msgs = Array.isArray(chainOut?.messages) ? chainOut.messages : [];
+    for (const cm of msgs) {
+      const t = extractTextFromContent(cm?.content);
+      if (t) {
+        visualNote = t;
+        break;
+      }
+    }
+  }
+
+  // Determine status
+  let status = 'ok';
+  const binaryPreviewErr = /Binary file exceeds maximum preview size/i.test(outputText);
+  if (media.length > 0 && binaryPreviewErr) {
+    status = 'visual_loaded';
+  } else if (outputStatus === 'error' || toolObs.level === 'ERROR') {
+    status = 'error';
+  }
+
+  // Parse structured JSON lines inside outputText (common in execute stdout)
+  const jsonLines = [];
+  if (outputText) {
+    for (const line of outputText.split(/\r?\n/)) {
+      const t = line.trim();
+      if (t.startsWith('{') && t.endsWith('}')) {
+        try {
+          jsonLines.push(JSON.parse(t));
+        } catch {
+          // ignore non-json line
+        }
+      }
+    }
+  }
+  const primaryJson = jsonLines.length > 0 ? jsonLines[jsonLines.length - 1] : null;
+  if (primaryJson && primaryJson.ok === false) {
+    status = 'error';
+  } else if (primaryJson && primaryJson.status === 'running') {
+    status = 'running';
+  }
+
+  // Semantic classification & concise human summary
+  let semanticKind = 'generic';
+  let summary = name;
+  let badge = null;
+  let detailPreview = null;
+
+  if (name === 'write_file' || name === 'edit_file') {
+    semanticKind = 'file_write';
+    const filePath = args.file_path || args.path || '';
+    const shortPath = shortenWorkspacePath(filePath);
+    summary = `${name === 'write_file' ? '写入文件' : '编辑文件'} ${shortPath || ''}`.trim();
+    if (/verdict\.json$/i.test(filePath)) {
+      badge = { text: '验收裁决', tone: 'purple' };
+    } else if (/report_v\d+\.json$/i.test(filePath)) {
+      badge = { text: '质检报告', tone: 'blue' };
+    } else if (/\/p\d+.*\.txt$|prompt/i.test(filePath)) {
+      badge = { text: '提示词', tone: 'indigo' };
+    }
+    if (typeof args.content === 'string') {
+      detailPreview = args.content;
+    }
+  } else if (name === 'read_file') {
+    semanticKind = 'file_read';
+    const filePath = args.file_path || args.path || '';
+    const shortPath = shortenWorkspacePath(filePath);
+    if (status === 'visual_loaded' || media.length > 0) {
+      summary = `视觉看图 ${shortPath || ''}`.trim();
+      badge = { text: `👁 视觉加载 (${media.length}图)`, tone: 'teal' };
+    } else if (/SKILL\.md$/i.test(filePath)) {
+      summary = `读取技能 ${shortPath}`;
+      badge = { text: '技能文档', tone: 'blue' };
+    } else {
+      summary = `读取文件 ${shortPath || ''}`.trim();
+    }
+  } else if (name === 'execute') {
+    semanticKind = 'shell';
+    const desc = args.description || '';
+    const cmd = args.command || '';
+    summary = desc || (cmd.length > 80 ? `${cmd.slice(0, 80)}…` : cmd) || '执行命令';
+
+    if (primaryJson) {
+      if (primaryJson.ok === false) {
+        badge = { text: `❌ ${primaryJson.status || '失败'}`, tone: 'red' };
+      } else if (primaryJson.status === 'running') {
+        badge = { text: `⏳ 后台轮询 ${primaryJson.rid || ''}`.trim(), tone: 'amber' };
+      } else if (primaryJson.task_id || primaryJson.image_ids) {
+        const outFile = primaryJson.output ? ` → ${primaryJson.output}` : '';
+        badge = { text: `🎨 生图完成 #${primaryJson.task_id || ''}${outFile}`, tone: 'green' };
+      } else if (primaryJson.saved === 'goal.json') {
+        badge = { text: '🎯 生成规划 goal.json', tone: 'blue' };
+      } else if (primaryJson.out && primaryJson.size) {
+        badge = { text: `🖼 产出 ${primaryJson.out}`, tone: 'teal' };
+      }
+    } else if (cmd.includes('gen.py')) {
+      badge = { text: '🎨 生图脚本', tone: 'indigo' };
+    } else if (cmd.includes('verify') || cmd.includes('eval')) {
+      badge = { text: '🔍 验收脚本', tone: 'purple' };
+    }
+  } else if (name === 'task') {
+    semanticKind = 'subagent';
+    const subType = args.subagent_type || args.name || 'subagent';
+    const desc = args.description || '';
+    summary = `委派子代理 [${subType}]${desc ? ` · ${desc}` : ''}`;
+    badge = { text: `子代理 · ${subType}`, tone: 'purple' };
+  } else if (name === 'deliver') {
+    semanticKind = 'deliver';
+    summary = `交付成果 ${shortenWorkspacePath(args.path || '')}`;
+    badge = { text: '📦 交付物', tone: 'green' };
+  } else if (name === 'ask_user') {
+    semanticKind = 'ask_user';
+    summary = '发起需求澄清';
+    badge = { text: '❓ 需求澄清', tone: 'amber' };
+  } else if (name === 'ls' || name === 'glob' || name === 'grep') {
+    semanticKind = 'fs_query';
+    summary = `${name} ${shortenWorkspacePath(args.path || args.pattern || '')}`.trim();
+  }
+
+  return {
+    id: toolObs.id,
+    parentChainId: parentChainObs?.id || null,
+    name,
+    toolCallId,
+    startTime: toolObs.startTime,
+    endTime: toolObs.endTime,
+    latency: Number(toolObs.latency || 0),
+    status,
+    semanticKind,
+    summary,
+    badge,
+    args,
+    detailPreview,
+    outputText:
+      status === 'visual_loaded'
+        ? (visualNote || 'VisualEvidence 已自动加载该图片并注入模型视觉上下文（已忽略二进制文本预览限制）')
+        : outputText,
+    rawOutputText: outputText,
+    jsonLines,
+    primaryJson,
+    media,
+    pathHint: args.file_path || args.path || primaryJson?.output || primaryJson?.out || null,
+    subagentConversation: null,
+    rawObs: toolObs,
+  };
+}
+
+export function shortenWorkspacePath(p) {
+  if (!p || typeof p !== 'string') return '';
+  return p
+    .replace(/^\/home\/user\/workspace\//, '')
+    .replace(/^\/home\/user\/skills\/skills\//, 'skills/');
+}
+
+function buildTree(observations) {
+  const byId = new Map();
+  const childrenByParent = new Map();
+
+  for (const obs of observations) {
+    byId.set(obs.id, obs);
+    const pid = obs.parentObservationId || '__root__';
+    if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+    childrenByParent.get(pid).push(obs);
+  }
+
+  for (const list of childrenByParent.values()) {
+    list.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+  }
+
+  const rootObs =
+    observations.find((o) => o.isRootObservation) ||
+    observations.find((o) => !o.parentObservationId) ||
+    observations[0] ||
+    null;
+
+  return { byId, childrenByParent, rootObs };
+}
+
+function extractUsage(obs) {
+  const u = obs?.usageDetails || {};
+  const input = Number(u.input ?? obs?.inputUsage ?? 0);
+  const output = Number(u.output ?? obs?.outputUsage ?? 0);
+  const cacheRead = Number(u.input_cache_read ?? u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
+  const reasoning = Number(u.output_reasoning ?? u.reasoning_tokens ?? 0);
+  const total = Number(u.total ?? obs?.totalUsage ?? input + output + cacheRead + reasoning);
+  return { input, output, cacheRead, reasoning, total };
+}
+
+/**
+ * Extract structured Verifier verdict if present inside write_file(verdict.json) or response.json.
+ */
+function extractVerifierVerdict(steps, finalAnswerText) {
+  // Check backwards for write_file to verdict.json or read_file of response.json
+  for (let i = steps.length - 1; i >= 0; i--) {
+    for (const tool of steps[i].tools) {
+      if (tool.name === 'write_file' && /verdict\.json$/i.test(tool.args?.file_path || '')) {
+        const parsed = safeJsonParse(tool.args?.content);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            source: 'verdict.json',
+            decision: parsed.decision || parsed.action || parsed.verdict || null,
+            grade: parsed.grade || parsed.tier || null,
+            score: parsed.score ?? parsed.overall_score ?? parsed.composite_score ?? null,
+            summary: parsed.summary || parsed.reason || parsed.feedback || null,
+            issues: parsed.issues || parsed.defects || parsed.failed_dimensions || [],
+            raw: parsed,
+          };
+        }
+      }
+    }
+  }
+  // Fallback: check JSON inside final answer
+  if (finalAnswerText && finalAnswerText.includes('{')) {
+    const m = finalAnswerText.match(/\{[\s\S]*\}/);
+    if (m) {
+      const parsed = safeJsonParse(m[0]);
+      if (parsed && typeof parsed === 'object' && (parsed.decision || parsed.verdict || parsed.grade)) {
+        return {
+          source: 'final_text',
+          decision: parsed.decision || parsed.verdict || null,
+          grade: parsed.grade || null,
+          score: parsed.score ?? null,
+          summary: parsed.summary || parsed.reason || null,
+          issues: parsed.issues || parsed.defects || [],
+          raw: parsed,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Recursively convert a subtree rooted at `scopeRoot` into a structured Agent Conversation.
+ * Handles top-level traces AND nested subagent (`task`) subgraphs seamlessly!
+ */
+function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0) {
+  const { childrenByParent } = tree;
+  const directChildren = childrenByParent.get(scopeRoot.id) || [];
+
+  const steps = [];
+  const allMedia = [];
+  let systemPrompt = '';
+  let toolSchemaNames = [];
+  let currentStep = null;
+  let prevMsgCount = 0;
+  let noiseCount = 0;
+  let signalCount = 0;
+  let errorCount = 0;
+  let llmLatency = 0;
+  let toolLatency = 0;
+  let executeLatency = 0;
+  const tokenTotals = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 };
+
+  const opening = parseOpeningMessage(scopeRoot.input);
+  for (const m of opening.media) {
+    if (!globalSeenMedia.has(m.mediaId)) {
+      globalSeenMedia.add(m.mediaId);
+      allMedia.push({ ...m, stepIndex: 0, label: '用户输入图片', pathHint: null });
+    }
+  }
+
+  // Helper to process a GENERATION observation
+  function handleGeneration(genObs, wrapperChain) {
+    signalCount++;
+    const lat = Number(genObs.latency || wrapperChain?.latency || 0);
+    llmLatency += lat;
+
+    const usage = extractUsage(genObs);
+    tokenTotals.input += usage.input;
+    tokenTotals.output += usage.output;
+    tokenTotals.cacheRead += usage.cacheRead;
+    tokenTotals.reasoning += usage.reasoning;
+    tokenTotals.total += usage.total;
+
+    const { systemMessages, conversationMessages, toolSchemas } = splitGenerationInput(genObs.input);
+    if (!systemPrompt && systemMessages.length > 0) {
+      systemPrompt = systemMessages.map((m) => extractTextFromContent(m.content)).join('\n\n');
+    }
+    if (toolSchemaNames.length === 0 && toolSchemas.length > 0) {
+      toolSchemaNames = toolSchemas.map((t) => t.name).filter(Boolean);
+    }
+
+    const newMessages =
+      conversationMessages.length >= prevMsgCount
+        ? conversationMessages.slice(prevMsgCount)
+        : conversationMessages.slice(-2);
+    prevMsgCount = conversationMessages.length;
+
+    const newMedia = [];
+    for (const m of extractMediaTokens(newMessages)) {
+      if (!globalSeenMedia.has(m.mediaId)) {
+        globalSeenMedia.add(m.mediaId);
+        const item = {
+          ...m,
+          stepIndex: steps.length + 1,
+          label: `Step ${steps.length + 1} 视觉输入`,
+          pathHint: null,
+        };
+        newMedia.push(item);
+        allMedia.push(item);
+      }
+    }
+
+    const out = parseGenerationOutput(genObs.output);
+    const callArgsById = new Map();
+    for (const tc of out.toolCalls) {
+      if (tc.id) callArgsById.set(tc.id, tc.args);
+    }
+
+    const step = {
+      stepIndex: steps.length + 1,
+      generation: {
+        id: genObs.id,
+        wrapperId: wrapperChain?.id || null,
+        name: genObs.name || 'LLM',
+        model: genObs.model || genObs.providedModelName || genObs.metadata?.ls_model_name || '',
+        provider: extractProviderFromMetadata(genObs.metadata),
+        startTime: genObs.startTime,
+        endTime: genObs.endTime,
+        latency: lat,
+        ttft: genObs.timeToFirstToken ?? null,
+        usage,
+        thinking: out.thinking,
+        text: out.text,
+        toolCalls: out.toolCalls,
+        totalInputMessages: conversationMessages.length,
+        newMessages,
+        newMedia,
+        level: genObs.level,
+        statusMessage: genObs.statusMessage || '',
+        rawObs: genObs,
+      },
+      _callArgsById: callArgsById,
+      tools: [],
+    };
+
+    if (genObs.level === 'ERROR') errorCount++;
+    steps.push(step);
+    currentStep = step;
+  }
+
+  // Helper to process a TOOL observation (plus its parent CHAIN:tools if any)
+  function handleTool(toolObs, parentChain) {
+    signalCount++;
+    const metaCallId = toolObs.metadata?.tool_call_id || null;
+    const matchedArgs =
+      (metaCallId && currentStep?._callArgsById?.get(metaCallId)) ||
+      currentStep?.generation?.toolCalls?.find(
+        (tc) =>
+          tc.name === toolObs.name &&
+          !currentStep.tools.some((done) => done.toolCallId && done.toolCallId === tc.id),
+      )?.args ||
+      null;
+
+    const tool = parseToolObservation(toolObs, parentChain, matchedArgs);
+    toolLatency += tool.latency;
+    if (tool.name === 'execute') executeLatency += tool.latency;
+    if (tool.status === 'error') errorCount++;
+
+    for (const m of tool.media) {
+      if (!globalSeenMedia.has(m.mediaId)) {
+        globalSeenMedia.add(m.mediaId);
+        allMedia.push({
+          ...m,
+          stepIndex: currentStep ? currentStep.stepIndex : 0,
+          label: tool.pathHint ? shortenWorkspacePath(tool.pathHint) : tool.summary,
+          pathHint: tool.pathHint,
+        });
+      }
+    }
+
+    // Check if this TOOL has nested subgraph/generation children (e.g., `task` subagent!)
+    const toolChildren = childrenByParent.get(toolObs.id) || [];
+    if (toolChildren.length > 0 && depth < 4) {
+      const subRoot =
+        toolChildren.find((c) => c.type === 'CHAIN' && /LangGraph|agent/i.test(c.name || '')) ||
+        toolObs;
+      const subConv = buildConversationForScope(subRoot, tree, globalSeenMedia, depth + 1);
+      if (subConv.steps.length > 0) {
+        tool.subagentConversation = subConv;
+        for (const sm of subConv.allMedia) {
+          if (!allMedia.some((x) => x.mediaId === sm.mediaId)) {
+            allMedia.push(sm);
+          }
+        }
+      }
+    }
+
+    if (!currentStep) {
+      currentStep = {
+        stepIndex: steps.length + 1,
+        generation: null,
+        _callArgsById: new Map(),
+        tools: [],
+      };
+      steps.push(currentStep);
+    }
+    currentStep.tools.push(tool);
+  }
+
+  // Walk direct children of scopeRoot (LangGraph top-level execution nodes)
+  for (const child of directChildren) {
+    if (child.type === 'GENERATION') {
+      handleGeneration(child, null);
+      continue;
+    }
+    if (child.type === 'TOOL') {
+      handleTool(child, null);
+      continue;
+    }
+
+    // Wrapper CHAIN:model -> contains GENERATION (and possibly middleware)
+    if (child.type === 'CHAIN' && child.name === 'model') {
+      noiseCount++;
+      const grandChildren = childrenByParent.get(child.id) || [];
+      const gens = grandChildren.filter((g) => g.type === 'GENERATION');
+      if (gens.length > 0) {
+        for (const g of gens) handleGeneration(g, child);
+      } else {
+        // Recursive scan one level deeper just in case a retry/fallback chain wraps generation
+        const stack = [...grandChildren];
+        while (stack.length > 0) {
+          const cur = stack.shift();
+          if (cur.type === 'GENERATION') {
+            handleGeneration(cur, child);
+          } else {
+            noiseCount++;
+            stack.push(...(childrenByParent.get(cur.id) || []));
+          }
+        }
+      }
+      continue;
+    }
+
+    // Wrapper CHAIN:tools -> contains TOOL(s) + VisualEvidence output images
+    if (child.type === 'CHAIN' && child.name === 'tools') {
+      noiseCount++;
+      const grandChildren = childrenByParent.get(child.id) || [];
+      const tools = grandChildren.filter((g) => g.type === 'TOOL');
+      if (tools.length > 0) {
+        for (const t of tools) handleTool(t, child);
+      } else {
+        // Sometimes CHAIN:tools itself has output without child TOOL obs
+        const extraMedia = extractMediaTokens(child.output);
+        if (extraMedia.length > 0) {
+          for (const m of extraMedia) {
+            if (!globalSeenMedia.has(m.mediaId)) {
+              globalSeenMedia.add(m.mediaId);
+              allMedia.push({
+                ...m,
+                stepIndex: currentStep ? currentStep.stepIndex : 0,
+                label: '工具输出图片',
+                pathHint: null,
+              });
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    // Known middleware noise
+    if (isNoiseObservation(child)) {
+      noiseCount++;
+      continue;
+    }
+
+    // Other nested chains/agents (e.g. subgraphs or custom nodes): recursively pull any GENERATION/TOOL inside
+    const subNodes = [];
+    const stack = [child];
+    while (stack.length > 0) {
+      const cur = stack.shift();
+      if (cur.type === 'GENERATION' || cur.type === 'TOOL') {
+        subNodes.push({ obs: cur, parent: tree.byId.get(cur.parentObservationId) || null });
+      } else {
+        noiseCount++;
+        const ch = childrenByParent.get(cur.id) || [];
+        stack.push(...ch);
+      }
+    }
+    subNodes.sort((a, b) => String(a.obs.startTime || '').localeCompare(String(b.obs.startTime || '')));
+    for (const item of subNodes) {
+      if (item.obs.type === 'GENERATION') handleGeneration(item.obs, item.parent);
+      else handleTool(item.obs, item.parent);
+    }
+  }
+
+  // Clean up internal map property
+  for (const s of steps) delete s._callArgsById;
+
+  // Determine final answer text
+  let finalAnswer = '';
+  const lastStep = steps[steps.length - 1];
+  if (lastStep?.generation?.text && lastStep.tools.length === 0) {
+    finalAnswer = lastStep.generation.text;
+  } else if (scopeRoot.output) {
+    const parsedOut = safeJsonParse(scopeRoot.output);
+    const msgs = Array.isArray(parsedOut?.messages) ? parsedOut.messages : null;
+    if (msgs && msgs.length > 0) {
+      finalAnswer = extractTextFromContent(msgs[msgs.length - 1]?.content);
+    } else {
+      finalAnswer = extractTextFromContent(parsedOut);
+    }
+  }
+
+  const verdict = opening.role === 'verifier' ? extractVerifierVerdict(steps, finalAnswer) : null;
+  const totalLatency = Number(scopeRoot.latency || 0) || llmLatency + toolLatency;
+  const overheadLatency = Math.max(0, totalLatency - llmLatency - toolLatency);
+  const promptWithCache = tokenTotals.input + tokenTotals.cacheRead;
+  const cacheHitRate = promptWithCache > 0 ? tokenTotals.cacheRead / promptWithCache : 0;
+
+  const turnId = extractTurnIdFromMetadata(scopeRoot.metadata);
+  return {
+    rootObsId: scopeRoot.id,
+    traceId: scopeRoot.traceId,
+    sessionId: scopeRoot.sessionId || scopeRoot.metadata?.thread_id || '',
+    userId: scopeRoot.userId || '',
+    turnId,
+    turnNum: parseTurnNumFromTurnId(turnId),
+    startTime: scopeRoot.startTime,
+    endTime: scopeRoot.endTime,
+    name: scopeRoot.name || 'LangGraph',
+    opening,
+    systemPrompt,
+    toolSchemaNames,
+    steps,
+    finalAnswer,
+    verdict,
+    allMedia,
+    metrics: {
+      totalLatency,
+      llmLatency,
+      toolLatency,
+      executeLatency,
+      otherToolLatency: Math.max(0, toolLatency - executeLatency),
+      overheadLatency,
+      tokens: { ...tokenTotals, cacheHitRate },
+      generationCount: steps.filter((s) => s.generation).length,
+      toolCount: steps.reduce((acc, s) => acc + s.tools.length, 0),
+      noiseCount,
+      signalCount,
+      errorCount,
+    },
+  };
+}
+
+/**
+ * Main entry: convert raw Langfuse v4 observations array of a single trace
+ * into a rich Agent Conversation + Raw Observation Tree.
+ */
+export function parseTraceToConversation(observations) {
+  if (!Array.isArray(observations) || observations.length === 0) {
+    return null;
+  }
+  const tree = buildTree(observations);
+  if (!tree.rootObs) return null;
+
+  const globalSeenMedia = new Set();
+  const conv = buildConversationForScope(tree.rootObs, tree, globalSeenMedia, 0);
+
+  // Build raw observation tree nodes for the "原始 Span 树" toggle view
+  function buildRawNode(obs) {
+    const children = (tree.childrenByParent.get(obs.id) || []).map(buildRawNode);
+    return {
+      id: obs.id,
+      parentObservationId: obs.parentObservationId || null,
+      type: obs.type || 'SPAN',
+      name: obs.name || '',
+      model: obs.model || obs.providedModelName || '',
+      startTime: obs.startTime,
+      endTime: obs.endTime,
+      latency: Number(obs.latency || 0),
+      level: obs.level || 'DEFAULT',
+      isNoise: isNoiseObservation(obs),
+      usage: extractUsage(obs),
+      children,
+    };
+  }
+
+  return {
+    ...conv,
+    totalObservationCount: observations.length,
+    rawTree: buildRawNode(tree.rootObs),
+    observationsById: Object.fromEntries(observations.map((o) => [o.id, o])),
+  };
+}
+
+/**
+ * Summarize a root trace observation (from fetchSessionRootTraces) and group by turn.
+ */
+export function summarizeRootTrace(rootObs) {
+  const meta = (rootObs?.metadata && typeof rootObs.metadata === 'object') ? rootObs.metadata : {};
+  const turnId = extractTurnIdFromMetadata(meta);
+  const turnNum = parseTurnNumFromTurnId(turnId);
+  const opening = rootObs?.input ? parseOpeningMessage(rootObs.input) : null;
+
+  return {
+    traceId: rootObs.traceId,
+    rootObsId: rootObs.id,
+    projectId: rootObs.projectId,
+    sessionId: rootObs.sessionId || meta.thread_id || '',
+    userId: rootObs.userId || '',
+    turnId,
+    turnNum,
+    name: rootObs.name || 'LangGraph',
+    startTime: rootObs.startTime,
+    endTime: rootObs.endTime,
+    latency: Number(rootObs.latency || 0),
+    role: opening?.role || 'main',
+    roleLabel: opening?.roleLabel || 'Agent Trace',
+    preview: opening?.displayText ? opening.displayText.slice(0, 100) : '',
+    scene: opening?.scene || null,
+    verifierFeedback: opening?.verifierFeedback || null,
+  };
+}
+
+export function groupSessionTracesByTurn(rootObservations) {
+  const summaries = (rootObservations || []).map(summarizeRootTrace);
+  summaries.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+
+  const byTurn = new Map();
+  let unknownCounter = 0;
+
+  for (const s of summaries) {
+    const key = s.turnId || (s.turnNum != null ? `#${s.turnNum}` : `trace-${++unknownCounter}`);
+    if (!byTurn.has(key)) {
+      byTurn.set(key, {
+        turnId: s.turnId || key,
+        turnNum: s.turnNum,
+        startTime: s.startTime,
+        totalLatency: 0,
+        traces: [],
+      });
+    }
+    const group = byTurn.get(key);
+    group.traces.push(s);
+    group.totalLatency += s.latency;
+  }
+
+  const turns = Array.from(byTurn.values());
+  turns.sort((a, b) => {
+    if (a.turnNum != null && b.turnNum != null) return a.turnNum - b.turnNum;
+    return String(a.startTime || '').localeCompare(String(b.startTime || ''));
+  });
+
+  // Label pass numbers nicely within each turn
+  for (const turn of turns) {
+    let mainPass = 0;
+    let verifyPass = 0;
+    for (const tr of turn.traces) {
+      if (tr.role === 'verifier') {
+        verifyPass++;
+        tr.passLabel = `Verifier 验收 #${verifyPass}`;
+      } else if (tr.role === 'retry') {
+        mainPass++;
+        tr.passLabel = `退回重试 Pass ${mainPass}`;
+      } else if (tr.role === 'resume') {
+        mainPass++;
+        tr.passLabel = `澄清续跑 Pass ${mainPass}`;
+      } else {
+        mainPass++;
+        tr.passLabel = turn.traces.length > 1 ? `主控 Pass ${mainPass}` : '主控 Agent';
+      }
+    }
+  }
+
+  return turns;
+}
+
+export function formatDuration(seconds) {
+  const s = Number(seconds || 0);
+  if (!Number.isFinite(s) || s <= 0) return '0.00s';
+  if (s < 1) return `${Math.round(s * 1000)}ms`;
+  if (s < 60) return `${s.toFixed(s < 10 ? 2 : 1)}s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.round(s % 60);
+  return `${m}m ${rem}s`;
+}
+
+export function formatNumber(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v)) return '0';
+  return v.toLocaleString('en-US');
+}

@@ -1,0 +1,1380 @@
+import { renderMarkdown, escapeHtml } from '../core/markdown.js';
+import { formatDuration, formatNumber, splitGenerationInput } from '../core/trace_parser.js';
+import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
+import { exportConversationToMarkdown, exportConversationToHtml } from '../core/exporter.js';
+
+const state = {
+  mode: 'tab', // 'tab' | 'sidepanel' | 'drawer'
+  baseUrl: '',
+  projectId: '',
+  project: null,
+  chatSites: [],
+  sessionId: '',
+  selectedTurnId: '',
+  selectedTraceId: '',
+  combineTurnMode: false, // when true, renders all traces of selectedTurnId sequentially
+  turns: [], // from LOAD_SESSION / RESOLVE_SESSION
+  sessionUrl: '',
+  loadedTraces: new Map(), // traceId -> { conversation, langfuseTraceUrl, langfusePeekUrl, truncated }
+  mediaMap: {}, // mediaId -> { url, contentType, error }
+  activeView: 'conversation', // 'conversation' | 'raw' | 'gallery'
+  showThinking: true,
+  expandAllTools: false,
+  onlyIssues: false,
+  showRawNoise: false,
+  searchQuery: '',
+  autoRefresh: false,
+  autoRefreshTimer: null,
+  autoRefreshIntervalSec: 5,
+  jumpMode: 'peek',
+  inspectorText: '',
+  compareLeftIdx: 0,
+  compareRightIdx: 1,
+};
+
+function sendMsg(msg) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(msg, (resp) => {
+      if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+      if (!resp?.ok) return reject(new Error(resp?.error || '请求失败'));
+      resolve(resp.data);
+    });
+  });
+}
+
+let toastTimer = null;
+function showToast(text) {
+  const el = document.getElementById('toast');
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+}
+
+function activeConversations() {
+  if (state.combineTurnMode && state.selectedTurnId) {
+    const turn = state.turns.find((t) => t.turnId === state.selectedTurnId);
+    if (turn) {
+      return turn.traces
+        .map((tr) => state.loadedTraces.get(tr.traceId)?.conversation)
+        .filter(Boolean);
+    }
+  }
+  const single = state.loadedTraces.get(state.selectedTraceId)?.conversation;
+  return single ? [single] : [];
+}
+
+function getAllActiveMedia() {
+  const seen = new Set();
+  const list = [];
+  for (const conv of activeConversations()) {
+    for (const m of conv.allMedia || []) {
+      if (seen.has(m.mediaId)) continue;
+      seen.add(m.mediaId);
+      list.push(m);
+    }
+  }
+  return list;
+}
+
+async function resolveMediaForActive() {
+  const media = getAllActiveMedia();
+  const missing = media.map((m) => m.mediaId).filter((id) => !state.mediaMap[id]?.url);
+  if (missing.length === 0 || !state.projectId) return;
+  try {
+    const res = await sendMsg({
+      type: 'RESOLVE_MEDIA',
+      baseUrl: state.baseUrl,
+      projectId: state.projectId,
+      mediaIds: missing,
+    });
+    Object.assign(state.mediaMap, res || {});
+    renderActiveView();
+  } catch {
+    // non-fatal
+  }
+}
+
+async function ensureTraceLoaded(traceId, forceRefresh = false) {
+  if (!traceId) return null;
+  if (!forceRefresh && state.loadedTraces.has(traceId)) {
+    return state.loadedTraces.get(traceId);
+  }
+  const res = await sendMsg({
+    type: 'LOAD_TRACE',
+    baseUrl: state.baseUrl,
+    projectId: state.projectId,
+    traceId,
+  });
+  state.baseUrl = res.baseUrl || state.baseUrl;
+  state.projectId = res.project?.id || state.projectId;
+  state.project = res.project || state.project;
+  state.loadedTraces.set(traceId, res);
+  return res;
+}
+
+async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, observationId, forceRefresh = false, silent = false }) {
+  const stage = document.getElementById('stage');
+  const prevScrollTop = stage.scrollTop;
+  if (!silent) {
+    stage.innerHTML = `<div class="state-box"><div class="spinner"></div><div>正在从 Langfuse 加载 Trace 数据…</div></div>`;
+  }
+
+  if (baseUrl) state.baseUrl = baseUrl;
+  if (projectId) state.projectId = projectId;
+  if (sessionId) state.sessionId = sessionId;
+
+  try {
+    // 1. If we have traceId without sessionId, load trace first to discover its sessionId!
+    if (traceId && !state.sessionId) {
+      const trRes = await ensureTraceLoaded(traceId, forceRefresh);
+      if (trRes?.conversation?.sessionId) {
+        state.sessionId = trRes.conversation.sessionId;
+      }
+      state.selectedTraceId = traceId;
+    }
+
+    // 2. If we have sessionId, load all turns/traces in that session
+    if (state.sessionId) {
+      const sessRes = await sendMsg({
+        type: 'LOAD_SESSION',
+        baseUrl: state.baseUrl || undefined,
+        projectId: state.projectId || undefined,
+        sessionId: state.sessionId,
+        forceRefresh,
+      });
+      state.baseUrl = sessRes.baseUrl || state.baseUrl;
+      state.project = sessRes.project || state.project;
+      state.projectId = sessRes.project?.id || state.projectId;
+      state.sessionUrl = sessRes.sessionUrl || '';
+      state.turns = sessRes.turns || [];
+
+      if (turnId) {
+        const t = state.turns.find((x) => x.turnId === turnId);
+        if (t && t.traces.length > 0) {
+          state.selectedTurnId = t.turnId;
+          state.combineTurnMode = !traceId && t.traces.length > 1;
+          state.selectedTraceId = traceId || t.traces[0].traceId;
+        }
+      }
+
+      if (!state.selectedTraceId && state.turns.length > 0) {
+        // Default to latest turn; if latest turn has multiple traces (e.g. Pass 1 + Verifier + Retry), show combined turn!
+        const latest = state.turns[state.turns.length - 1];
+        state.selectedTurnId = latest.turnId;
+        state.combineTurnMode = latest.traces.length > 1;
+        state.selectedTraceId = latest.traces[latest.traces.length - 1].traceId;
+      }
+    }
+
+    // 3. Load the required trace(s)
+    if (state.combineTurnMode && state.selectedTurnId) {
+      const turn = state.turns.find((t) => t.turnId === state.selectedTurnId);
+      if (turn) {
+        await Promise.all(turn.traces.map((tr) => ensureTraceLoaded(tr.traceId, forceRefresh)));
+      }
+    } else if (state.selectedTraceId) {
+      await ensureTraceLoaded(state.selectedTraceId, forceRefresh);
+    }
+
+    renderSidebar();
+    renderCompactNav();
+    renderHeaderAndMetrics();
+    renderActiveView();
+    if (silent && prevScrollTop > 0) {
+      stage.scrollTop = prevScrollTop;
+    }
+    void resolveMediaForActive();
+
+    // Scroll to specific observationId if requested
+    if (observationId) {
+      setTimeout(() => {
+        const el = document.querySelector(`[data-obs-id="${CSS.escape(observationId)}"]`);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 150);
+    }
+  } catch (err) {
+    stage.innerHTML = `
+      <div class="state-box error">
+        <strong>加载失败</strong>
+        <div>${escapeHtml(err.message)}</div>
+        <div style="display:flex;gap:8px;margin-top:6px">
+          <button class="tool-btn" id="btn-retry-load">↻ 重试</button>
+          <button class="tool-btn" id="btn-err-options">⚙ 检查设置</button>
+        </div>
+      </div>`;
+    document.getElementById('btn-retry-load')?.addEventListener('click', () =>
+      loadTarget({ ...state, forceRefresh: true }),
+    );
+    document.getElementById('btn-err-options')?.addEventListener('click', () =>
+      sendMsg({ type: 'OPEN_OPTIONS' }),
+    );
+  }
+}
+
+function renderSidebar() {
+  document.getElementById('project-subtitle').textContent = state.project
+    ? `${state.project.label || state.project.name} · ${state.project.name}`
+    : state.baseUrl || 'Langfuse v4';
+
+  const sessBox = document.getElementById('session-box');
+  if (state.sessionId) {
+    sessBox.hidden = false;
+    document.getElementById('session-id-text').textContent = state.sessionId;
+    const chatLink = document.getElementById('link-open-chat');
+    const chatUrl = buildChatPageUrl(state.chatSites, state.sessionId);
+    if (chatUrl) {
+      chatLink.href = chatUrl;
+      chatLink.hidden = false;
+    } else {
+      chatLink.hidden = true;
+    }
+    const lfSess = document.getElementById('link-open-lf-session');
+    if (state.sessionUrl) {
+      lfSess.href = state.sessionUrl;
+      lfSess.hidden = false;
+    } else {
+      lfSess.hidden = true;
+    }
+  } else {
+    sessBox.hidden = true;
+  }
+
+  const nav = document.getElementById('turns-nav');
+  nav.innerHTML = '';
+
+  if (state.turns.length === 0 && state.selectedTraceId) {
+    const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
+    nav.innerHTML = `<div class="turn-nav-group">
+      <div class="turn-nav-head"><span>单条 Trace</span><span>${formatDuration(conv?.metrics?.totalLatency)}</span></div>
+      <button class="trace-nav-item active">
+        <div class="trace-nav-top"><span>${escapeHtml(conv?.opening?.roleLabel || 'Trace')}</span></div>
+        <div class="trace-nav-preview">${escapeHtml(state.selectedTraceId)}</div>
+      </button>
+    </div>`;
+  } else {
+    for (let i = state.turns.length - 1; i >= 0; i--) {
+      const turn = state.turns[i];
+      const grp = document.createElement('div');
+      grp.className = 'turn-nav-group';
+
+      const head = document.createElement('div');
+      head.className = 'turn-nav-head';
+      head.innerHTML = `<span>第 ${turn.turnNum ?? '?'} 轮 · ${formatDuration(turn.totalLatency)}</span>`;
+
+      if (turn.traces.length > 1) {
+        const combBtn = document.createElement('button');
+        combBtn.className = `turn-combine-btn${state.combineTurnMode && state.selectedTurnId === turn.turnId ? ' active' : ''}`;
+        combBtn.textContent = `串联 ${turn.traces.length} 条`;
+        combBtn.title = '将本轮主控 / Verifier / 重试按时间串联为一个完整对话流';
+        combBtn.onclick = async () => {
+          state.selectedTurnId = turn.turnId;
+          state.combineTurnMode = true;
+          state.selectedTraceId = turn.traces[0].traceId;
+          await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
+        };
+        head.appendChild(combBtn);
+      }
+      grp.appendChild(head);
+
+      for (const tr of turn.traces) {
+        const item = document.createElement('button');
+        const isActive = !state.combineTurnMode && state.selectedTraceId === tr.traceId;
+        item.className = `trace-nav-item${isActive ? ' active' : ''}`;
+        const pillCls =
+          tr.role === 'verifier' ? 'pill-purple' : tr.role === 'retry' ? 'pill-amber' : 'pill-green';
+        item.innerHTML = `
+          <div class="trace-nav-top">
+            <span class="pill ${pillCls}">${escapeHtml(tr.passLabel || tr.roleLabel)}</span>
+            <span style="font-family:ui-monospace,monospace;font-size:11px;color:var(--muted)">${formatDuration(tr.latency)}</span>
+          </div>
+          <div class="trace-nav-preview" title="${escapeHtml(tr.preview)}">${escapeHtml(tr.preview || tr.traceId)}</div>
+        `;
+        item.onclick = async () => {
+          state.selectedTurnId = turn.turnId;
+          state.combineTurnMode = false;
+          state.selectedTraceId = tr.traceId;
+          await selectAndRenderTraces([tr.traceId]);
+        };
+        grp.appendChild(item);
+      }
+      nav.appendChild(grp);
+    }
+  }
+
+  renderStepsOutline();
+}
+
+function renderStepsOutline() {
+  const wrap = document.getElementById('steps-outline-wrap');
+  const box = document.getElementById('steps-outline');
+  const convs = activeConversations();
+  if (convs.length === 0) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  box.innerHTML = '';
+
+  convs.forEach((conv, cIdx) => {
+    for (const step of conv.steps) {
+      const btn = document.createElement('button');
+      const hasErr = step.tools.some((t) => t.status === 'error') || step.generation?.level === 'ERROR';
+      btn.className = `step-outline-item${hasErr ? ' has-err' : ''}`;
+      const toolNames = step.tools.map((t) => t.name).join(', ') || (step.generation?.text ? '回复正文' : 'LLM');
+      const totalStepLat = (step.generation?.latency || 0) + step.tools.reduce((a, t) => a + (t.latency || 0), 0);
+      btn.innerHTML = `
+        <span class="step-outline-label">${convs.length > 1 ? `T${cIdx + 1}·` : ''}#${step.stepIndex} ${escapeHtml(toolNames)}${hasErr ? ' ❌' : ''}</span>
+        <span class="step-outline-lat">${formatDuration(totalStepLat)}</span>
+      `;
+      btn.onclick = () => {
+        if (state.activeView !== 'conversation') switchView('conversation');
+        const target = document.getElementById(`step-${conv.traceId}-${step.stepIndex}`);
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+      box.appendChild(btn);
+    }
+  });
+}
+
+function renderCompactNav() {
+  const sel = document.getElementById('compact-trace-select');
+  sel.innerHTML = '';
+  for (let i = state.turns.length - 1; i >= 0; i--) {
+    const turn = state.turns[i];
+    if (turn.traces.length > 1) {
+      const optAll = document.createElement('option');
+      optAll.value = `combine:${turn.turnId}`;
+      optAll.textContent = `第 ${turn.turnNum ?? '?'} 轮 · 串联全部 ${turn.traces.length} 条 Trace (${formatDuration(turn.totalLatency)})`;
+      optAll.selected = state.combineTurnMode && state.selectedTurnId === turn.turnId;
+      sel.appendChild(optAll);
+    }
+    for (const tr of turn.traces) {
+      const opt = document.createElement('option');
+      opt.value = `trace|${turn.turnId}|${tr.traceId}`;
+      opt.textContent = `第 ${turn.turnNum ?? '?'} 轮 · ${tr.passLabel || tr.roleLabel} (${formatDuration(tr.latency)})`;
+      opt.selected = !state.combineTurnMode && state.selectedTraceId === tr.traceId;
+      sel.appendChild(opt);
+    }
+  }
+}
+
+async function selectAndRenderTraces(traceIds) {
+  const stage = document.getElementById('stage');
+  const needLoad = traceIds.some((id) => !state.loadedTraces.has(id));
+  if (needLoad) {
+    stage.innerHTML = `<div class="state-box"><div class="spinner"></div><div>正在加载 Trace…</div></div>`;
+  }
+  await Promise.all(traceIds.map((id) => ensureTraceLoaded(id, false)));
+  renderSidebar();
+  renderCompactNav();
+  renderHeaderAndMetrics();
+  renderActiveView();
+  void resolveMediaForActive();
+}
+
+function renderHeaderAndMetrics() {
+  const convs = activeConversations();
+  const strip = document.getElementById('metrics-strip');
+  const filterBar = document.getElementById('filter-bar');
+  const openLfBtn = document.getElementById('btn-open-lf');
+  const mediaPill = document.getElementById('media-count-pill');
+
+  if (convs.length === 0) {
+    strip.hidden = true;
+    filterBar.hidden = true;
+    return;
+  }
+
+  // Update Langfuse jump link
+  const firstEntry = state.loadedTraces.get(convs[0].traceId);
+  if (state.combineTurnMode && state.sessionUrl) {
+    openLfBtn.href = state.sessionUrl;
+    openLfBtn.textContent = '↗ Langfuse Session';
+  } else if (firstEntry) {
+    openLfBtn.href = state.jumpMode === 'trace' ? firstEntry.langfuseTraceUrl : firstEntry.langfusePeekUrl;
+    openLfBtn.textContent = '↗ 在 Langfuse 打开';
+  }
+
+  // Aggregate metrics across active conversations
+  let totalLat = 0;
+  let llmLat = 0;
+  let execLat = 0;
+  let otherToolLat = 0;
+  let overheadLat = 0;
+  let gens = 0;
+  let tools = 0;
+  let noise = 0;
+  let errors = 0;
+  const tok = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 };
+
+  for (const c of convs) {
+    const m = c.metrics;
+    totalLat += m.totalLatency;
+    llmLat += m.llmLatency;
+    execLat += m.executeLatency;
+    otherToolLat += m.otherToolLatency;
+    overheadLat += m.overheadLatency;
+    gens += m.generationCount;
+    tools += m.toolCount;
+    noise += m.noiseCount;
+    errors += m.errorCount;
+    tok.input += m.tokens.input;
+    tok.output += m.tokens.output;
+    tok.cacheRead += m.tokens.cacheRead;
+    tok.reasoning += m.tokens.reasoning;
+    tok.total += m.tokens.total;
+  }
+
+  const promptSum = tok.input + tok.cacheRead;
+  const cachePct = promptSum > 0 ? Math.round((tok.cacheRead / promptSum) * 100) : 0;
+  const sumParts = llmLat + execLat + otherToolLat + overheadLat;
+  const denom = Math.max(sumParts, totalLat, 0.001);
+  const parallelOverlap = llmLat + execLat + otherToolLat > totalLat * 1.05;
+
+  const allMedia = getAllActiveMedia();
+  if (allMedia.length > 0) {
+    mediaPill.textContent = String(allMedia.length);
+    mediaPill.hidden = false;
+  } else {
+    mediaPill.hidden = true;
+  }
+
+  strip.hidden = false;
+  filterBar.hidden = state.activeView !== 'conversation';
+
+  strip.innerHTML = `
+    <div class="metrics-row">
+      <span class="metric-chip">⏱ 总耗时 <strong>${formatDuration(totalLat)}</strong></span>
+      <span class="metric-chip">🧠 LLM <strong>${gens}</strong> 步</span>
+      <span class="metric-chip">🔧 工具 <strong>${tools}</strong> 次</span>
+      <span class="metric-chip">🧹 已折叠噪音 <strong>${noise}</strong> 个</span>
+      <span class="metric-chip">📊 Tokens <strong>${formatNumber(tok.total)}</strong> (Cache <strong>${cachePct}%</strong>${tok.reasoning ? ` · 思考 ${formatNumber(tok.reasoning)}` : ''})</span>
+      ${errors > 0 ? `<span class="metric-chip err" id="btn-jump-err">❌ <strong>${errors}</strong> 个报错 (点击筛选)</span>` : `<span class="metric-chip ok">✅ 无工具报错</span>`}
+    </div>
+    <div class="waterfall-wrap">
+      <div class="waterfall-bar">
+        <div class="wf-llm" style="width:${((llmLat / denom) * 100).toFixed(1)}%" title="LLM 推理: ${formatDuration(llmLat)}"></div>
+        <div class="wf-exec" style="width:${((execLat / denom) * 100).toFixed(1)}%" title="execute 命令/生图: ${formatDuration(execLat)}"></div>
+        <div class="wf-tool" style="width:${((otherToolLat / denom) * 100).toFixed(1)}%" title="其他工具: ${formatDuration(otherToolLat)}"></div>
+        <div class="wf-other" style="width:${((overheadLat / denom) * 100).toFixed(1)}%" title="框架调度: ${formatDuration(overheadLat)}"></div>
+      </div>
+      <div class="waterfall-legend">
+        <span><i class="wf-dot wf-llm"></i>LLM 推理 ${formatDuration(llmLat)}</span>
+        <span><i class="wf-dot wf-exec"></i>execute / 生图 ${formatDuration(execLat)}</span>
+        <span><i class="wf-dot wf-tool"></i>文件与其他工具 ${formatDuration(otherToolLat)}</span>
+        ${overheadLat > 0.2 ? `<span><i class="wf-dot wf-other"></i>调度/中间件 ${formatDuration(overheadLat)}</span>` : ''}
+        ${parallelOverlap ? `<span>(含并行工具调用累计耗时)</span>` : ''}
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btn-jump-err')?.addEventListener('click', () => {
+    state.onlyIssues = !state.onlyIssues;
+    document.getElementById('chk-only-issues').checked = state.onlyIssues;
+    if (state.activeView !== 'conversation') switchView('conversation');
+    else renderActiveView();
+  });
+}
+
+function langfuseObsDeepLink(conv, obsId) {
+  if (!state.baseUrl || !state.projectId) return '#';
+  if (state.jumpMode === 'trace') {
+    return buildLangfuseTraceUrl(state.baseUrl, state.projectId, conv.traceId, {
+      observationId: obsId,
+      timestamp: conv.startTime,
+    });
+  }
+  return buildLangfusePeekUrl(state.baseUrl, state.projectId, conv.traceId, {
+    rootObsId: conv.rootObsId,
+    observationId: obsId,
+    timestamp: conv.startTime,
+  });
+}
+
+function renderMediaStrip(mediaList) {
+  if (!mediaList || mediaList.length === 0) return '';
+  const items = mediaList.map((m) => {
+    const resolved = state.mediaMap[m.mediaId];
+    const cap = m.label || m.pathHint || m.mediaId;
+    if (resolved?.url) {
+      return `
+        <div class="media-thumb" data-lightbox-url="${escapeHtml(resolved.url)}" data-lightbox-cap="${escapeHtml(cap)}">
+          <img src="${escapeHtml(resolved.url)}" alt="${escapeHtml(cap)}" loading="lazy" />
+          <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
+        </div>`;
+    }
+    return `
+      <div class="media-thumb">
+        <div class="media-placeholder">${resolved?.error ? `❌ ${escapeHtml(resolved.error)}` : '🖼 加载图片中…'}</div>
+        <div class="media-thumb-cap">${escapeHtml(cap)}</div>
+      </div>`;
+  });
+  return `<div class="media-strip">${items.join('')}</div>`;
+}
+
+function renderToolCard(tool, conv, stepKey) {
+  const latCls = tool.latency >= 30 ? 'very-slow' : tool.latency >= 15 ? 'slow' : '';
+  const badgeTone = tool.badge?.tone || 'gray';
+  const expanded = state.expandAllTools || tool.status === 'error' || tool.media.length > 0 || tool.semanticKind === 'subagent';
+  const cardId = `tool-${stepKey}-${tool.id}`;
+
+  let bodyHtml = '';
+
+  // VisualEvidence / Tool images
+  if (tool.media.length > 0) {
+    bodyHtml += renderMediaStrip(tool.media.map((m) => ({
+      ...m,
+      label: tool.pathHint ? `${tool.name} · ${tool.pathHint}` : tool.summary,
+    })));
+  }
+
+  // Execute command box
+  if (tool.name === 'execute' && tool.args?.command) {
+    bodyHtml += `
+      <div class="code-block-wrap">
+        <div class="code-block-head">
+          <span>$ command</span>
+          <button class="mini-link" data-copy-text="${escapeHtml(tool.args.command)}">复制命令</button>
+        </div>
+        <pre class="code-block">${escapeHtml(tool.args.command)}</pre>
+      </div>`;
+  }
+
+  // write_file / edit_file content preview
+  if (tool.detailPreview) {
+    const isJson = tool.detailPreview.trim().startsWith('{') || tool.detailPreview.trim().startsWith('[');
+    let formatted = tool.detailPreview;
+    if (isJson) {
+      try { formatted = JSON.stringify(JSON.parse(tool.detailPreview), null, 2); } catch { /* keep */ }
+    }
+    bodyHtml += `
+      <div class="code-block-wrap">
+        <div class="code-block-head">
+          <span>📄 ${escapeHtml(tool.args?.file_path || '文件内容')} (${formatted.length} 字符)</span>
+          <button class="mini-link" data-copy-text="${escapeHtml(formatted)}">复制内容</button>
+        </div>
+        <pre class="code-block light-pre">${escapeHtml(formatted)}</pre>
+      </div>`;
+  }
+
+  // Structured primary JSON error highlight
+  if (tool.primaryJson && tool.primaryJson.ok === false) {
+    bodyHtml += `
+      <div style="padding:8px 10px;border-radius:7px;background:var(--red-soft);color:var(--red);font-size:12px">
+        <strong>报错摘要：</strong>${escapeHtml(tool.primaryJson.error || JSON.stringify(tool.primaryJson))}
+        ${tool.primaryJson.hint ? `<div style="margin-top:4px;opacity:0.9">💡 ${escapeHtml(tool.primaryJson.hint)}</div>` : ''}
+      </div>`;
+  }
+
+  // Output text
+  if (tool.outputText) {
+    const clipped = tool.outputText.length > 4000
+      ? `${tool.outputText.slice(0, 4000)}\n\n… (共 ${tool.outputText.length} 字符，点右上角「JSON」查看完整原文)`
+      : tool.outputText;
+    bodyHtml += `
+      <div class="code-block-wrap">
+        <div class="code-block-head">
+          <span>输出返回 (${tool.outputText.length} 字符)</span>
+          <button class="mini-link" data-copy-text="${escapeHtml(tool.outputText)}">复制输出</button>
+        </div>
+        <pre class="code-block light-pre">${escapeHtml(clipped)}</pre>
+      </div>`;
+  }
+
+  // Nested Subagent conversation (for `task` tool)
+  if (tool.subagentConversation) {
+    const sub = tool.subagentConversation;
+    bodyHtml += `
+      <details class="subagent-box" open>
+        <summary>🤖 子代理执行流 (${sub.steps.length} 步 · ${formatDuration(sub.metrics.totalLatency)})</summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+          ${sub.steps.map((st) => renderStepCard(st, conv, `${stepKey}-sub-${tool.id}`)).join('')}
+        </div>
+      </details>`;
+  }
+
+  return `
+    <div class="tool-card status-${tool.status}" data-obs-id="${escapeHtml(tool.id)}">
+      <div class="tool-head" data-toggle-target="${escapeHtml(cardId)}">
+        <div class="tool-head-left">
+          <span class="tool-name">${escapeHtml(tool.name)}</span>
+          <span class="tool-summary">${escapeHtml(tool.summary)}</span>
+          ${tool.badge ? `<span class="pill pill-${badgeTone}">${escapeHtml(tool.badge.text)}</span>` : ''}
+        </div>
+        <div class="tool-head-right">
+          <span class="lat-badge ${latCls}">${formatDuration(tool.latency)}</span>
+          <button class="mini-link" data-inspect-obs="${escapeHtml(tool.id)}" data-trace-id="${escapeHtml(conv.traceId)}">JSON</button>
+          <a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, tool.id))}" target="_blank" rel="noopener" title="定位到 Langfuse 原 Span">↗</a>
+        </div>
+      </div>
+      <div id="${escapeHtml(cardId)}" class="tool-body" ${expanded ? '' : 'hidden'}>
+        ${bodyHtml || '<div style="color:var(--muted);font-size:12px">(无额外输出)</div>'}
+      </div>
+    </div>`;
+}
+
+function stepMatchesFilter(step) {
+  if (state.onlyIssues) {
+    const hasErr = step.tools.some((t) => t.status === 'error') || step.generation?.level === 'ERROR';
+    const isSlow = (step.generation?.latency || 0) >= 15 || step.tools.some((t) => (t.latency || 0) >= 15);
+    if (!hasErr && !isSlow) return false;
+  }
+  const q = state.searchQuery.trim().toLowerCase();
+  if (!q) return true;
+  const hay = [
+    step.generation?.text || '',
+    ...(step.generation?.thinking || []),
+    ...step.tools.map((t) => `${t.name} ${t.summary} ${t.args?.command || ''} ${t.detailPreview || ''} ${t.outputText || ''}`),
+  ]
+    .join('\n')
+    .toLowerCase();
+  return hay.includes(q);
+}
+
+function renderStepCard(step, conv, prefix = '') {
+  if (!stepMatchesFilter(step)) return '';
+  const g = step.generation;
+  const hasErr = step.tools.some((t) => t.status === 'error') || g?.level === 'ERROR';
+  const stepDomId = prefix ? `step-${prefix}-${step.stepIndex}` : `step-${conv.traceId}-${step.stepIndex}`;
+
+  const tokStr = g
+    ? `in ${formatNumber(g.usage.input)}${g.usage.cacheRead ? ` + cache ${formatNumber(g.usage.cacheRead)}` : ''} → out ${formatNumber(g.usage.output)}${g.usage.reasoning ? ` (think ${formatNumber(g.usage.reasoning)})` : ''}`
+    : '';
+
+  let body = '';
+
+  // Newly injected visual media in GENERATION input (collapse if >3 historical images in Step 1)
+  if (g?.newMedia?.length) {
+    if (step.stepIndex === 1 && g.newMedia.length > 3) {
+      body += `
+        <details style="border:1px solid var(--border);border-radius:9px;padding:7px 11px;background:var(--surface-2)">
+          <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--teal)">
+            📚 多轮上下文历史图片 (${g.newMedia.length} 张，点击展开预览 · 也可在「图片对比」标签查看)
+          </summary>
+          <div style="margin-top:8px">${renderMediaStrip(g.newMedia)}</div>
+        </details>`;
+    } else {
+      body += `
+        <div>
+          <div style="font-size:11.5px;font-weight:700;color:var(--teal);margin-bottom:4px">👁 本步新进入模型视野的图片 (${g.newMedia.length})</div>
+          ${renderMediaStrip(g.newMedia)}
+        </div>`;
+    }
+  }
+
+  // Thinking blocks
+  if (state.showThinking && g?.thinking?.length) {
+    const thinkText = g.thinking.join('\n\n');
+    body += `
+      <details class="thinking-box" open>
+        <summary>
+          <span>💭 Thinking 深度思考</span>
+          <span style="font-weight:500;opacity:0.8">${thinkText.length} 字符${g.usage.reasoning ? ` · ${formatNumber(g.usage.reasoning)} tokens` : ''}</span>
+        </summary>
+        <div class="thinking-content">${renderMarkdown(thinkText)}</div>
+      </details>`;
+  }
+
+  // Model prose output
+  if (g?.text) {
+    body += `<div class="assistant-text">${renderMarkdown(g.text)}</div>`;
+  }
+
+  // Tool calls paired in this step
+  if (step.tools.length > 0) {
+    body += step.tools.map((t) => renderToolCard(t, conv, stepDomId)).join('');
+  } else if (g?.toolCalls?.length) {
+    // Fallback if tool observations weren't flushed yet (e.g. still running!)
+    body += g.toolCalls
+      .map(
+        (tc) => `
+        <div class="tool-card status-running">
+          <div class="tool-head">
+            <div class="tool-head-left">
+              <span class="tool-name">${escapeHtml(tc.name)}</span>
+              <span class="pill pill-amber">⏳ 执行中或尚未上报工具返回</span>
+            </div>
+          </div>
+          <div class="tool-body"><pre class="code-block light-pre">${escapeHtml(JSON.stringify(tc.args, null, 2))}</pre></div>
+        </div>`,
+      )
+      .join('');
+  }
+
+  return `
+    <article id="${escapeHtml(stepDomId)}" class="step-card${hasErr ? ' has-error' : ''}" data-obs-id="${escapeHtml(g?.id || '')}">
+      <div class="step-head">
+        <div class="step-head-left">
+          <span class="step-num">Step ${step.stepIndex}</span>
+          ${g?.model ? `<span class="pill pill-indigo">${escapeHtml(g.model)}</span>` : ''}
+          ${g ? `<span class="lat-badge ${g.latency >= 30 ? 'very-slow' : g.latency >= 15 ? 'slow' : ''}">${formatDuration(g.latency)}</span>` : ''}
+          ${g?.ttft ? `<span class="step-meta">TTFT ${formatDuration(g.ttft)}</span>` : ''}
+          ${tokStr ? `<span class="step-meta">${tokStr}</span>` : ''}
+        </div>
+        <div class="step-head-actions">
+          ${g ? `<button class="mini-link" data-inspect-context="${escapeHtml(g.id)}" data-trace-id="${escapeHtml(conv.traceId)}">🔍 完整上下文 (${g.totalInputMessages}条)</button>` : ''}
+          ${g ? `<a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, g.id))}" target="_blank" rel="noopener">↗ 原 Span</a>` : ''}
+        </div>
+      </div>
+      <div class="step-body">${body || '<div style="color:var(--muted);font-size:12px">(空输出)</div>'}</div>
+    </article>`;
+}
+
+function renderSingleConversation(conv, idx, total) {
+  const op = conv.opening;
+  const parts = [];
+
+  if (total > 1 || op.role !== 'main') {
+    const cls = op.role === 'verifier' ? 'verifier' : op.role === 'retry' ? 'retry' : '';
+    const icon = op.role === 'verifier' ? '🔍' : op.role === 'retry' ? '🔁' : '🚀';
+    parts.push(`
+      <div class="trace-banner ${cls}">
+        <span>${icon} 阶段 ${idx + 1}/${total} · ${escapeHtml(op.roleLabel)}</span>
+        <div style="display:flex;align-items:center;gap:8px;font-weight:500">
+          <span>${formatDuration(conv.metrics.totalLatency)} · ${conv.steps.length} 步</span>
+          <a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, conv.rootObsId))}" target="_blank" rel="noopener">↗ Langfuse 原 Trace</a>
+        </div>
+      </div>`);
+  }
+
+  // Opening / User Bubble
+  const cardCls = op.role === 'retry' ? 'retry-card' : op.role === 'verifier' ? 'verifier-card' : '';
+  const kickerTitle =
+    op.role === 'verifier'
+      ? '🔍 Verifier 独立验收任务'
+      : op.role === 'retry'
+        ? '🔁 Verifier 退回意见（触发重试）'
+        : '👤 用户输入';
+
+  let extraPills = '';
+  if (op.scene) {
+    extraPills += `<div class="scene-row">
+      ${op.scene.tool ? `<span class="pill pill-indigo">场景：${escapeHtml(op.scene.tool)}</span>` : ''}
+      ${op.scene.drawMode ? `<span class="pill pill-purple">模式：${escapeHtml(op.scene.drawMode.toUpperCase())}</span>` : ''}
+      ${op.scene.entry ? `<span class="pill pill-gray">入口：${escapeHtml(op.scene.entry)}</span>` : ''}
+      ${op.uploadedImages.map((im) => `<span class="pill pill-teal">🖼 图${im.index}: ${escapeHtml(im.name)}</span>`).join('')}
+    </div>`;
+  } else if (op.verifierFeedback) {
+    const vf = op.verifierFeedback;
+    extraPills += `<div class="scene-row">
+      ${vf.decision ? `<span class="pill pill-red">决策：${escapeHtml(vf.decision)}</span>` : ''}
+      ${vf.grade ? `<span class="pill pill-amber">档位：${escapeHtml(vf.grade)}</span>` : ''}
+      ${vf.score != null ? `<span class="pill pill-blue">分数：${vf.score}</span>` : ''}
+    </div>`;
+  }
+
+  parts.push(`
+    <section class="user-card ${cardCls}">
+      <div class="card-kicker">
+        <span>${kickerTitle}</span>
+        <span style="font-family:ui-monospace,monospace;font-weight:400">${conv.turnId ? escapeHtml(conv.turnId) : escapeHtml(conv.traceId.slice(0, 14))}</span>
+      </div>
+      <div class="user-text">${escapeHtml(op.displayText)}</div>
+      ${extraPills}
+      ${op.media?.length ? renderMediaStrip(op.media) : ''}
+      ${op.systemNotes ? `<details style="margin-top:10px;font-size:12px;color:var(--muted)"><summary style="cursor:pointer">查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
+    </section>`);
+
+  // ReAct Steps
+  const renderedSteps = conv.steps.map((st) => renderStepCard(st, conv)).filter(Boolean);
+  if (renderedSteps.length === 0 && (state.searchQuery || state.onlyIssues)) {
+    parts.push(`<div class="state-box" style="margin:20px auto">当前筛选条件下没有匹配的步骤</div>`);
+  } else {
+    parts.push(...renderedSteps);
+  }
+
+  // Verifier Verdict Card
+  if (conv.verdict) {
+    const v = conv.verdict;
+    const isPass = /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
+    parts.push(`
+      <section class="verdict-card">
+        <div class="card-kicker">
+          <span>⚖️ Verifier 最终裁决 (${escapeHtml(v.source)})</span>
+          <div style="display:flex;gap:6px">
+            ${v.decision ? `<span class="pill ${isPass ? 'pill-green' : 'pill-red'}">${escapeHtml(v.decision)}</span>` : ''}
+            ${v.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(v.grade)}</span>` : ''}
+            ${v.score != null ? `<span class="pill pill-blue">分数 ${v.score}</span>` : ''}
+          </div>
+        </div>
+        ${v.summary ? `<div style="font-weight:600;margin-bottom:8px">${escapeHtml(v.summary)}</div>` : ''}
+        <details>
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开完整 verdict JSON</summary>
+          <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.raw || v, null, 2))}</pre>
+        </details>
+      </section>`);
+  }
+
+  // Final Answer Card (if not already the lone text of the last step without tools)
+  const lastStep = conv.steps[conv.steps.length - 1];
+  const alreadyShownAsLast = lastStep && lastStep.tools.length === 0 && lastStep.generation?.text === conv.finalAnswer;
+  if (conv.finalAnswer && !alreadyShownAsLast && op.role !== 'verifier') {
+    parts.push(`
+      <section class="final-card">
+        <div class="card-kicker">
+          <span style="color:var(--green)">✅ 最终回复</span>
+        </div>
+        <div class="assistant-text">${renderMarkdown(conv.finalAnswer)}</div>
+      </section>`);
+  }
+
+  return parts.join('\n');
+}
+
+function renderConversationView() {
+  const convs = activeConversations();
+  const stage = document.getElementById('stage');
+  if (convs.length === 0) {
+    stage.innerHTML = `<div class="state-box"><div>当前会话在 Langfuse 中暂无 Trace 数据，请稍候点击刷新。</div></div>`;
+    return;
+  }
+
+  const html = `<div class="conv-container">${convs
+    .map((c, idx) => renderSingleConversation(c, idx, convs.length))
+    .join('\n')}</div>`;
+  stage.innerHTML = html;
+  bindStageEvents();
+}
+
+function renderRawTreeNode(node, conv, depth = 0) {
+  if (!state.showRawNoise && node.isNoise && node.children.length === 0) return '';
+  const pad = depth * 18;
+  const selfHtml =
+    !state.showRawNoise && node.isNoise
+      ? ''
+      : `
+      <div class="raw-node-row${node.isNoise ? ' is-noise' : ''}" style="padding-left:${pad + 8}px" data-inspect-obs="${escapeHtml(node.id)}" data-trace-id="${escapeHtml(conv.traceId)}">
+        <span class="raw-type raw-type-${escapeHtml(node.type)}">${escapeHtml(node.type)}</span>
+        <strong style="font-size:12.5px">${escapeHtml(node.name)}</strong>
+        ${node.model ? `<span class="pill pill-indigo">${escapeHtml(node.model)}</span>` : ''}
+        <span class="lat-badge ${node.latency >= 15 ? 'slow' : ''}">${formatDuration(node.latency)}</span>
+        ${node.usage?.total ? `<span class="step-meta">Σ ${formatNumber(node.usage.total)}</span>` : ''}
+        <a class="mini-link" style="margin-left:auto" href="${escapeHtml(langfuseObsDeepLink(conv, node.id))}" target="_blank" rel="noopener">↗</a>
+      </div>`;
+  const nextDepth = !state.showRawNoise && node.isNoise ? depth : depth + 1;
+  return selfHtml + node.children.map((ch) => renderRawTreeNode(ch, conv, nextDepth)).join('');
+}
+
+function renderRawTreeView() {
+  const convs = activeConversations();
+  const stage = document.getElementById('stage');
+  if (convs.length === 0) return;
+
+  stage.innerHTML = `
+    <div class="raw-tree-wrap">
+      <div class="raw-tree-toolbar">
+        <strong>原始 LangGraph Span 树 (${convs.reduce((a, c) => a + c.totalObservationCount, 0)} 个节点)</strong>
+        <label class="chip-toggle">
+          <input id="chk-raw-noise" type="checkbox" ${state.showRawNoise ? 'checked' : ''} />
+          显示 0ms 中间件噪音节点 (before_model / model / tools 壳)
+        </label>
+      </div>
+      ${convs
+        .map(
+          (c) => `
+        <div style="margin-bottom:14px">
+          <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px">${escapeHtml(c.opening.roleLabel)} · trace=${escapeHtml(c.traceId)}</div>
+          ${renderRawTreeNode(c.rawTree, c, 0)}
+        </div>`,
+        )
+        .join('')}
+    </div>`;
+
+  document.getElementById('chk-raw-noise')?.addEventListener('change', (e) => {
+    state.showRawNoise = e.target.checked;
+    renderRawTreeView();
+  });
+  bindStageEvents();
+}
+
+function renderGalleryView() {
+  const stage = document.getElementById('stage');
+  const media = getAllActiveMedia();
+  if (media.length === 0) {
+    stage.innerHTML = `<div class="state-box"><div>当前 Trace 未检测到 Langfuse 内联媒体图片（<code>@@@langfuseMedia@@@</code>）。</div></div>`;
+    return;
+  }
+
+  const leftIdx = Math.min(state.compareLeftIdx, media.length - 1);
+  const rightIdx = Math.min(media.length > 1 ? state.compareRightIdx : 0, media.length - 1);
+  const leftM = media[leftIdx];
+  const rightM = media[rightIdx];
+  const leftRes = state.mediaMap[leftM.mediaId];
+  const rightRes = state.mediaMap[rightM.mediaId];
+
+  const optionsHtml = (selectedIdx) =>
+    media
+      .map(
+        (m, i) =>
+          `<option value="${i}" ${i === selectedIdx ? 'selected' : ''}>#${i + 1} · Step ${m.stepIndex} · ${escapeHtml(m.label || m.mediaId)}</option>`,
+      )
+      .join('');
+
+  stage.innerHTML = `
+    <div class="gallery-wrap">
+      ${media.length >= 2 ? `
+      <div class="compare-box">
+        <div class="compare-controls">
+          <strong>⚖️ 双图并排对比</strong>
+          <label>左图：<select id="sel-cmp-left">${optionsHtml(leftIdx)}</select></label>
+          <label>右图：<select id="sel-cmp-right">${optionsHtml(rightIdx)}</select></label>
+        </div>
+        <div class="compare-grid">
+          <div class="compare-pane">
+            ${leftRes?.url ? `<img src="${escapeHtml(leftRes.url)}" data-lightbox-url="${escapeHtml(leftRes.url)}" data-lightbox-cap="${escapeHtml(leftM.label || leftM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
+            <div class="compare-pane-cap">左图 · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}</div>
+          </div>
+          <div class="compare-pane">
+            ${rightRes?.url ? `<img src="${escapeHtml(rightRes.url)}" data-lightbox-url="${escapeHtml(rightRes.url)}" data-lightbox-cap="${escapeHtml(rightM.label || rightM.mediaId)}" />` : `<div class="media-placeholder">加载中…</div>`}
+            <div class="compare-pane-cap">右图 · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}</div>
+          </div>
+        </div>
+      </div>` : ''}
+
+      <div>
+        <h3 style="margin:0 0 10px;font-size:14px">全部视觉图片 (${media.length} 张)</h3>
+        <div class="gallery-grid">
+          ${media
+            .map((m, i) => {
+              const res = state.mediaMap[m.mediaId];
+              const cap = `#${i + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId}`;
+              return `
+                <div class="media-thumb" ${res?.url ? `data-lightbox-url="${escapeHtml(res.url)}" data-lightbox-cap="${escapeHtml(cap)}"` : ''}>
+                  ${res?.url ? `<img src="${escapeHtml(res.url)}" alt="${escapeHtml(cap)}" />` : `<div class="media-placeholder">${res?.error || '加载中…'}</div>`}
+                  <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
+                </div>`;
+            })
+            .join('')}
+        </div>
+      </div>
+    </div>`;
+
+  document.getElementById('sel-cmp-left')?.addEventListener('change', (e) => {
+    state.compareLeftIdx = Number(e.target.value);
+    renderGalleryView();
+  });
+  document.getElementById('sel-cmp-right')?.addEventListener('change', (e) => {
+    state.compareRightIdx = Number(e.target.value);
+    renderGalleryView();
+  });
+  bindStageEvents();
+}
+
+function renderActiveView() {
+  document.getElementById('filter-bar').hidden = state.activeView !== 'conversation';
+  if (state.activeView === 'conversation') renderConversationView();
+  else if (state.activeView === 'raw') renderRawTreeView();
+  else renderGalleryView();
+}
+
+function openInspector(title, subtitle, bodyHtml, copyText) {
+  state.inspectorText = copyText || '';
+  document.getElementById('inspector-title').textContent = title;
+  document.getElementById('inspector-subtitle').textContent = subtitle || '';
+  document.getElementById('inspector-body').innerHTML = bodyHtml;
+  document.getElementById('inspector-backdrop').hidden = false;
+}
+
+function openLightbox(url, caption) {
+  document.getElementById('lightbox-img').src = url;
+  document.getElementById('lightbox-caption').textContent = caption || '';
+  document.getElementById('lightbox-open-raw').href = url;
+  document.getElementById('lightbox').hidden = false;
+}
+
+function bindStageEvents() {
+  const stage = document.getElementById('stage');
+
+  // Toggle tool bodies
+  stage.querySelectorAll('[data-toggle-target]').forEach((head) => {
+    head.addEventListener('click', (e) => {
+      if (e.target.closest('button, a')) return;
+      const target = document.getElementById(head.dataset.toggleTarget);
+      if (target) target.hidden = !target.hidden;
+    });
+  });
+
+  // Copy buttons
+  stage.querySelectorAll('[data-copy-text]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(btn.dataset.copyText || '');
+        showToast('已复制到剪贴板');
+      } catch {
+        showToast('复制失败');
+      }
+    });
+  });
+
+  // Image lightbox
+  stage.querySelectorAll('[data-lightbox-url]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap);
+    });
+  });
+
+  // Raw observation JSON inspector
+  stage.querySelectorAll('[data-inspect-obs]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('a')) return;
+      e.stopPropagation();
+      const traceId = el.dataset.traceId;
+      const obsId = el.dataset.inspectObs;
+      const conv = state.loadedTraces.get(traceId)?.conversation;
+      const obs = conv?.observationsById?.[obsId];
+      if (!obs) return;
+      const pretty = JSON.stringify(obs, null, 2);
+      openInspector(
+        `${obs.type} · ${obs.name}`,
+        `id=${obs.id} · ${formatDuration(obs.latency)}`,
+        `<pre class="code-block standalone">${escapeHtml(pretty)}</pre>`,
+        pretty,
+      );
+    });
+  });
+
+  // Full LLM Context Inspector (System + Messages + Tool Schemas)
+  stage.querySelectorAll('[data-inspect-context]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const conv = state.loadedTraces.get(btn.dataset.traceId)?.conversation;
+      const obs = conv?.observationsById?.[btn.dataset.inspectContext];
+      if (!obs) return;
+      const { systemMessages, conversationMessages, toolSchemas } = splitGenerationInput(obs.input);
+      const rawStr = JSON.stringify({ systemMessages, conversationMessages, toolSchemas, output: obs.output }, null, 2);
+      const msgCards = conversationMessages
+        .map(
+          (m, idx) => `
+          <details style="margin-bottom:8px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--surface-2)" ${idx >= conversationMessages.length - 3 ? 'open' : ''}>
+            <summary style="cursor:pointer;font-weight:700;font-size:12px">#${idx + 1} · role=${escapeHtml(m.role || m.type || '?')}</summary>
+            <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(typeof m.content === 'string' ? m.content : JSON.stringify(m, null, 2))}</pre>
+          </details>`,
+        )
+        .join('');
+
+      openInspector(
+        `完整上下文 · ${obs.model || obs.name}`,
+        `对话消息 ${conversationMessages.length} 条 · 工具定义 ${toolSchemas.length} 个`,
+        `
+          <details style="margin-bottom:10px;border:1px solid var(--accent-border);border-radius:8px;padding:8px 10px;background:var(--accent-soft)">
+            <summary style="cursor:pointer;font-weight:700;font-size:12.5px">System Prompt (${systemMessages.length})</summary>
+            <pre class="code-block light-pre" style="margin-top:8px">${escapeHtml(JSON.stringify(systemMessages, null, 2))}</pre>
+          </details>
+          <details style="margin-bottom:10px;border:1px solid var(--border);border-radius:8px;padding:8px 10px">
+            <summary style="cursor:pointer;font-weight:700;font-size:12.5px">Tool Schemas (${toolSchemas.length}: ${escapeHtml(toolSchemas.map((t) => t.name).join(', '))})</summary>
+            <pre class="code-block light-pre" style="margin-top:8px">${escapeHtml(JSON.stringify(toolSchemas, null, 2))}</pre>
+          </details>
+          <h4 style="margin:12px 0 8px">全部历史消息 (${conversationMessages.length})</h4>
+          ${msgCards}
+        `,
+        rawStr,
+      );
+    });
+  });
+}
+
+function switchView(view) {
+  state.activeView = view;
+  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  renderActiveView();
+}
+
+function toggleAutoRefresh() {
+  state.autoRefresh = !state.autoRefresh;
+  const btn = document.getElementById('btn-auto-refresh');
+  btn.classList.toggle('active', state.autoRefresh);
+  btn.textContent = state.autoRefresh ? `🟢 刷新中 (${state.autoRefreshIntervalSec}s)` : '🔄 自动刷新';
+  clearInterval(state.autoRefreshTimer);
+  if (state.autoRefresh) {
+    state.autoRefreshTimer = setInterval(() => {
+      loadTarget({
+        baseUrl: state.baseUrl,
+        projectId: state.projectId,
+        sessionId: state.sessionId,
+        traceId: state.combineTurnMode ? undefined : state.selectedTraceId,
+        turnId: state.combineTurnMode ? state.selectedTurnId : undefined,
+        forceRefresh: true,
+        silent: true,
+      });
+    }, state.autoRefreshIntervalSec * 1000);
+  }
+}
+
+function downloadFile(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function bindGlobalUiEvents() {
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+
+  document.getElementById('btn-toggle-sidebar').addEventListener('click', () => {
+    document.getElementById('sidebar').classList.add('collapsed');
+    document.getElementById('btn-show-sidebar').hidden = false;
+    document.getElementById('compact-nav').hidden = false;
+  });
+  document.getElementById('btn-show-sidebar').addEventListener('click', () => {
+    document.getElementById('sidebar').classList.remove('collapsed');
+    document.getElementById('btn-show-sidebar').hidden = true;
+    document.getElementById('compact-nav').hidden = true;
+  });
+
+  document.getElementById('compact-trace-select').addEventListener('change', async (e) => {
+    const val = e.target.value;
+    if (val.startsWith('combine:')) {
+      const turnId = val.slice('combine:'.length);
+      const turn = state.turns.find((t) => t.turnId === turnId);
+      if (turn) {
+        state.selectedTurnId = turnId;
+        state.combineTurnMode = true;
+        state.selectedTraceId = turn.traces[0].traceId;
+        await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
+      }
+    } else if (val.startsWith('trace|')) {
+      const [, turnId, traceId] = val.split('|');
+      state.selectedTurnId = turnId;
+      state.combineTurnMode = false;
+      state.selectedTraceId = traceId;
+      await selectAndRenderTraces([traceId]);
+    }
+  });
+
+  document.getElementById('btn-copy-session').addEventListener('click', async () => {
+    await navigator.clipboard.writeText(state.sessionId || '');
+    showToast('已复制 Session chatId');
+  });
+
+  document.getElementById('btn-refresh').addEventListener('click', () => {
+    loadTarget({
+      baseUrl: state.baseUrl,
+      projectId: state.projectId,
+      sessionId: state.sessionId,
+      traceId: state.combineTurnMode ? undefined : state.selectedTraceId,
+      turnId: state.combineTurnMode ? state.selectedTurnId : undefined,
+      forceRefresh: true,
+    });
+  });
+
+  document.getElementById('btn-auto-refresh').addEventListener('click', toggleAutoRefresh);
+
+  document.getElementById('btn-sys-prompt').addEventListener('click', () => {
+    const conv = activeConversations()[0];
+    if (!conv) return;
+    const text = conv.systemPrompt || '(当前 Trace 未捕获到 System Prompt)';
+    openInspector(
+      'System Prompt 与可用工具',
+      conv.toolSchemaNames?.length ? `工具 (${conv.toolSchemaNames.length}): ${conv.toolSchemaNames.join(', ')}` : '',
+      `<pre class="code-block light-pre">${escapeHtml(text)}</pre>`,
+      text,
+    );
+  });
+
+  document.getElementById('btn-export-md').addEventListener('click', () => {
+    const convs = activeConversations();
+    if (!convs.length) return;
+    const md = exportConversationToMarkdown(convs, {
+      projectName: state.project?.name || '',
+      sessionId: state.sessionId,
+      langfuseUrl: document.getElementById('btn-open-lf').href,
+    });
+    const name = `agent-trace-${(state.sessionId || convs[0].traceId).slice(0, 12)}.md`;
+    downloadFile(name, md, 'text/markdown;charset=utf-8');
+    showToast(`已导出 ${name}`);
+  });
+
+  document.getElementById('btn-export-html').addEventListener('click', () => {
+    const convs = activeConversations();
+    if (!convs.length) return;
+    const html = exportConversationToHtml(convs, {
+      projectName: state.project?.name || '',
+      sessionId: state.sessionId,
+      langfuseUrl: document.getElementById('btn-open-lf').href,
+      mediaMap: state.mediaMap,
+    });
+    const name = `agent-trace-${(state.sessionId || convs[0].traceId).slice(0, 12)}.html`;
+    downloadFile(name, html, 'text/html;charset=utf-8');
+    showToast(`已导出 ${name}`);
+  });
+
+  document.getElementById('btn-theme').addEventListener('click', () => {
+    const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.body.dataset.theme = next;
+    document.getElementById('btn-theme').textContent = next === 'dark' ? '☀' : '🌙';
+  });
+
+  document.getElementById('btn-check-update')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-check-update');
+    btn.disabled = true;
+    showToast('正在连接 GitHub 检查更新…');
+    try {
+      const res = await sendMsg({ type: 'CHECK_GITHUB_UPDATE' });
+      const commitInfo = res.latestCommit
+        ? `${res.latestCommit.shortSha} · ${res.latestCommit.message || ''}`
+        : '无 commit 信息';
+      const statusHtml = res.hasUpdate
+        ? `<div style="padding:10px 12px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-weight:700;margin-bottom:12px">⬆ 发现 GitHub 新版本：当前 v${escapeHtml(res.currentVersion)} → 远端 v${escapeHtml(res.remoteVersion)}</div>`
+        : `<div style="padding:10px 12px;border-radius:8px;background:var(--green-soft);color:var(--green);font-weight:700;margin-bottom:12px">✅ 已是最新 (v${escapeHtml(res.currentVersion)})</div>`;
+      const html = `
+        ${statusHtml}
+        <div style="font-size:13px;line-height:1.7;margin-bottom:12px">
+          <div><strong>GitHub 仓库：</strong><a href="${escapeHtml(res.repoUrl)}" target="_blank" rel="noopener">${escapeHtml(res.repo)}</a></div>
+          <div><strong>最新提交：</strong><code>${escapeHtml(commitInfo)}</code></div>
+          <div><strong>更新命令：</strong><code>${escapeHtml(res.gitPullCommand)}</code></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <a class="tool-btn accent" href="${escapeHtml(res.downloadZipUrl)}" target="_blank" rel="noopener">⬇ 下载最新 ZIP</a>
+          <button class="tool-btn" id="btn-ins-copy-pull">📋 复制 git pull</button>
+          <a class="tool-btn" href="${escapeHtml(res.repoUrl)}" target="_blank" rel="noopener">↗ 打开 GitHub</a>
+          ${res.hasUpdate && res.latestCommit?.sha ? `<button class="tool-btn" id="btn-ins-mark-seen">✓ 标记已知</button>` : ''}
+          <button class="tool-btn" id="btn-ins-reload">🔄 重载插件生效</button>
+        </div>
+        <p style="margin-top:12px;font-size:12px;color:var(--muted)">
+          拉取或解压覆盖本地目录后，点击「🔄 重载插件生效」（或在 <code>chrome://extensions</code> 点击刷新），本机已导入的 JSON 配置会保留在 <code>chrome.storage.local</code> 中，无需重新导入。
+        </p>`;
+      openInspector('GitHub 更新检查', res.repo, html, res.gitPullCommand);
+      document.getElementById('btn-ins-copy-pull')?.addEventListener('click', async () => {
+        await navigator.clipboard.writeText(res.gitPullCommand);
+        showToast(`已复制: ${res.gitPullCommand}`);
+      });
+      document.getElementById('btn-ins-mark-seen')?.addEventListener('click', async () => {
+        await sendMsg({ type: 'MARK_UPDATE_SEEN', sha: res.latestCommit.sha });
+        showToast('已标记当前远端提交为已知');
+      });
+      document.getElementById('btn-ins-reload')?.addEventListener('click', async () => {
+        showToast('正在重载插件…');
+        await sendMsg({ type: 'RELOAD_EXTENSION' });
+      });
+    } catch (err) {
+      showToast(`检查更新失败: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btn-options').addEventListener('click', () => sendMsg({ type: 'OPEN_OPTIONS' }));
+
+  // Filters
+  document.getElementById('search-input').addEventListener('input', (e) => {
+    state.searchQuery = e.target.value;
+    renderConversationView();
+  });
+  document.getElementById('chk-thinking').addEventListener('change', (e) => {
+    state.showThinking = e.target.checked;
+    renderConversationView();
+  });
+  document.getElementById('chk-expand-tools').addEventListener('change', (e) => {
+    state.expandAllTools = e.target.checked;
+    renderConversationView();
+  });
+  document.getElementById('chk-only-issues').addEventListener('change', (e) => {
+    state.onlyIssues = e.target.checked;
+    renderConversationView();
+  });
+
+  // Inspector & Lightbox close
+  document.getElementById('btn-close-inspector').addEventListener('click', () => {
+    document.getElementById('inspector-backdrop').hidden = true;
+  });
+  document.getElementById('inspector-backdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'inspector-backdrop') e.target.hidden = true;
+  });
+  document.getElementById('btn-copy-inspector').addEventListener('click', async () => {
+    await navigator.clipboard.writeText(state.inspectorText || '');
+    showToast('已复制');
+  });
+
+  document.getElementById('btn-close-lightbox').addEventListener('click', () => {
+    document.getElementById('lightbox').hidden = true;
+  });
+  document.getElementById('lightbox').addEventListener('click', (e) => {
+    if (e.target.id === 'lightbox') e.target.hidden = true;
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const lb = document.getElementById('lightbox');
+      const ins = document.getElementById('inspector-backdrop');
+      if (!lb.hidden) {
+        lb.hidden = true;
+      } else if (!ins.hidden) {
+        ins.hidden = true;
+      } else if (state.mode === 'drawer' && window.parent !== window) {
+        window.parent.postMessage({ type: 'ZLF_CLOSE_DRAWER' }, '*');
+      }
+    }
+  });
+}
+
+async function init() {
+  bindGlobalUiEvents();
+
+  const params = new URLSearchParams(location.search);
+  state.mode = params.get('mode') || 'tab';
+  if (state.mode === 'sidepanel') {
+    document.body.classList.add('narrow-mode');
+  }
+
+  try {
+    const cfg = await sendMsg({ type: 'GET_CONFIG' });
+    state.chatSites = Array.isArray(cfg?.chatSites) ? cfg.chatSites : [];
+    if (cfg?.preferences) {
+      state.jumpMode = cfg.preferences.defaultLangfuseJump || 'peek';
+      state.autoRefreshIntervalSec = cfg.preferences.autoRefreshIntervalSec || 5;
+      const theme = cfg.preferences.theme || 'light';
+      document.body.dataset.theme = theme;
+      document.getElementById('btn-theme').textContent = theme === 'dark' ? '☀' : '🌙';
+    }
+  } catch {
+    // ignore
+  }
+
+  // Listen for live target updates when running in Chrome Side Panel
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === 'SIDEPANEL_LOAD_TARGET' && msg.payload) {
+      state.loadedTraces.clear();
+      state.selectedTraceId = '';
+      state.selectedTurnId = '';
+      state.combineTurnMode = false;
+      loadTarget(msg.payload);
+    }
+  });
+
+  let target = {
+    baseUrl: params.get('baseUrl') || '',
+    projectId: params.get('projectId') || '',
+    sessionId: params.get('sessionId') || '',
+    traceId: params.get('traceId') || '',
+    turnId: params.get('turnId') || '',
+    observationId: params.get('observationId') || '',
+  };
+
+  if (!target.sessionId && !target.traceId && state.mode === 'sidepanel' && chrome.storage?.session) {
+    const saved = await chrome.storage.session.get('lf_ext_sidepanel_target');
+    if (saved?.lf_ext_sidepanel_target) {
+      target = { ...target, ...saved.lf_ext_sidepanel_target };
+    }
+  }
+
+  if (!target.sessionId && !target.traceId) {
+    document.getElementById('stage').innerHTML = `
+      <div class="state-box">
+        <strong>尚未选择 Trace 或会话</strong>
+        <div>请在已配置的对话站点或 <code>Langfuse</code> 页面点击「Agent 对话回放」，或在工具栏 Popup 中输入 sessionId / traceId。</div>
+      </div>`;
+    return;
+  }
+
+  await loadTarget(target);
+}
+
+init();

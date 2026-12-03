@@ -1,0 +1,457 @@
+import { isConfigPopulated } from '../core/storage.js';
+
+let config = null;
+
+function sendMsg(msg) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(msg, (resp) => {
+      if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+      if (!resp?.ok) return reject(new Error(resp?.error || '请求失败'));
+      resolve(resp.data);
+    });
+  });
+}
+
+let toastTimer = null;
+function showToast(text, kind = 'ok') {
+  const el = document.getElementById('toast');
+  el.textContent = text;
+  el.className = `toast ${kind}`;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+}
+
+function activeEnv() {
+  return config.environments.find((e) => e.id === config.activeEnvId) || config.environments[0];
+}
+
+function escapeAttr(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;');
+}
+
+function renderAll() {
+  const configured = isConfigPopulated(config);
+  const card = document.getElementById('json-loader-card');
+  card.classList.toggle('needs-setup', !configured);
+  if (!configured) {
+    document.getElementById('paste-details').open = true;
+  }
+  document.getElementById('github-repo').value = config.githubRepo || 'maliooo/langfuse-agent-trace-ext';
+  const manifest = chrome.runtime.getManifest?.();
+  if (manifest?.version) {
+    document.getElementById('local-version-text').textContent = `v${manifest.version}`;
+  }
+  renderPreferences();
+  renderChatSites();
+  renderEnvSelector();
+  renderProjects();
+}
+
+function renderPreferences() {
+  const p = config.preferences;
+  document.getElementById('pref-open-mode').value = p.defaultOpenMode || 'tab';
+  document.getElementById('pref-jump-mode').value = p.defaultLangfuseJump || 'peek';
+  document.getElementById('pref-theme').value = p.theme || 'light';
+  document.getElementById('pref-refresh-sec').value = p.autoRefreshIntervalSec || 5;
+  document.getElementById('pref-per-turn').checked = p.showPerTurnButtons !== false;
+  document.getElementById('pref-sidebar').checked = p.showSidebarHoverButtons !== false;
+  document.getElementById('pref-lf-btn').checked = p.showLangfuseOverlayButton !== false;
+}
+
+function renderChatSites() {
+  const list = document.getElementById('sites-list');
+  list.innerHTML = '';
+  const sites = config.chatSites || [];
+  if (sites.length === 0) {
+    list.innerHTML = `<div style="padding:14px;text-align:center;color:#64748b;border:1px dashed #cbd5e1;border-radius:10px;font-size:12.5px">暂未配置对话站点（仅在 Langfuse 页面使用可留空；若需在对话页一键跳转，请导入 JSON 或点击「+ 添加对话站点」）。</div>`;
+    return;
+  }
+
+  sites.forEach((site, idx) => {
+    const item = document.createElement('div');
+    item.className = 'project-item';
+    item.innerHTML = `
+      <div class="project-top">
+        <strong>对话站点 #${idx + 1}</strong>
+        <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove-site">删除</button>
+      </div>
+      <div class="project-grid">
+        <label class="field">
+          <span>站点 Origin</span>
+          <input type="url" data-field="origin" value="${escapeAttr(site.origin)}" placeholder="https://your-chat-app.example.com" />
+        </label>
+        <label class="field">
+          <span>后端 API Base URL（可选）</span>
+          <input type="url" data-field="apiBaseUrl" value="${escapeAttr(site.apiBaseUrl)}" placeholder="https://api.your-chat-app.example.com" />
+        </label>
+        <label class="field">
+          <span>会话页路径模板</span>
+          <input type="text" data-field="chatPathTemplate" value="${escapeAttr(site.chatPathTemplate || '/chat/c/{chatId}')}" placeholder="/chat/c/{chatId}" />
+        </label>
+      </div>
+    `;
+    item.querySelectorAll('input').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        site[inp.dataset.field] = inp.value.trim();
+      });
+    });
+    item.querySelector('[data-action="remove-site"]').addEventListener('click', () => {
+      config.chatSites.splice(idx, 1);
+      renderChatSites();
+    });
+    list.appendChild(item);
+  });
+}
+
+function renderEnvSelector() {
+  const sel = document.getElementById('env-select');
+  sel.innerHTML = '';
+  for (const env of config.environments) {
+    const opt = document.createElement('option');
+    opt.value = env.id;
+    opt.textContent = env.name;
+    opt.selected = env.id === config.activeEnvId;
+    sel.appendChild(opt);
+  }
+  const env = activeEnv();
+  document.getElementById('env-name').value = env.name || '';
+  document.getElementById('env-base-url').value = env.baseUrl || '';
+  document.getElementById('btn-del-env').disabled = config.environments.length <= 1;
+}
+
+function renderProjects() {
+  const env = activeEnv();
+  const container = document.getElementById('projects-list');
+  container.innerHTML = '';
+
+  if (env.projects.length === 0) {
+    container.innerHTML = `<div style="padding:18px;text-align:center;color:#64748b;border:1px dashed #cbd5e1;border-radius:10px;font-size:13px">当前环境还没有项目：请在上方导入 JSON 配置文件，或点击「+ 添加 Langfuse 项目」手动填写。</div>`;
+    return;
+  }
+
+  env.projects.forEach((proj, idx) => {
+    const item = document.createElement('div');
+    item.className = `project-item${proj.enabled ? '' : ' disabled'}`;
+
+    item.innerHTML = `
+      <div class="project-top">
+        <div class="project-top-left">
+          <label class="check">
+            <input type="checkbox" data-field="enabled" ${proj.enabled ? 'checked' : ''} />
+            <strong>${escapeAttr(proj.label || proj.name || `项目 #${idx + 1}`)}</strong>
+          </label>
+        </div>
+        <div class="project-top-right">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="test">测试连接并自动填 ID</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-action="remove">删除</button>
+        </div>
+      </div>
+      <div class="project-grid">
+        <label class="field">
+          <span>显示名称</span>
+          <input type="text" data-field="label" value="${escapeAttr(proj.label)}" placeholder="Image Agent" />
+        </label>
+        <label class="field">
+          <span>Langfuse 项目名</span>
+          <input type="text" data-field="name" value="${escapeAttr(proj.name)}" placeholder="my-agent-project" />
+        </label>
+        <label class="field">
+          <span>Project ID</span>
+          <input type="text" data-field="id" value="${escapeAttr(proj.id)}" placeholder="自动获取或手填" />
+        </label>
+        <label class="field">
+          <span>Public Key</span>
+          <input type="text" data-field="publicKey" value="${escapeAttr(proj.publicKey)}" placeholder="pk-lf-..." />
+        </label>
+        <label class="field">
+          <span>Secret Key</span>
+          <input type="password" data-field="secretKey" value="${escapeAttr(proj.secretKey)}" placeholder="sk-lf-..." />
+        </label>
+        <label class="field">
+          <span>关联前端 entryMode（逗号分隔）</span>
+          <input type="text" data-field="entryModes" value="${escapeAttr((proj.entryModes || []).join(','))}" placeholder="image 或 general,modeling" />
+        </label>
+      </div>
+      <div class="project-status" data-role="status"></div>
+    `;
+
+    item.querySelectorAll('input').forEach((input) => {
+      input.addEventListener('change', () => {
+        const field = input.dataset.field;
+        if (field === 'enabled') {
+          proj.enabled = input.checked;
+          item.classList.toggle('disabled', !proj.enabled);
+        } else if (field === 'entryModes') {
+          proj.entryModes = input.value.split(',').map((s) => s.trim()).filter(Boolean);
+        } else {
+          proj[field] = input.value.trim();
+        }
+      });
+    });
+
+    item.querySelector('[data-action="remove"]').addEventListener('click', () => {
+      env.projects.splice(idx, 1);
+      renderProjects();
+    });
+
+    item.querySelector('[data-action="test"]').addEventListener('click', async () => {
+      const statusEl = item.querySelector('[data-role="status"]');
+      statusEl.className = 'project-status';
+      statusEl.textContent = '正在测试连接…';
+      try {
+        const res = await sendMsg({
+          type: 'TEST_PROJECT',
+          baseUrl: document.getElementById('env-base-url').value.trim(),
+          publicKey: proj.publicKey,
+          secretKey: proj.secretKey,
+        });
+        proj.id = res.id;
+        proj.name = res.name;
+        item.querySelector('input[data-field="id"]').value = res.id;
+        item.querySelector('input[data-field="name"]').value = res.name;
+        statusEl.className = 'project-status ok';
+        statusEl.textContent = `✅ 连接成功：${res.name} (id=${res.id}${res.organization ? `, org=${res.organization}` : ''})`;
+      } catch (err) {
+        statusEl.className = 'project-status err';
+        statusEl.textContent = `❌ ${err.message}`;
+      }
+    });
+
+    container.appendChild(item);
+  });
+}
+
+function syncFormToState() {
+  config.githubRepo = document.getElementById('github-repo').value.trim() || config.githubRepo;
+  config.preferences.defaultOpenMode = document.getElementById('pref-open-mode').value;
+  config.preferences.defaultLangfuseJump = document.getElementById('pref-jump-mode').value;
+  config.preferences.theme = document.getElementById('pref-theme').value;
+  config.preferences.autoRefreshIntervalSec = Math.max(2, Number(document.getElementById('pref-refresh-sec').value) || 5);
+  config.preferences.showPerTurnButtons = document.getElementById('pref-per-turn').checked;
+  config.preferences.showSidebarHoverButtons = document.getElementById('pref-sidebar').checked;
+  config.preferences.showLangfuseOverlayButton = document.getElementById('pref-lf-btn').checked;
+
+  const env = activeEnv();
+  env.name = document.getElementById('env-name').value.trim() || env.name;
+  env.baseUrl = document.getElementById('env-base-url').value.trim().replace(/\/+$/, '');
+}
+
+async function importJsonText(text, sourceLabel) {
+  try {
+    config = await sendMsg({ type: 'IMPORT_CONFIG_JSON', jsonText: text });
+    renderAll();
+    showToast(`✅ 已从${sourceLabel}导入配置并自动注册页面脚本`, 'ok');
+  } catch (err) {
+    showToast(`❌ 导入失败：${err.message}`, 'err');
+  }
+}
+
+async function runGithubUpdateCheck() {
+  const box = document.getElementById('update-result');
+  box.hidden = false;
+  box.className = 'update-box';
+  box.textContent = '正在连接 GitHub 检查最新版本…';
+
+  try {
+    const repoInput = document.getElementById('github-repo').value.trim();
+    const res = await sendMsg({ type: 'CHECK_GITHUB_UPDATE', githubRepo: repoInput });
+    const commitInfo = res.latestCommit
+      ? `最新提交 <code>${escapeAttr(res.latestCommit.shortSha)}</code>：${escapeAttr(res.latestCommit.message)} (${res.latestCommit.date ? new Date(res.latestCommit.date).toLocaleString('zh-CN') : ''})`
+      : '';
+
+    box.className = `update-box ${res.hasUpdate ? 'has-update' : 'up-to-date'}`;
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div>
+          <strong>${res.hasUpdate ? `🆕 发现 GitHub 更新！` : `✅ 当前已是最新版本`}</strong>
+          <span style="margin-left:8px">本地 v${escapeAttr(res.currentVersion)} · 远端 v${escapeAttr(res.remoteVersion)}</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-upd-zip">⬇ 下载最新 ZIP</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-git">⧉ 复制 git pull</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-upd-repo">↗ 打开 GitHub</button>
+          ${res.hasUpdate && res.latestCommit?.sha ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-upd-seen">✓ 标为已更新</button>` : ''}
+        </div>
+      </div>
+      ${commitInfo ? `<div style="margin-top:6px;font-size:12px;color:#475569">${commitInfo}</div>` : ''}
+      <div style="margin-top:6px;font-size:11.5px;color:#64748b">更新方式：若使用 Git 克隆，在目录执行 <code>${escapeAttr(res.gitPullCommand)}</code>；或下载 ZIP 覆盖解压后点击右上角「🔄 重载插件生效」（已导入的 JSON 配置保存在浏览器中不受影响）。</div>
+    `;
+
+    document.getElementById('btn-upd-zip')?.addEventListener('click', () => {
+      sendMsg({ type: 'OPEN_URL', url: res.downloadZipUrl });
+    });
+    document.getElementById('btn-upd-git')?.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(res.gitPullCommand);
+      showToast(`已复制：${res.gitPullCommand}`, 'ok');
+    });
+    document.getElementById('btn-upd-repo')?.addEventListener('click', () => {
+      sendMsg({ type: 'OPEN_URL', url: res.repoUrl });
+    });
+    document.getElementById('btn-upd-seen')?.addEventListener('click', async () => {
+      await sendMsg({ type: 'MARK_UPDATE_SEEN', sha: res.latestCommit.sha });
+      showToast('已标记当前提交为最新', 'ok');
+      runGithubUpdateCheck();
+    });
+  } catch (err) {
+    box.className = 'update-box err';
+    box.textContent = `❌ 检查更新失败：${err.message}`;
+  }
+}
+
+async function init() {
+  config = await sendMsg({ type: 'GET_CONFIG' });
+  renderAll();
+
+  document.getElementById('btn-check-update').addEventListener('click', runGithubUpdateCheck);
+  document.getElementById('btn-reload-ext').addEventListener('click', () => {
+    showToast('正在重载插件…', 'ok');
+    sendMsg({ type: 'RELOAD_EXTENSION' }).catch(() => {});
+  });
+
+  document.getElementById('btn-add-site').addEventListener('click', () => {
+    config.chatSites = config.chatSites || [];
+    config.chatSites.push({
+      origin: '',
+      apiBaseUrl: '',
+      turnsApiPathTemplate: '/agent/v2/chats/{chatId}/turns?limit=1',
+      chatPathTemplate: '/chat/c/{chatId}',
+    });
+    renderChatSites();
+  });
+
+  document.getElementById('env-select').addEventListener('change', (e) => {
+    syncFormToState();
+    config.activeEnvId = e.target.value;
+    renderEnvSelector();
+    renderProjects();
+  });
+
+  document.getElementById('btn-add-env').addEventListener('click', () => {
+    syncFormToState();
+    const id = `env-${Date.now()}`;
+    config.environments.push({
+      id,
+      name: '新环境',
+      baseUrl: '',
+      projects: [],
+    });
+    config.activeEnvId = id;
+    renderEnvSelector();
+    renderProjects();
+  });
+
+  document.getElementById('btn-del-env').addEventListener('click', () => {
+    if (config.environments.length <= 1) return;
+    config.environments = config.environments.filter((e) => e.id !== config.activeEnvId);
+    config.activeEnvId = config.environments[0].id;
+    renderEnvSelector();
+    renderProjects();
+  });
+
+  document.getElementById('btn-add-project').addEventListener('click', () => {
+    const env = activeEnv();
+    env.projects.push({
+      id: '',
+      key: `proj-${env.projects.length + 1}`,
+      name: '',
+      label: `新项目 ${env.projects.length + 1}`,
+      shortLabel: '',
+      entryModes: [],
+      publicKey: '',
+      secretKey: '',
+      enabled: true,
+      priority: env.projects.length + 1,
+    });
+    renderProjects();
+  });
+
+  document.getElementById('btn-save').addEventListener('click', async () => {
+    try {
+      syncFormToState();
+      config = await sendMsg({ type: 'SAVE_CONFIG', config });
+      renderAll();
+      showToast('✅ 设置已保存并同步动态注入规则', 'ok');
+    } catch (err) {
+      showToast(`保存失败：${err.message}`, 'err');
+    }
+  });
+
+  document.getElementById('btn-reset').addEventListener('click', async () => {
+    if (!confirm('确认清空当前浏览器保存的 Langfuse 配置？')) return;
+    config = await sendMsg({ type: 'RESET_CONFIG' });
+    renderAll();
+    showToast('已清空配置，可重新导入 JSON', 'ok');
+  });
+
+  document.getElementById('btn-load-local').addEventListener('click', async () => {
+    try {
+      config = await sendMsg({ type: 'LOAD_LOCAL_JSON' });
+      renderAll();
+      showToast('✅ 已成功加载扩展根目录的 config.local.json', 'ok');
+    } catch (err) {
+      showToast(`❌ ${err.message}`, 'err');
+    }
+  });
+
+  document.getElementById('btn-download-template').addEventListener('click', async () => {
+    try {
+      const resp = await fetch(chrome.runtime.getURL('config.example.json'));
+      const text = await resp.text();
+      const blob = new Blob([text], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'config.local.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showToast(`下载模板失败：${err.message}`, 'err');
+    }
+  });
+
+  document.getElementById('btn-export-json').addEventListener('click', () => {
+    syncFormToState();
+    const { _configured, ...clean } = config;
+    const blob = new Blob([JSON.stringify(clean, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'config.local.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  const fileInput = document.getElementById('file-import');
+  document.getElementById('btn-import-json').addEventListener('click', () => fileInput.click());
+  document.getElementById('btn-dropzone-pick').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    await importJsonText(await file.text(), `文件 ${file.name}`);
+    fileInput.value = '';
+  });
+
+  const dz = document.getElementById('dropzone');
+  dz.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dz.classList.add('dragover');
+  });
+  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dz.classList.remove('dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) await importJsonText(await file.text(), `文件 ${file.name}`);
+  });
+
+  document.getElementById('btn-apply-paste').addEventListener('click', async () => {
+    const text = document.getElementById('paste-json-input').value;
+    await importJsonText(text, '粘贴的 JSON');
+  });
+}
+
+init().catch((err) => showToast(err.message, 'err'));

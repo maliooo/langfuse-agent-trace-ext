@@ -1,0 +1,291 @@
+import { normalizeBaseUrl } from './storage.js';
+
+export function encodeBasicAuth(publicKey, secretKey) {
+  const raw = `${publicKey}:${secretKey}`;
+  if (typeof btoa === 'function') {
+    return btoa(unescape(encodeURIComponent(raw)));
+  }
+  return Buffer.from(raw, 'utf8').toString('base64');
+}
+
+export class LangfuseApiError extends Error {
+  constructor(message, { status = 0, url = '', body = '' } = {}) {
+    super(message);
+    this.name = 'LangfuseApiError';
+    this.status = status;
+    this.url = url;
+    this.body = body;
+  }
+}
+
+export async function langfuseFetchJson(
+  { baseUrl, publicKey, secretKey, path, timeoutMs = 25000, fetchImpl = globalThis.fetch },
+) {
+  const host = normalizeBaseUrl(baseUrl);
+  if (!host) throw new LangfuseApiError('Langfuse Base URL 未配置');
+  if (!publicKey || !secretKey) throw new LangfuseApiError('Langfuse Public Key / Secret Key 未配置');
+
+  const url = `${host}${path.startsWith('/') ? path : `/${path}`}`;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    const resp = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Basic ${encodeBasicAuth(publicKey, secretKey)}`,
+        Accept: 'application/json',
+      },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+
+    const text = await resp.text();
+    if (!resp.ok) {
+      let detail = text.slice(0, 300);
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed?.message) detail = parsed.message;
+      } catch {
+        // keep text snippet
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        throw new LangfuseApiError(`Langfuse 鉴权失败 (HTTP ${resp.status})，请检查项目密钥`, {
+          status: resp.status,
+          url,
+          body: detail,
+        });
+      }
+      throw new LangfuseApiError(`Langfuse 接口返回 HTTP ${resp.status}: ${detail}`, {
+        status: resp.status,
+        url,
+        body: detail,
+      });
+    }
+
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new LangfuseApiError('Langfuse 返回非 JSON 响应', {
+        status: resp.status,
+        url,
+        body: text.slice(0, 300),
+      });
+    }
+  } catch (err) {
+    if (err instanceof LangfuseApiError) throw err;
+    if (err?.name === 'AbortError') {
+      throw new LangfuseApiError(`请求 Langfuse 超时 (${Math.round(timeoutMs / 1000)}s)`, { url });
+    }
+    throw new LangfuseApiError(`无法连接 Langfuse (${host}): ${err?.message || err}`, { url });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function testProjectConnection({ baseUrl, publicKey, secretKey, fetchImpl }) {
+  const data = await langfuseFetchJson({
+    baseUrl,
+    publicKey,
+    secretKey,
+    path: '/api/public/projects',
+    timeoutMs: 12000,
+    fetchImpl,
+  });
+  const first = Array.isArray(data?.data) ? data.data[0] : null;
+  if (!first) {
+    throw new LangfuseApiError('未获取到 Langfuse 项目信息');
+  }
+  return {
+    id: first.id,
+    name: first.name,
+    organization: first.organization?.name?.trim() || '',
+  };
+}
+
+/**
+ * Fetch all root trace observations belonging to a Langfuse session (chatId).
+ * In Langfuse v4 events_only mode, sessionId lives on the root observation of each trace,
+ * so ?sessionId=<chatId> directly returns 1 row per trace in the session.
+ */
+export async function fetchSessionRootTraces({
+  baseUrl,
+  publicKey,
+  secretKey,
+  sessionId,
+  includeIo = true,
+  maxPages = 5,
+  fetchImpl,
+}) {
+  const fields = includeIo
+    ? 'core,basic,time,io,metadata,model,usage,metrics'
+    : 'core,basic,time,metadata,metrics';
+
+  const seenTraceIds = new Set();
+  const roots = [];
+  let cursor = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    const params = new URLSearchParams({
+      sessionId,
+      limit: '100',
+      fields,
+    });
+    if (cursor) params.set('cursor', cursor);
+
+    const res = await langfuseFetchJson({
+      baseUrl,
+      publicKey,
+      secretKey,
+      path: `/api/public/v2/observations?${params.toString()}`,
+      fetchImpl,
+    });
+
+    const rows = Array.isArray(res?.data) ? res.data : [];
+    for (const row of rows) {
+      if (!row?.traceId || seenTraceIds.has(row.traceId)) continue;
+      seenTraceIds.add(row.traceId);
+      roots.push(row);
+    }
+
+    cursor = res?.meta?.cursor || null;
+    if (!cursor || rows.length === 0) break;
+  }
+
+  roots.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+  return roots;
+}
+
+/**
+ * Fetch ALL observations for a single traceId via Langfuse v4 cursor pagination.
+ */
+export async function fetchTraceObservations({
+  baseUrl,
+  publicKey,
+  secretKey,
+  traceId,
+  maxPages = 12,
+  fetchImpl,
+}) {
+  const byId = new Map();
+  let cursor = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    const params = new URLSearchParams({
+      traceId,
+      limit: '200',
+      fields: 'core,basic,time,io,metadata,model,usage,metrics',
+    });
+    if (cursor) params.set('cursor', cursor);
+
+    const res = await langfuseFetchJson({
+      baseUrl,
+      publicKey,
+      secretKey,
+      path: `/api/public/v2/observations?${params.toString()}`,
+      fetchImpl,
+    });
+
+    const rows = Array.isArray(res?.data) ? res.data : [];
+    for (const row of rows) {
+      if (row?.id && !byId.has(row.id)) {
+        byId.set(row.id, row);
+      }
+    }
+
+    cursor = res?.meta?.cursor || null;
+    if (!cursor || rows.length === 0) break;
+  }
+
+  const all = Array.from(byId.values());
+  all.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+  return {
+    observations: all,
+    truncated: Boolean(cursor),
+  };
+}
+
+/**
+ * Fetch recent root traces in a project (useful for popup / quick browsing).
+ */
+export async function fetchRecentRootTraces({
+  baseUrl,
+  publicKey,
+  secretKey,
+  limit = 20,
+  fetchImpl,
+}) {
+  const filter = JSON.stringify([
+    { column: 'isRootObservation', operator: '=', value: true, type: 'boolean' },
+  ]);
+  const params = new URLSearchParams({
+    filter,
+    limit: String(limit),
+    fields: 'core,basic,time,metadata,metrics',
+  });
+  const res = await langfuseFetchJson({
+    baseUrl,
+    publicKey,
+    secretKey,
+    path: `/api/public/v2/observations?${params.toString()}`,
+    fetchImpl,
+  });
+  return Array.isArray(res?.data) ? res.data : [];
+}
+
+/**
+ * Resolve a Langfuse mediaId into a temporary signed OSS URL.
+ */
+export async function fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId, fetchImpl }) {
+  return langfuseFetchJson({
+    baseUrl,
+    publicKey,
+    secretKey,
+    path: `/api/public/media/${encodeURIComponent(mediaId)}`,
+    timeoutMs: 12000,
+    fetchImpl,
+  });
+}
+
+export async function resolveMediaBatch({
+  baseUrl,
+  publicKey,
+  secretKey,
+  mediaIds,
+  concurrency = 6,
+  fetchImpl,
+}) {
+  const unique = Array.from(new Set((mediaIds || []).filter(Boolean)));
+  const results = {};
+  if (unique.length === 0) return results;
+
+  let index = 0;
+  async function worker() {
+    while (index < unique.length) {
+      const mediaId = unique[index++];
+      try {
+        const detail = await fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId, fetchImpl });
+        results[mediaId] = {
+          mediaId,
+          url: detail?.url || '',
+          contentType: detail?.contentType || 'image/jpeg',
+          contentLength: detail?.contentLength || 0,
+          uploadedAt: detail?.uploadedAt || null,
+          error: null,
+        };
+      } catch (err) {
+        results[mediaId] = {
+          mediaId,
+          url: '',
+          contentType: '',
+          contentLength: 0,
+          uploadedAt: null,
+          error: err?.message || '媒体加载失败',
+        };
+      }
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, unique.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}

@@ -1,0 +1,57 @@
+{
+  "$schema": "./config.schema.json",
+  "version": 1,
+  "activeEnvId": "dev-env",
+  "githubRepo": "maliooo/langfuse-agent-trace-ext",
+  "chatSites": [
+    {
+      "origin": "https://your-chat-app.example.com",
+      "apiBaseUrl": "https://api.your-chat-app.example.com",
+      "turnsApiPathTemplate": "/agent/v2/chats/{chatId}/turns?limit=1",
+      "chatPathTemplate": "/chat/c/{chatId}"
+    }
+  ],
+  "preferences": {
+    "defaultOpenMode": "tab",
+    "defaultLangfuseJump": "peek",
+    "showPerTurnButtons": true,
+    "showSidebarHoverButtons": true,
+    "showLangfuseOverlayButton": true,
+    "autoRefreshRunning": false,
+    "autoRefreshIntervalSec": 5,
+    "theme": "light"
+  },
+  "environments": [
+    {
+      "id": "dev-env",
+      "name": "Dev Environment (Example)",
+      "baseUrl": "http://your-langfuse-host:3000",
+      "projects": [
+        {
+          "id": "YOUR_PROJECT_ID_1",
+          "key": "image_agent",
+          "name": "image-agent",
+          "label": "Image Agent",
+          "shortLabel": "ImageTrace",
+          "entryModes": ["image"],
+          "publicKey": "pk-lf-YOUR_PUBLIC_KEY_1",
+          "secretKey": "sk-lf-YOUR_SECRET_KEY_1",
+          "enabled": true,
+          "priority": 1
+        },
+        {
+          "id": "YOUR_PROJECT_ID_2",
+          "key": "general_agent",
+          "name": "general-agent",
+          "label": "General Agent",
+          "shortLabel": "AgentTrace",
+          "entryModes": ["general", "modeling", "report", "regulation"],
+          "publicKey": "pk-lf-YOUR_PUBLIC_KEY_2",
+          "secretKey": "sk-lf-YOUR_SECRET_KEY_2",
+          "enabled": true,
+          "priority": 2
+        }
+      ]
+    }
+  ]
+}

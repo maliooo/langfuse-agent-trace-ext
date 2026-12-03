@@ -1,0 +1,148 @@
+import { formatDuration, formatNumber } from './trace_parser.js';
+import { escapeHtml } from './markdown.js';
+
+/**
+ * Export one or more parsed conversations into a clean Markdown debug report
+ * suitable for sharing in Feishu / Slack / issue trackers.
+ */
+export function exportConversationToMarkdown(conversations, { projectName = '', sessionId = '', langfuseUrl = '' } = {}) {
+  const list = Array.isArray(conversations) ? conversations : [conversations].filter(Boolean);
+  const lines = [];
+
+  lines.push(`# Agent Trace 对话回放报告`);
+  lines.push('');
+  if (projectName) lines.push(`- **Langfuse 项目**：\`${projectName}\``);
+  if (sessionId) lines.push(`- **Session (chatId)**：\`${sessionId}\``);
+  if (langfuseUrl) lines.push(`- **Langfuse 链接**：${langfuseUrl}`);
+  lines.push(`- **Trace 数量**：${list.length}`);
+  lines.push(`- **导出时间**：${new Date().toISOString()}`);
+  lines.push('');
+
+  for (let idx = 0; idx < list.length; idx++) {
+    const conv = list[idx];
+    const m = conv.metrics;
+    lines.push(`---`);
+    lines.push(`## Trace ${idx + 1}: ${conv.opening?.roleLabel || 'Agent'} (${conv.turnId || conv.traceId})`);
+    lines.push('');
+    lines.push(
+      `- **Trace ID**: \`${conv.traceId}\` | **总耗时**: ${formatDuration(m.totalLatency)} ` +
+      `(LLM ${formatDuration(m.llmLatency)} / 工具 ${formatDuration(m.toolLatency)})`,
+    );
+    lines.push(
+      `- **Tokens**: total=${formatNumber(m.tokens.total)}, input=${formatNumber(m.tokens.input)}, ` +
+      `cache_read=${formatNumber(m.tokens.cacheRead)} (${Math.round(m.tokens.cacheHitRate * 100)}%), ` +
+      `output=${formatNumber(m.tokens.output)}, reasoning=${formatNumber(m.tokens.reasoning)}`,
+    );
+    lines.push(`- **步骤数**: ${m.generationCount} 次 LLM 推理, ${m.toolCount} 次工具调用 (已折叠 ${m.noiseCount} 个噪音 Span)`);
+    lines.push('');
+
+    if (conv.opening?.displayText) {
+      lines.push(`### 用户输入`);
+      lines.push('');
+      lines.push(conv.opening.displayText);
+      lines.push('');
+    }
+
+    for (const step of conv.steps) {
+      const g = step.generation;
+      lines.push(
+        `### Step ${step.stepIndex}` +
+        (g ? ` · \`${g.model || g.name}\` (${formatDuration(g.latency)})` : ''),
+      );
+      lines.push('');
+
+      if (g?.thinking?.length) {
+        lines.push(`<details><summary>Thinking 思考过程</summary>`);
+        lines.push('');
+        lines.push(g.thinking.join('\n\n'));
+        lines.push('');
+        lines.push(`</details>`);
+        lines.push('');
+      }
+
+      if (g?.text) {
+        lines.push(g.text);
+        lines.push('');
+      }
+
+      for (const tool of step.tools) {
+        const icon = tool.status === 'error' ? '❌' : tool.status === 'visual_loaded' ? '👁' : '🔧';
+        lines.push(`- ${icon} **${tool.name}**: ${tool.summary} (${formatDuration(tool.latency)})`);
+        if (tool.name === 'execute' && tool.args?.command) {
+          lines.push('  ```bash');
+          lines.push(`  ${tool.args.command}`);
+          lines.push('  ```');
+        }
+        if (tool.detailPreview) {
+          const clipped = tool.detailPreview.length > 2000
+            ? `${tool.detailPreview.slice(0, 2000)}\n... (已截断)`
+            : tool.detailPreview;
+          lines.push('  ```text');
+          lines.push(clipped);
+          lines.push('  ```');
+        }
+        if (tool.outputText) {
+          const clipped = tool.outputText.length > 1500
+            ? `${tool.outputText.slice(0, 1500)}\n... (已截断)`
+            : tool.outputText;
+          lines.push('  ```text');
+          lines.push(clipped);
+          lines.push('  ```');
+        }
+      }
+      lines.push('');
+    }
+
+    if (conv.verdict) {
+      lines.push(`### Verifier 验收结果`);
+      lines.push('');
+      lines.push('```json');
+      lines.push(JSON.stringify(conv.verdict.raw || conv.verdict, null, 2));
+      lines.push('```');
+      lines.push('');
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Export a self-contained HTML snapshot (with resolved image URLs if available).
+ */
+export function exportConversationToHtml(conversations, { projectName = '', sessionId = '', langfuseUrl = '', mediaMap = {} } = {}) {
+  const md = exportConversationToMarkdown(conversations, { projectName, sessionId, langfuseUrl });
+  const list = Array.isArray(conversations) ? conversations : [conversations].filter(Boolean);
+  const mediaCards = [];
+  for (const conv of list) {
+    for (const item of conv.allMedia || []) {
+      const resolved = mediaMap[item.mediaId];
+      if (resolved?.url) {
+        mediaCards.push(
+          `<figure style="margin:0;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff">` +
+          `<img src="${escapeHtml(resolved.url)}" style="width:100%;max-height:280px;object-fit:contain;background:#f8fafc" />` +
+          `<figcaption style="padding:6px 10px;font-size:12px;color:#475569">Step ${item.stepIndex} · ${escapeHtml(item.label || item.mediaId)}</figcaption>` +
+          `</figure>`,
+        );
+      }
+    }
+  }
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Agent Trace 报告 · ${escapeHtml(sessionId || list[0]?.traceId || '')}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 1040px; margin: 24px auto; padding: 0 20px; color: #0f172a; background: #f8fafc; line-height: 1.6; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin: 16px 0 24px; }
+</style>
+</head>
+<body>
+${mediaCards.length ? `<h2>过程与交付图片 (${mediaCards.length})</h2><div class="gallery">${mediaCards.join('')}</div>` : ''}
+<h2>完整对话流水 (Markdown 原文)</h2>
+<pre>${escapeHtml(md)}</pre>
+</body>
+</html>`;
+}

@@ -1,0 +1,132 @@
+/* Scoped styles for Langfuse Agent Trace Viewer on Langfuse v4 pages */
+
+.zlf-lf-fab {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 2147483500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.28);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+}
+
+.zlf-lf-btn.zlf-lf-btn-back {
+  background: linear-gradient(135deg, #0f766e 0%, #14b8a6 100%);
+}
+
+.zlf-lf-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: none;
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s, filter 0.15s;
+}
+.zlf-lf-btn:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.zlf-lf-btn-ghost {
+  padding: 7px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.zlf-lf-btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* In-page Slide-Over Drawer for seamless Agent Conversation View right inside Langfuse */
+.zlf-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(2px);
+  z-index: 2147483000;
+  display: flex;
+  justify-content: flex-end;
+  animation: zlfFadeIn 0.15s ease-out;
+}
+
+.zlf-drawer-panel {
+  width: min(86vw, 1320px);
+  height: 100vh;
+  background: #ffffff;
+  box-shadow: -12px 0 40px rgba(15, 23, 42, 0.3);
+  display: flex;
+  flex-direction: column;
+  animation: zlfSlideIn 0.18s ease-out;
+}
+
+.zlf-drawer-bar {
+  height: 40px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  font-size: 12.5px;
+}
+
+.zlf-drawer-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.zlf-drawer-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zlf-drawer-bar button {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-size: 12px;
+  cursor: pointer;
+}
+.zlf-drawer-bar button:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.zlf-drawer-iframe {
+  flex: 1;
+  width: 100%;
+  border: none;
+  background: #f8fafc;
+}
+
+@keyframes zlfFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes zlfSlideIn {
+  from { transform: translateX(28px); opacity: 0.7; }
+  to { transform: translateX(0); opacity: 1; }
+}

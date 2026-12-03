@@ -1,0 +1,8 @@
+# Local secrets & private environment configs (NEVER commit to GitHub)
+config.local.json
+*.local.json
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db

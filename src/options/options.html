@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Langfuse Agent Trace Viewer · 设置</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <img src="../../icons/icon48.png" alt="" class="brand-icon" />
+        <div>
+          <h1>Langfuse Agent Trace Viewer · 设置</h1>
+          <p class="subtitle">本插件开源仓库不含任何私有站点、地址与密钥；所有配置均通过外部 JSON 加载并仅保存在当前浏览器</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-export-json" class="btn btn-secondary">导出当前 JSON</button>
+        <button id="btn-import-json" class="btn btn-secondary">上传 JSON 文件</button>
+        <input id="file-import" type="file" accept="application/json" hidden />
+        <button id="btn-reset" class="btn btn-danger-ghost">清空配置</button>
+        <button id="btn-save" class="btn btn-primary">保存设置</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast" hidden></div>
+
+    <!-- GitHub Update Card -->
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>GitHub 更新管理</h2>
+          <p class="hint">点击检查 GitHub 最新版本 / 提交，支持一键下载最新 ZIP、复制 <code>git pull</code> 命令并在更新文件后一键重载插件（浏览器内的 JSON 配置不会丢失）。</p>
+        </div>
+        <div class="env-controls">
+          <button id="btn-check-update" class="btn btn-primary btn-sm">⬆ 检查 GitHub 更新</button>
+          <button id="btn-reload-ext" class="btn btn-secondary btn-sm">🔄 重载插件生效</button>
+        </div>
+      </div>
+      <div class="env-meta-grid">
+        <label class="field">
+          <span>GitHub 仓库（owner/repo）</span>
+          <input id="github-repo" type="text" placeholder="maliooo/langfuse-agent-trace-ext" />
+        </label>
+        <div class="field">
+          <span>当前安装版本</span>
+          <div id="local-version-text" style="padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;font-weight:600;color:#0f172a">v1.0.0</div>
+        </div>
+      </div>
+      <div id="update-result" class="update-box" hidden></div>
+    </section>
+
+    <!-- JSON Quick Import Card -->
+    <section id="json-loader-card" class="card json-card">
+      <div class="section-head">
+        <div>
+          <h2>快速加载 JSON 配置</h2>
+          <p class="hint">支持拖拽/选择 <code>.json</code> 文件、直接粘贴 JSON，或读取扩展根目录本地的 <code>config.local.json</code>（字段定义见 <code>config.schema.json</code>）。</p>
+        </div>
+        <div class="env-controls">
+          <button id="btn-load-local" class="btn btn-secondary btn-sm">📂 读取本地 config.local.json</button>
+          <button id="btn-download-template" class="btn btn-secondary btn-sm">📄 下载示例模板</button>
+        </div>
+      </div>
+
+      <div id="dropzone" class="dropzone">
+        <span>将 <code>config.local.json</code> 拖到此处，或 </span>
+        <button id="btn-dropzone-pick" type="button" class="link-btn">点击选择 JSON 文件</button>
+      </div>
+
+      <details id="paste-details" class="paste-details">
+        <summary>或直接粘贴 JSON 文本导入</summary>
+        <textarea id="paste-json-input" class="json-textarea" rows="8" placeholder="粘贴符合 config.schema.json 的配置 JSON…"></textarea>
+        <div style="margin-top:8px;display:flex;justify-content:flex-end;gap:8px">
+          <button id="btn-apply-paste" type="button" class="btn btn-primary btn-sm">解析并应用粘贴的 JSON</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>交互偏好</h2>
+      <div class="pref-grid">
+        <label class="field">
+          <span>可视化默认打开方式</span>
+          <select id="pref-open-mode">
+            <option value="tab">新标签页大屏（推荐，不挤占画布）</option>
+            <option value="sidepanel">Chrome 右侧 Side Panel 侧栏</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Langfuse 单条 Trace 默认跳转样式</span>
+          <select id="pref-jump-mode">
+            <option value="peek">Tracing Peek 抽屉（v4 常用视图）</option>
+            <option value="trace">独立 Trace 详情页 (/traces/&lt;id&gt;)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>可视化界面主题</span>
+          <select id="pref-theme">
+            <option value="light">浅色清爽（默认）</option>
+            <option value="dark">深色极客</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>自动刷新间隔（秒）</span>
+          <input id="pref-refresh-sec" type="number" min="2" max="60" value="5" />
+        </label>
+      </div>
+      <div class="checkbox-row">
+        <label class="check"><input id="pref-per-turn" type="checkbox" /> 在已配置的对话站点每轮下方注入「Langfuse / 回放本轮」按钮</label>
+        <label class="check"><input id="pref-sidebar" type="checkbox" /> 在已配置的对话站点左侧任务栏悬停显示快速 Trace 图标</label>
+        <label class="check"><input id="pref-lf-btn" type="checkbox" /> 在已配置的 Langfuse 页面动态注入「✨ Agent 对话模式」切换按钮</label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>关联对话站点（chatSites）</h2>
+          <p class="hint">配置你的 Web 对话站点域名后，插件会自动向该站点注入顶栏 / 每轮 / 侧栏 Trace 跳转按钮。</p>
+        </div>
+        <button id="btn-add-site" class="btn btn-secondary btn-sm">+ 添加对话站点</button>
+      </div>
+      <div id="sites-list" class="projects-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>环境与 Langfuse 项目配置</h2>
+          <p class="hint">启用多个项目时，插件会自动并发探测该 chatId 落在哪个 Langfuse 项目。点「测试连接」可自动获取 Project ID。</p>
+        </div>
+        <div class="env-controls">
+          <select id="env-select"></select>
+          <button id="btn-add-env" class="btn btn-secondary btn-sm">+ 新增环境</button>
+          <button id="btn-del-env" class="btn btn-danger-ghost btn-sm">删除环境</button>
+        </div>
+      </div>
+
+      <div class="env-meta-grid">
+        <label class="field">
+          <span>环境名称</span>
+          <input id="env-name" type="text" placeholder="例如：测试环境 / 生产环境" />
+        </label>
+        <label class="field">
+          <span>Langfuse Base URL</span>
+          <input id="env-base-url" type="url" placeholder="http://your-langfuse-host:3000" />
+        </label>
+      </div>
+
+      <div class="projects-head">
+        <h3>项目列表</h3>
+        <button id="btn-add-project" class="btn btn-secondary btn-sm">+ 添加 Langfuse 项目</button>
+      </div>
+      <div id="projects-list" class="projects-list"></div>
+    </section>
+  </div>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

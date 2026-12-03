@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Langfuse Agent Trace Viewer</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup">
+    <header class="head">
+      <div class="brand">
+        <img src="../../icons/icon32.png" alt="" />
+        <div>
+          <div class="title">Langfuse Trace Viewer</div>
+          <div id="env-badge" class="sub">加载中…</div>
+        </div>
+      </div>
+      <div class="head-actions">
+        <button id="btn-update" class="icon-btn" title="检查 GitHub 更新">⬆</button>
+        <button id="btn-refresh" class="icon-btn" title="刷新">↻</button>
+        <button id="btn-options" class="icon-btn" title="设置 / JSON 导入">⚙</button>
+      </div>
+    </header>
+
+    <div id="update-banner" class="update-banner" hidden></div>
+
+    <main id="content" class="content">
+      <div class="loading">正在识别当前标签页…</div>
+    </main>
+
+    <footer class="foot">
+      <div class="manual-lookup">
+        <input id="manual-id" type="text" placeholder="输入 chatId 或 traceId 直接打开…" />
+        <button id="btn-manual-go" class="btn-mini">查看</button>
+      </div>
+    </footer>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
