@@ -1,5 +1,5 @@
 import { renderMarkdown, escapeHtml } from '../core/markdown.js';
-import { formatDuration, formatNumber, splitGenerationInput } from '../core/trace_parser.js';
+import { formatDuration, formatNumber, splitGenerationInput, VERIFIER_STAGE2_LABELS } from '../core/trace_parser.js';
 import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
 import { exportConversationToMarkdown, exportConversationToHtml } from '../core/exporter.js';
 
@@ -819,26 +819,200 @@ function renderSingleConversation(conv, idx, total) {
     parts.push(...renderedSteps);
   }
 
-  // Verifier Verdict Card
-  if (conv.verdict) {
-    const v = conv.verdict;
-    const isPass = /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
-    parts.push(`
-      <section class="verdict-card">
-        <div class="card-kicker">
-          <span>⚖️ Verifier 最终裁决 (${escapeHtml(v.source)})</span>
-          <div style="display:flex;gap:6px">
-            ${v.decision ? `<span class="pill ${isPass ? 'pill-green' : 'pill-red'}">${escapeHtml(v.decision)}</span>` : ''}
-            ${v.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(v.grade)}</span>` : ''}
-            ${v.score != null ? `<span class="pill pill-blue">分数 ${v.score}</span>` : ''}
+function renderVerdictCard(v, traceId) {
+  const isPass = /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
+  const s1 = v.stage1;
+  const s2 = v.stage2;
+  const tel = v.telemetry;
+
+  const styleLabel = (mode) => {
+    if (mode === 'photorealistic') return '写实摄影 (photorealistic)';
+    if (mode === 'non_photorealistic') return '非写实 / 图纸 (non_photorealistic)';
+    return mode || '-';
+  };
+
+  let stage1Html = '';
+  if (s1) {
+    const guardrailBlocked = s1.guardrailPass === false || s1.passed === false;
+    const scoreTierTone = s1.passed ? 'pill-green' : 'pill-amber';
+    const guardrailTone = s1.guardrailPass === false ? 'pill-red' : (s1.passed ? 'pill-green' : 'pill-amber');
+    const guardrailText = s1.guardrailPass === false
+      ? '方案 3 护栏：触发拦截'
+      : (s1.passed ? '方案 3 护栏：通过' : '方案 3 护栏：总分未达标');
+
+    const metaChips = [];
+    if (s1.autoClasses?.length) {
+      metaChips.push(`<span class="v-chip v-chip-blue">类别：${escapeHtml(s1.autoClasses.map((c) => c.label).join(' + '))}</span>`);
+    }
+    if (s1.styleMode) {
+      metaChips.push(`<span class="v-chip">风格模式：${escapeHtml(styleLabel(s1.styleMode))}</span>`);
+    }
+    if (s1.lightingIntent) {
+      metaChips.push(`<span class="v-chip">光照意图：${escapeHtml(s1.lightingIntent)}</span>`);
+    }
+    if (s1.anchorSceneHint) {
+      metaChips.push(`<span class="v-chip">标杆槽位线索：${escapeHtml(s1.anchorSceneHint)}</span>`);
+    }
+    if (s1.pluginsActivated?.length) {
+      metaChips.push(`<span class="v-chip v-chip-purple">插件：${escapeHtml(s1.pluginsActivated.map((p) => p.label).join(' · '))}</span>`);
+    }
+    if (s1.unloadedDims?.length) {
+      metaChips.push(`<span class="v-chip">卸载至 Stage 2：${escapeHtml(s1.unloadedDims.join(', '))}</span>`);
+    }
+
+    const failBanner = s1.failReasons?.length
+      ? `<div class="v-fail-banner"><strong>门禁未通过明细：</strong>${escapeHtml(s1.failReasons.join(' · '))}</div>`
+      : '';
+
+    let tableHtml = '';
+    if (s1.scoredItems?.length > 0) {
+      const defectCount = s1.scoredItems.filter((it) => it.sc != null && it.sc < 2).length;
+      const tblId = `rubric-tbl-${escapeHtml(traceId || 'v')}`;
+      const rows = s1.scoredItems.map((it) => {
+        const scCls = it.sc === 0 ? 'sc-0' : it.sc === 1 ? 'sc-1' : 'sc-2';
+        const rowCls = it.sc === 0 ? 'row-sc-0' : it.sc === 1 ? 'row-sc-1' : 'row-sc-2';
+        const weightBadge = it.role === 'req'
+          ? `<span class="v-weight v-weight-req">必要 ×2${it.strict2 ? ' ★' : ''}</span>`
+          : `<span class="v-weight v-weight-imp">重要 ×1</span>`;
+        const isDefect = it.sc != null && it.sc < 2;
+        return `
+          <tr class="${rowCls}" data-defect="${isDefect ? '1' : '0'}">
+            <td class="v-col-dim"><strong>${escapeHtml(it.d)}</strong> ${escapeHtml(it.name)}</td>
+            <td class="v-col-weight">${weightBadge}</td>
+            <td class="v-col-sc"><span class="v-sc-dot ${scCls}">${it.sc != null ? it.sc : '-'}</span></td>
+            <td class="v-col-fact">${escapeHtml(it.fact || '-')}</td>
+            <td class="v-col-loc">${escapeHtml(it.loc || '-')}</td>
+            <td class="v-col-fix">${escapeHtml(it.fix || '-')}</td>
+          </tr>`;
+      }).join('');
+
+      tableHtml = `
+        <div class="v-table-toolbar">
+          <span class="v-table-meta">共评审 <strong>${s1.scoredItems.length}</strong> 个维度（必要 ${s1.scoredItems.filter((x) => x.role === 'req').length} · 重要 ${s1.scoredItems.filter((x) => x.role === 'imp').length} · 扣分项 ${defectCount}）</span>
+          ${defectCount > 0 ? `<label class="chip-toggle"><input type="checkbox" data-rubric-only-defects="${tblId}" /> 仅看扣分项 (${defectCount})</label>` : ''}
+        </div>
+        <div class="v-table-wrap">
+          <table id="${tblId}" class="v-rubric-table">
+            <thead>
+              <tr>
+                <th>维度</th>
+                <th>权重</th>
+                <th>原子分</th>
+                <th>画面客观事实 (fact)</th>
+                <th>定位 (loc)</th>
+                <th>整改建议 (fix)</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>`;
+    } else {
+      const reqList = s1.resolvedDims?.req?.length ? `必要维度：${s1.resolvedDims.req.join(', ')}` : '';
+      const impList = s1.resolvedDims?.imp?.length ? `重要维度：${s1.resolvedDims.imp.join(', ')}` : '';
+      const issuesHtml = v.issues?.length
+        ? `<ul class="v-issues-list">${v.issues.map((it) => `<li><strong>[${escapeHtml(it.dim || it.d || '?')}]</strong> ${it.location || it.loc ? `(${escapeHtml(it.location || it.loc)}) ` : ''}${escapeHtml(it.fact || '')}${it.fix ? ` → <em>${escapeHtml(it.fix)}</em>` : ''}</li>`).join('')}</ul>`
+        : '';
+      tableHtml = `
+        <div class="v-legacy-note">
+          <div>当前 Trace 的 <code>response.json</code> 未包含逐维 <code>scored_items</code> 明细（旧版校验器格式；v1.1+ 新 Trace 会自动渲染完整逐维得分表）。</div>
+          ${reqList ? `<div style="margin-top:4px">${escapeHtml(reqList)}</div>` : ''}
+          ${impList ? `<div style="margin-top:2px">${escapeHtml(impList)}</div>` : ''}
+          ${issuesHtml}
+        </div>`;
+    }
+
+    stage1Html = `
+      <div class="v-stage-box${guardrailBlocked ? ' is-blocked' : ''}">
+        <div class="v-stage-head">
+          <div class="v-stage-title">
+            <span class="v-step-badge">STEP 2</span>
+            <strong>Stage 1 保真与指令专审 (${escapeHtml(s1.imageId)})</strong>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${s1.score != null ? `<span class="pill ${scoreTierTone}">得分 ${s1.score}${s1.tier ? ` · Tier ${escapeHtml(s1.tier)}` : ''}</span>` : ''}
+            <span class="pill ${guardrailTone}">${guardrailText}</span>
           </div>
         </div>
-        ${v.summary ? `<div style="font-weight:600;margin-bottom:8px">${escapeHtml(v.summary)}</div>` : ''}
-        <details>
-          <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开完整 verdict JSON</summary>
+        ${metaChips.length ? `<div class="v-chips-row">${metaChips.join('')}</div>` : ''}
+        ${failBanner}
+        ${tableHtml}
+      </div>`;
+  }
+
+  let stage2Html = '';
+  if (s2 && s2.triggered) {
+    const subEntries = s2.subscores
+      ? Object.entries(s2.subscores).map(([k, val]) => {
+          const num = Number(val || 0);
+          const pct = Math.max(0, Math.min(100, Math.round((num / 25) * 100)));
+          const barCls = num <= 10 ? 'v-bar-red' : num < 17 ? 'v-bar-amber' : 'v-bar-green';
+          return `
+            <div class="v-s2-tile">
+              <div class="v-s2-tile-top">
+                <span>${escapeHtml(VERIFIER_STAGE2_LABELS[k] || k)}</span>
+                <strong>${num} / 25</strong>
+              </div>
+              <div class="v-s2-bar"><div class="${barCls}" style="width:${pct}%"></div></div>
+            </div>`;
+        }).join('')
+      : '';
+
+    stage2Html = `
+      <div class="v-stage-box">
+        <div class="v-stage-head">
+          <div class="v-stage-title">
+            <span class="v-step-badge v-step-badge-s2">STEP 3</span>
+            <strong>Stage 2 写实审美专审 (${escapeHtml(s2.imageId)})</strong>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${s2.score != null ? `<span class="pill ${s2.score >= 70 ? 'pill-green' : 'pill-amber'}">得分 ${s2.score}${s2.tier ? ` · Tier ${escapeHtml(s2.tier)}` : ''}</span>` : ''}
+            ${s2.vsPro95 ? `<span class="pill pill-indigo">${escapeHtml(s2.vsPro95)}</span>` : ''}
+            ${s2.anchorSlot ? `<span class="pill pill-gray">标杆：${escapeHtml(s2.anchorSlot)}</span>` : ''}
+          </div>
+        </div>
+        ${subEntries ? `<div class="v-s2-grid">${subEntries}</div>` : ''}
+        ${s2.hardDefect ? `<div class="v-fail-banner"><strong>审美硬伤：</strong>${escapeHtml(s2.hardDefect)}</div>` : ''}
+        ${s2.critique ? `<div style="font-size:12.5px;margin-top:8px;color:var(--text-2)"><strong>审美评语：</strong>${escapeHtml(s2.critique)}</div>` : ''}
+      </div>`;
+  } else if (s2 && !s2.triggered && s2.skipReason) {
+    stage2Html = `<div style="font-size:11.5px;color:var(--muted);margin-top:8px">ℹ Stage 2 写实审美专审未触发（<code>${escapeHtml(s2.skipReason)}</code>）</div>`;
+  }
+
+  const telMeta = tel?.stage1_model
+    ? `<span class="pill pill-gray">${escapeHtml(tel.stage1_model)}${tel.stage1_thinking ? ` · ${escapeHtml(tel.stage1_thinking)}` : ''}${tel.total_ms ? ` · ${(tel.total_ms / 1000).toFixed(1)}s` : ''}</span>`
+    : '';
+
+  return `
+    <section class="verdict-card">
+      <div class="card-kicker">
+        <span>⚖️ Verifier 最终裁决 (${escapeHtml(v.source)})</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          ${v.decision ? `<span class="pill ${isPass ? 'pill-green' : 'pill-red'}">${escapeHtml(v.decision)}</span>` : ''}
+          ${v.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(v.grade)}</span>` : ''}
+          ${v.score != null ? `<span class="pill pill-blue">综合分 ${v.score}</span>` : ''}
+          ${telMeta}
+        </div>
+      </div>
+      ${v.summary ? `<div style="font-weight:600;margin-bottom:10px;font-size:13.5px">${escapeHtml(v.summary)}</div>` : ''}
+      ${stage1Html}
+      ${stage2Html}
+      <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px">
+        <details style="flex:1;min-width:240px">
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开完整 verdict.json</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.raw || v, null, 2))}</pre>
         </details>
-      </section>`);
+        ${v.responseRaw ? `
+        <details style="flex:1;min-width:240px">
+          <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开原始 response.json${v.responseTruncated ? '（已从 300 行截断文本自动恢复结构）' : ''}</summary>
+          <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.responseRaw, null, 2))}</pre>
+        </details>` : ''}
+      </div>
+    </section>`;
+}
+
+  // Verifier Verdict Card (with Stage 1 per-dimension table & Stage 2 subscores)
+  if (conv.verdict) {
+    parts.push(renderVerdictCard(conv.verdict, conv.traceId));
   }
 
   // Final Answer Card (if not already the lone text of the last step without tools)
@@ -1025,6 +1199,18 @@ function openLightbox(url, caption) {
 
 function bindStageEvents() {
   const stage = document.getElementById('stage');
+
+  // Verifier rubric table: toggle "仅看扣分项"
+  stage.querySelectorAll('[data-rubric-only-defects]').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      const tbl = document.getElementById(chk.dataset.rubricOnlyDefects);
+      if (!tbl) return;
+      tbl.querySelectorAll('tbody tr').forEach((tr) => {
+        const isDefect = tr.dataset.defect === '1';
+        tr.classList.toggle('v-row-hidden', chk.checked && !isDefect);
+      });
+    });
+  });
 
   // Toggle tool bodies
   stage.querySelectorAll('[data-toggle-target]').forEach((head) => {

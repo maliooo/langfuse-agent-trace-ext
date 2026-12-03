@@ -103,6 +103,17 @@ export function exportConversationToMarkdown(conversations, { projectName = '', 
     if (conv.verdict) {
       lines.push(`### Verifier 验收结果`);
       lines.push('');
+      if (conv.verdict.stage1?.scoredItems?.length) {
+        lines.push(`**Stage 1 逐维明细**（得分 ${conv.verdict.stage1.score ?? '-'} · Tier ${conv.verdict.stage1.tier || '-'}）：`);
+        lines.push('');
+        lines.push('| 维度 | 权重 | 原子分 | 画面客观事实 (fact) | 定位 (loc) | 整改建议 (fix) |');
+        lines.push('|---|---|---|---|---|---|');
+        for (const it of conv.verdict.stage1.scoredItems) {
+          const esc = (s) => String(s || '-').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+          lines.push(`| ${it.d} ${it.name} | ${it.role === 'req' ? '必要 ×2' : '重要 ×1'} | ${it.sc} | ${esc(it.fact)} | ${esc(it.loc)} | ${esc(it.fix)} |`);
+        }
+        lines.push('');
+      }
       lines.push('```json');
       lines.push(JSON.stringify(conv.verdict.raw || conv.verdict, null, 2));
       lines.push('```');

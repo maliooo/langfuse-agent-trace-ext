@@ -18,6 +18,7 @@ import {
   parsePythonDictFallback,
   extractMediaTokens,
   extractArtifactImages,
+  parseVerifierResponseJson,
   parseOpeningMessage,
   splitGenerationInput,
   parseGenerationOutput,
@@ -502,4 +503,81 @@ test('extractArtifactImages parses nested annot + gen artifacts, preserves order
   assert.ok(html.includes('https://cdn.example.com/work/plan_annot.png'));
   const md = exportConversationToMarkdown([conv], { sessionId: 's1' });
   assert.ok(md.includes('https://cdn.example.com/work/plan_annot.png'));
+});
+
+test('Verifier response.json parses Stage 1 scored_items, Stage 2 subscores, and tail-truncated reads', () => {
+  const fullResp = {
+    task_id: 'demo#1',
+    status: 'OK',
+    decision: 'RETRY_DEFECT',
+    final_tier: 'C',
+    best_image_id: 'r1',
+    ranked_outputs: [{ image_id: 'r1', final_tier: 'C', decision: 'RETRY_DEFECT', stage1_score: 89, stage1_tier: 'C', stage2_score: null }],
+    stage1_result: {
+      auto_classes: ['2_local_edit'],
+      style_mode: 'photorealistic',
+      lighting_intent: 'daylight',
+      anchor_scene_hint: 'none',
+      plugins_activated: { e4_annotation_cleanup: true },
+      resolved_dims: { req: ['A1', 'A3', 'E4'], imp: ['C1'], strict2: [], plugin_req: ['E4'] },
+      per_output: [
+        {
+          image_id: 'r1',
+          guardrail_pass: false,
+          passed: false,
+          score: 89,
+          tier: 'C',
+          fail_reasons: ['A3_req_zero'],
+          scored_items: [
+            { d: 'A1', role: 'req', sc: 1, fact: '部分覆盖', loc: '左侧立面', fix: '补改标记1' },
+            { d: 'A3', role: 'req', sc: 0, fact: '标记1漏改', loc: '左侧立面', fix: '补改标记1为金属' },
+            { d: 'E4', role: 'req', sc: 2, fact: '批注已清理', loc: null, fix: null },
+            { d: 'C1', role: 'imp', sc: 2, fact: '透视自然', loc: null, fix: null },
+          ],
+        },
+      ],
+    },
+    stage2_result: {
+      triggered: true,
+      anchor_slot: 'indoor_comm_day',
+      per_output: [
+        {
+          image_id: 'r1',
+          score: 76,
+          tier: 'A',
+          s2_decision: 'PASS',
+          subscores: { lighting: 19, material: 19, environment: 19, harmony: 19 },
+          vs_pro95: 'A_commercial_solid',
+          critique: '光影自然通透',
+        },
+      ],
+    },
+    telemetry: { stage1_model: 'gemini-4-neon', stage1_thinking: 'low', total_ms: 21000, warnings: [] },
+  };
+
+  // Simulate read_file 300-line truncation cutting off the tail of telemetry!
+  const rawFull = `@@ lines 1-300 of 302 | next offset 300 @@\n${JSON.stringify(fullResp, null, 2)}`;
+  const truncated = rawFull.slice(0, rawFull.lastIndexOf('"warnings"'));
+  const recovered = parseVerifierResponseJson(truncated);
+  assert.ok(recovered && recovered._truncated);
+  assert.equal(recovered.stage1_result.per_output[0].scored_items.length, 4);
+  assert.equal(recovered.stage2_result.per_output[0].subscores.lighting, 19);
+
+  const conv = parseTraceToConversation([
+    { id: 'r1', traceId: 'tr-v', isRootObservation: true, parentObservationId: null, type: 'CHAIN', name: 'LangGraph', startTime: '2026-12-03T12:00:00Z', latency: 25, input: '{"messages":[{"content":"请对本轮验收工作目录中的 candidate.png 执行第 1 轮独立质量验收"}]}' },
+    { id: 'm1', traceId: 'tr-v', parentObservationId: 'r1', type: 'CHAIN', name: 'model', startTime: '2026-12-03T12:00:01Z', latency: 2 },
+    { id: 'g1', traceId: 'tr-v', parentObservationId: 'm1', type: 'GENERATION', name: 'ChatModel', startTime: '2026-12-03T12:00:01Z', latency: 2, output: JSON.stringify({ role: 'assistant', tool_calls: [{ id: 'c1', name: 'read_file', args: { file_path: '/home/user/workspace/t1_r1/response.json' } }] }) },
+    { id: 't1', traceId: 'tr-v', parentObservationId: 'r1', type: 'TOOL', name: 'read_file', startTime: '2026-12-03T12:00:03Z', latency: 0.2, metadata: { tool_call_id: 'c1' }, output: JSON.stringify({ content: truncated, status: 'success' }) },
+    { id: 't2', traceId: 'tr-v', parentObservationId: 'r1', type: 'TOOL', name: 'write_file', startTime: '2026-12-03T12:00:05Z', latency: 0.2, input: JSON.stringify({ file_path: '/home/user/workspace/t1_r1/verdict.json', content: JSON.stringify({ pass: false, decision: 'RETRY_DEFECT', tier: 'C', score: 89, feedback: '标记1漏改' }) }), output: 'ok' },
+  ]);
+
+  assert.ok(conv.verdict);
+  assert.equal(conv.verdict.stage1.scoredItems.length, 4);
+  assert.equal(conv.verdict.stage1.scoredItems[1].name, '多框/多子项完整');
+  assert.equal(conv.verdict.stage1.failReasons[0], 'A3_req_zero');
+  assert.equal(conv.verdict.stage2.subscores.material, 19);
+
+  const md = exportConversationToMarkdown([conv], { sessionId: 's-ver' });
+  assert.ok(md.includes('A3 多框/多子项完整'));
+  assert.ok(md.includes('必要 ×2'));
 });
