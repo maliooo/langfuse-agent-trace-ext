@@ -50,7 +50,7 @@ function Get-ManifestVersion([string]$Dir) {
   }
 }
 
-function Invoke-ProcessQuiet([string]$FileName, [string[]]$ArgsList, [string]$WorkDir) {
+function Invoke-ProcessQuiet([string]$FileName, [string[]]$ArgsList, [string]$WorkDir, [int]$TimeoutMs = 25000) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $FileName
   $psi.WorkingDirectory = $WorkDir
@@ -58,18 +58,31 @@ function Invoke-ProcessQuiet([string]$FileName, [string[]]$ArgsList, [string]$Wo
   $psi.CreateNoWindow = $true
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
+  $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+  $psi.EnvironmentVariables['GCM_INTERACTIVE'] = 'never'
+  $psi.EnvironmentVariables['GIT_SSH_COMMAND'] = 'ssh -o BatchMode=yes -o ConnectTimeout=12'
   $escaped = $ArgsList | ForEach-Object {
     if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
   }
   $psi.Arguments = ($escaped -join ' ')
   $proc = [System.Diagnostics.Process]::Start($psi)
-  $outText = $proc.StandardOutput.ReadToEnd()
-  $errText = $proc.StandardError.ReadToEnd()
-  $proc.WaitForExit()
+  # Read stdout & stderr asynchronously in parallel to prevent classic pipe-buffer deadlocks
+  $outTask = $proc.StandardOutput.ReadToEndAsync()
+  $errTask = $proc.StandardError.ReadToEndAsync()
+  $exited = $proc.WaitForExit($TimeoutMs)
+  if (-not $exited) {
+    try { $proc.Kill() } catch {}
+    return @{
+      ExitCode = -1
+      Stdout = ''
+      Stderr = "Process timed out after ${TimeoutMs}ms"
+    }
+  }
+  [void][System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 3000)
   return @{
     ExitCode = $proc.ExitCode
-    Stdout = $outText.Trim()
-    Stderr = $errText.Trim()
+    Stdout = if ($outTask.IsCompleted) { $outTask.Result.Trim() } else { '' }
+    Stderr = if ($errTask.IsCompleted) { $errTask.Result.Trim() } else { '' }
   }
 }
 

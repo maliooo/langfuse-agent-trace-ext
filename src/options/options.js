@@ -1,12 +1,25 @@
 import { isConfigPopulated } from '../core/storage.js';
 import { isPricingPopulated } from '../core/pricing.js';
+import { cloneDefaultConfig, cloneDefaultPricing } from '../core/defaults.js';
 
-let config = null;
-let pricing = null;
+let config = cloneDefaultConfig();
+let pricing = cloneDefaultPricing();
 
-function sendMsg(msg) {
+function sendMsg(msg, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            reject(new Error(`后台响应超时（${Math.round(timeoutMs / 1000)}s），请尝试先点「🔄 重载插件」后再操作`));
+          }
+        }, timeoutMs)
+      : null;
     chrome.runtime.sendMessage(msg, (resp) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
       if (!resp?.ok) return reject(new Error(resp?.error || '请求失败'));
       resolve(resp.data);
@@ -422,21 +435,62 @@ async function importPricingJsonText(text, sourceLabel) {
   }
 }
 
+function reloadExtensionNow() {
+  showToast('正在重载插件…', 'ok');
+  try {
+    if (chrome.runtime?.reload) {
+      chrome.runtime.reload();
+      return;
+    }
+  } catch {
+    // fallback to background message
+  }
+  sendMsg({ type: 'RELOAD_EXTENSION' }, 5000).catch(() => {});
+}
+
 async function init() {
-  [config, pricing] = await Promise.all([
-    sendMsg({ type: 'GET_CONFIG' }),
-    sendMsg({ type: 'GET_PRICING' }),
-  ]);
-  renderAll();
-  renderPricingPanel();
-  sendMsg({ type: 'PING_NATIVE_UPDATER' }).then(renderNativeUpdaterStatus).catch(() => renderNativeUpdaterStatus(null));
+  // 1. Immediately display local manifest version and bind critical buttons BEFORE any async IPC
+  //    so even if the background service worker is stale after a disk update, buttons always work!
+  const manifest = chrome.runtime.getManifest?.();
+  if (manifest?.version) {
+    document.getElementById('local-version-text').textContent = `v${manifest.version}`;
+  }
 
   document.getElementById('btn-native-update').addEventListener('click', () => runNativeOneClickUpdate(''));
   document.getElementById('btn-check-update').addEventListener('click', runGithubUpdateCheck);
-  document.getElementById('btn-reload-ext').addEventListener('click', () => {
-    showToast('正在重载插件…', 'ok');
-    sendMsg({ type: 'RELOAD_EXTENSION' }).catch(() => {});
-  });
+  document.getElementById('btn-reload-ext').addEventListener('click', reloadExtensionNow);
+
+  let staleWorker = false;
+  const [cfgRes, pricingRes] = await Promise.all([
+    sendMsg({ type: 'GET_CONFIG' }, 10000).catch((err) => {
+      showToast(`读取配置失败：${err.message}`, 'err');
+      return cloneDefaultConfig();
+    }),
+    sendMsg({ type: 'GET_PRICING' }, 10000).catch((err) => {
+      if (/未知消息类型/.test(String(err?.message || ''))) staleWorker = true;
+      return cloneDefaultPricing();
+    }),
+  ]);
+  config = cfgRes || cloneDefaultConfig();
+  pricing = pricingRes || cloneDefaultPricing();
+  renderAll();
+  renderPricingPanel();
+
+  if (staleWorker) {
+    const box = document.getElementById('update-result');
+    box.hidden = false;
+    box.className = 'update-box has-update';
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <span>⚠️ 检测到扩展本地文件已是新版，但浏览器后台服务仍在运行旧版本。点击右侧按钮重载即可立刻启用全部新功能（含独立计费表）。</span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-stale-reload">🔄 立即重载插件</button>
+      </div>`;
+    document.getElementById('btn-stale-reload')?.addEventListener('click', reloadExtensionNow);
+  }
+
+  sendMsg({ type: 'PING_NATIVE_UPDATER' }, 10000)
+    .then(renderNativeUpdaterStatus)
+    .catch(() => renderNativeUpdaterStatus(null));
 
   document.getElementById('btn-add-site').addEventListener('click', () => {
     config.chatSites = config.chatSites || [];

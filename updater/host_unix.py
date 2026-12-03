@@ -77,16 +77,25 @@ def update_via_git(branch):
     git_bin = shutil.which("git")
     if not git_bin or not (EXT_DIR / ".git").exists():
         return None
-    fetch = subprocess.run([git_bin, "fetch", "origin", branch], cwd=EXT_DIR, capture_output=True, text=True)
-    if fetch.returncode != 0:
-        return None
-    pull = subprocess.run([git_bin, "pull", "--ff-only", "origin", branch], cwd=EXT_DIR, capture_output=True, text=True)
-    if pull.returncode != 0:
-        reset = subprocess.run([git_bin, "reset", "--hard", f"origin/{branch}"], cwd=EXT_DIR, capture_output=True, text=True)
-        if reset.returncode != 0:
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=12",
+    }
+    try:
+        fetch = subprocess.run([git_bin, "fetch", "origin", branch], cwd=EXT_DIR, env=env, capture_output=True, text=True, timeout=25)
+        if fetch.returncode != 0:
             return None
-    sha = subprocess.run([git_bin, "rev-parse", "HEAD"], cwd=EXT_DIR, capture_output=True, text=True).stdout.strip()
-    msg = subprocess.run([git_bin, "log", "-1", "--format=%s"], cwd=EXT_DIR, capture_output=True, text=True).stdout.strip()
+        pull = subprocess.run([git_bin, "pull", "--ff-only", "origin", branch], cwd=EXT_DIR, env=env, capture_output=True, text=True, timeout=25)
+        if pull.returncode != 0:
+            reset = subprocess.run([git_bin, "reset", "--hard", f"origin/{branch}"], cwd=EXT_DIR, env=env, capture_output=True, text=True, timeout=15)
+            if reset.returncode != 0:
+                return None
+        sha = subprocess.run([git_bin, "rev-parse", "HEAD"], cwd=EXT_DIR, env=env, capture_output=True, text=True, timeout=10).stdout.strip()
+        msg = subprocess.run([git_bin, "log", "-1", "--format=%s"], cwd=EXT_DIR, env=env, capture_output=True, text=True, timeout=10).stdout.strip()
+    except subprocess.TimeoutExpired:
+        return None
     return {
         "method": "git",
         "sha": sha,
