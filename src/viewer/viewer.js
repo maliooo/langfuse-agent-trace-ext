@@ -205,12 +205,22 @@ function collectOpeningDisplayMedia(conv) {
   return list;
 }
 
-async function resolveMediaForActive() {
+async function resolveMediaForActive(explicitIds = null) {
   const missingSet = new Set();
-  for (const conv of activeConversations()) {
-    for (const m of [...(conv.allMedia || []), ...collectOpeningDisplayMedia(conv)]) {
-      if (!m.url && m.mediaId && !state.mediaMap[m.mediaId]?.url) {
-        missingSet.add(m.mediaId);
+  if (Array.isArray(explicitIds) && explicitIds.length > 0) {
+    for (const id of explicitIds) {
+      if (id) {
+        delete state.mediaMap[id];
+        missingSet.add(id);
+      }
+    }
+  } else {
+    // Prioritize opening user-input images first so they render immediately
+    for (const conv of activeConversations()) {
+      for (const m of [...collectOpeningDisplayMedia(conv), ...(conv.allMedia || [])]) {
+        if (!m.url && m.mediaId && !state.mediaMap[m.mediaId]?.url) {
+          missingSet.add(m.mediaId);
+        }
       }
     }
   }
@@ -307,6 +317,14 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
           state.combineSessionMode = false;
           state.combineTurnMode = !traceId && t.traces.length > 1;
           state.selectedTraceId = traceId || t.traces[0].traceId;
+        }
+      } else if (traceId) {
+        state.combineSessionMode = false;
+        state.combineTurnMode = false;
+        state.selectedTraceId = traceId;
+        const ownerTurn = state.turns.find((t) => t.traces.some((tr) => tr.traceId === traceId));
+        if (ownerTurn) {
+          state.selectedTurnId = ownerTurn.turnId;
         }
       }
 
@@ -835,9 +853,9 @@ function renderMediaStrip(mediaList) {
         </div>`;
     }
     return `
-      <div class="media-thumb">
+      <div class="media-thumb"${resolved?.error && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}>
         ${tagBadge}
-        <div class="media-placeholder">${resolved?.error ? `❌ ${escapeHtml(resolved.error)}` : '🖼 加载图片中…'}</div>
+        <div class="media-placeholder">${resolved?.error ? `❌ ${escapeHtml(resolved.error)}<div style="margin-top:6px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载图片中…'}</div>
         <div class="media-thumb-cap">${escapeHtml(cap)}</div>
       </div>`;
   });
@@ -1280,9 +1298,17 @@ function renderSingleConversation(conv, idx, total) {
           `<button type="button" class="pill pill-teal pill-clickable" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" title="点击放大查看输入原图 · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} 🔍</button>`,
         );
       } else if (matched?.mediaId || im.mediaId) {
-        pillItems.push(
-          `<span class="pill pill-teal" title="正在加载输入原图… · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} ⏳</span>`,
-        );
+        const mid = matched?.mediaId || im.mediaId;
+        const mErr = state.mediaMap[mid]?.error;
+        if (mErr) {
+          pillItems.push(
+            `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} ↻</button>`,
+          );
+        } else {
+          pillItems.push(
+            `<span class="pill pill-teal" title="正在加载输入原图… · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} ⏳</span>`,
+          );
+        }
       } else {
         pillItems.push(
           `<span class="pill pill-teal" title="${escapeHtml(im.path)}（当前 Trace 中未捕获此图二进制或 URL）">🖼 图${im.index}: ${escapeHtml(im.name)}</span>`,
@@ -1303,9 +1329,17 @@ function renderSingleConversation(conv, idx, total) {
           );
           continue;
         } else if (matched?.mediaId || f.mediaId) {
-          pillItems.push(
-            `<span class="pill pill-blue" title="正在加载输入原图… · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} ⏳</span>`,
-          );
+          const mid = matched?.mediaId || f.mediaId;
+          const mErr = state.mediaMap[mid]?.error;
+          if (mErr) {
+            pillItems.push(
+              `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} ↻</button>`,
+            );
+          } else {
+            pillItems.push(
+              `<span class="pill pill-blue" title="正在加载输入原图… · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} ⏳</span>`,
+            );
+          }
           continue;
         }
       }
@@ -2311,6 +2345,18 @@ function bindStageEvents() {
       const group = el.dataset.lightboxGroup || 'all';
       const pos = el.dataset.lightboxPos != null ? Number(el.dataset.lightboxPos) : -1;
       openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap, { group, pos });
+    });
+  });
+
+  // Retry failed media resolution on click
+  stage.querySelectorAll('[data-retry-media]').forEach((el) => {
+    el.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const mediaId = el.dataset.retryMedia;
+      if (!mediaId) return;
+      delete state.mediaMap[mediaId];
+      renderActiveView();
+      await resolveMediaForActive([mediaId]);
     });
   });
 

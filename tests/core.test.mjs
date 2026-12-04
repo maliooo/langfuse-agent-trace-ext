@@ -5,6 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  resolveMediaBatch,
+} from '../src/core/langfuse_client.js';
+import {
   parseChatSiteUrl,
   buildChatPageUrl,
   parseLangfuseUrl,
@@ -1649,4 +1652,133 @@ test('Soft tool JSON failures, trace-level root/wrapper errors with 0 steps, and
   assert.equal(tSu.codePreview?.lang, 'ruby');
   assert.equal(tSu.codePreview?.label, 'Ruby 脚本');
   assert.equal(conv.metrics.errorCount, 2);
+});
+
+test('Parallel Desktop read_file calls with null metadata.tool_call_id preserve exact own file_path & link all 5 opening images without duplicates', () => {
+  const files = [
+    { path: 'C:\\Users\\demo\\uploads\\img1.jpg', name: 'img1.jpg', mid: 'mid-1' },
+    { path: 'C:\\Users\\demo\\Desktop\\img2.png', name: 'img2.png', mid: 'mid-2' },
+    { path: 'C:\\Users\\demo\\Desktop\\img3.png', name: 'img3.png', mid: 'mid-3' },
+    { path: 'C:\\Users\\demo\\Desktop\\img4.png', name: 'img4.png', mid: 'mid-4' },
+    { path: 'D:\\temp\\img5.png', name: 'img5.png', mid: 'mid-5' },
+  ];
+  const filesBlock = files.map((f) => JSON.stringify({ path: f.path, type: 'image', name: f.name })).join('\n');
+  // Simulate out-of-order parallel tool completion (order: 2, 4, 1, 5, 3) with NO metadata.tool_call_id
+  const completionOrder = [1, 3, 0, 4, 2];
+  const obs = [
+    {
+      id: 'root',
+      traceId: 't-par-5',
+      isRootObservation: true,
+      type: 'SPAN',
+      name: 'LangGraph',
+      startTime: '2026-12-04T08:00:00Z',
+      input: JSON.stringify({
+        messages: [{ role: 'user', content: `参考5张图\n\n<files>\n${filesBlock}\n</files>` }],
+      }),
+    },
+    {
+      id: 'g1',
+      parentObservationId: 'root',
+      traceId: 't-par-5',
+      type: 'GENERATION',
+      name: 'ChatOpenAI',
+      model: 'gpt-6.2-astra',
+      startTime: '2026-12-04T08:00:01Z',
+      output: JSON.stringify({
+        tool_calls: files.map((f, idx) => ({ id: `call_${idx + 1}`, name: 'read_file', args: { file_path: f.path } })),
+      }),
+    },
+  ];
+  completionOrder.forEach((fi, seq) => {
+    const f = files[fi];
+    obs.push({
+      id: `tools-wrap-${seq}`,
+      parentObservationId: 'root',
+      traceId: 't-par-5',
+      type: 'SPAN',
+      name: 'tools',
+      startTime: `2026-12-04T08:00:0${seq + 2}Z`,
+      // Parent SPAN:tools carries a resized duplicate JPEG token
+      output: JSON.stringify({ content: `@@@langfuseMedia:type=image/jpeg|id=dup-${f.mid}|source=base64_data_uri@@@` }),
+    });
+    obs.push({
+      id: `rf-${seq}`,
+      parentObservationId: `tools-wrap-${seq}`,
+      traceId: 't-par-5',
+      type: 'TOOL',
+      name: 'read_file',
+      metadata: {}, // null metadata.tool_call_id just like LangChain.js!
+      startTime: `2026-12-04T08:00:0${seq + 2}Z`,
+      input: JSON.stringify({ file_path: f.path }),
+      output: JSON.stringify({
+        lc: 1,
+        type: 'constructor',
+        id: ['langchain_core', 'messages', 'ToolMessage'],
+        kwargs: {
+          status: 'success',
+          content: [{ type: 'image', mimeType: 'image/png', data: `@@@langfuseMedia:type=image/png|id=${f.mid}|source=base64_data_uri@@@` }],
+        },
+      }),
+    });
+  });
+
+  const conv = parseTraceToConversation(obs);
+  assert.equal(conv.opening.attachedFiles.length, 5);
+  assert.equal(conv.opening.media.length, 5);
+  // Every single attachedFile must map to its EXACT own mediaId (not mismatched!)
+  for (let i = 0; i < 5; i++) {
+    assert.equal(conv.opening.attachedFiles[i].mediaId, files[i].mid);
+    assert.equal(conv.opening.media[i].mediaId, files[i].mid);
+  }
+  // No duplicate resized copies from parent SPAN:tools!
+  assert.equal(conv.allMedia.length, 5);
+  for (const t of conv.steps[0].tools) {
+    assert.equal(t.media.length, 1);
+  }
+});
+
+test('resolveMediaBatch retries transient network/5xx failures automatically and skips retries on 404/401', async () => {
+  const attempts = new Map();
+  const fakeFetch = async (url) => {
+    const id = decodeURIComponent(url.split('/').pop());
+    const n = (attempts.get(id) || 0) + 1;
+    attempts.set(id, n);
+    if (id === 'flaky-net' && n < 2) {
+      throw new TypeError('Failed to fetch');
+    }
+    if (id === 'flaky-502' && n < 3) {
+      return { ok: false, status: 502, text: async () => 'Bad Gateway' };
+    }
+    if (id === 'missing-404') {
+      return { ok: false, status: 404, text: async () => JSON.stringify({ message: 'Not found' }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ url: `https://cdn.example.com/${id}.png`, contentType: 'image/png' }),
+    };
+  };
+
+  const res = await resolveMediaBatch({
+    baseUrl: 'http://langfuse.example.com',
+    publicKey: 'pk-test',
+    secretKey: 'sk-test',
+    mediaIds: ['flaky-net', 'flaky-502', 'missing-404'],
+    maxRetries: 2,
+    retryDelaysMs: [1, 1],
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(res['flaky-net'].url, 'https://cdn.example.com/flaky-net.png');
+  assert.equal(res['flaky-net'].error, null);
+  assert.equal(attempts.get('flaky-net'), 2);
+
+  assert.equal(res['flaky-502'].url, 'https://cdn.example.com/flaky-502.png');
+  assert.equal(res['flaky-502'].error, null);
+  assert.equal(attempts.get('flaky-502'), 3);
+
+  assert.equal(res['missing-404'].url, '');
+  assert.match(res['missing-404'].error, /404/);
+  assert.equal(attempts.get('missing-404'), 1); // Did NOT retry permanent 404!
 });

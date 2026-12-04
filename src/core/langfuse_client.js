@@ -19,66 +19,74 @@ export class LangfuseApiError extends Error {
 }
 
 export async function langfuseFetchJson(
-  { baseUrl, publicKey, secretKey, path, timeoutMs = 25000, fetchImpl = globalThis.fetch },
+  { baseUrl, publicKey, secretKey, path, timeoutMs = 25000, networkRetries = 1, fetchImpl = globalThis.fetch },
 ) {
   const host = normalizeBaseUrl(baseUrl);
   if (!host) throw new LangfuseApiError('Langfuse Base URL 未配置');
   if (!publicKey || !secretKey) throw new LangfuseApiError('Langfuse Public Key / Secret Key 未配置');
 
   const url = `${host}${path.startsWith('/') ? path : `/${path}`}`;
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const maxAttempts = Math.max(1, 1 + Number(networkRetries || 0));
 
-  try {
-    const resp = await fetchImpl(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Basic ${encodeBasicAuth(publicKey, secretKey)}`,
-        Accept: 'application/json',
-      },
-      ...(controller ? { signal: controller.signal } : {}),
-    });
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
-    const text = await resp.text();
-    if (!resp.ok) {
-      let detail = text.slice(0, 300);
-      try {
-        const parsed = JSON.parse(text);
-        if (parsed?.message) detail = parsed.message;
-      } catch {
-        // keep text snippet
-      }
-      if (resp.status === 401 || resp.status === 403) {
-        throw new LangfuseApiError(`Langfuse 鉴权失败 (HTTP ${resp.status})，请检查项目密钥`, {
+    try {
+      const resp = await fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Basic ${encodeBasicAuth(publicKey, secretKey)}`,
+          Accept: 'application/json',
+        },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+
+      const text = await resp.text();
+      if (!resp.ok) {
+        let detail = text.slice(0, 300);
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.message) detail = parsed.message;
+        } catch {
+          // keep text snippet
+        }
+        if (resp.status === 401 || resp.status === 403) {
+          throw new LangfuseApiError(`Langfuse 鉴权失败 (HTTP ${resp.status})，请检查项目密钥`, {
+            status: resp.status,
+            url,
+            body: detail,
+          });
+        }
+        throw new LangfuseApiError(`Langfuse 接口返回 HTTP ${resp.status}: ${detail}`, {
           status: resp.status,
           url,
           body: detail,
         });
       }
-      throw new LangfuseApiError(`Langfuse 接口返回 HTTP ${resp.status}: ${detail}`, {
-        status: resp.status,
-        url,
-        body: detail,
-      });
-    }
 
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new LangfuseApiError('Langfuse 返回非 JSON 响应', {
-        status: resp.status,
-        url,
-        body: text.slice(0, 300),
-      });
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new LangfuseApiError('Langfuse 返回非 JSON 响应', {
+          status: resp.status,
+          url,
+          body: text.slice(0, 300),
+        });
+      }
+    } catch (err) {
+      if (err instanceof LangfuseApiError) throw err;
+      if (err?.name === 'AbortError') {
+        throw new LangfuseApiError(`请求 Langfuse 超时 (${Math.round(timeoutMs / 1000)}s)`, { url });
+      }
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        continue;
+      }
+      throw new LangfuseApiError(`无法连接 Langfuse (${host}): ${err?.message || err}`, { url });
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-  } catch (err) {
-    if (err instanceof LangfuseApiError) throw err;
-    if (err?.name === 'AbortError') {
-      throw new LangfuseApiError(`请求 Langfuse 超时 (${Math.round(timeoutMs / 1000)}s)`, { url });
-    }
-    throw new LangfuseApiError(`无法连接 Langfuse (${host}): ${err?.message || err}`, { url });
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 
@@ -258,8 +266,17 @@ export async function fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId,
     secretKey,
     path: `/api/public/media/${encodeURIComponent(mediaId)}`,
     timeoutMs: 12000,
+    networkRetries: 0,
     fetchImpl,
   });
+}
+
+function isRetryableMediaError(err) {
+  const status = Number(err?.status || 0);
+  if (status === 401 || status === 403 || status === 404 || status === 400) return false;
+  if (status === 429 || status >= 500) return true;
+  // Network/proxy/timeout errors have status === 0
+  return status === 0;
 }
 
 export async function resolveMediaBatch({
@@ -267,7 +284,9 @@ export async function resolveMediaBatch({
   publicKey,
   secretKey,
   mediaIds,
-  concurrency = 6,
+  concurrency = 4,
+  maxRetries = 2,
+  retryDelaysMs = [350, 900],
   fetchImpl,
 }) {
   const unique = Array.from(new Set((mediaIds || []).filter(Boolean)));
@@ -278,24 +297,37 @@ export async function resolveMediaBatch({
   async function worker() {
     while (index < unique.length) {
       const mediaId = unique[index++];
-      try {
-        const detail = await fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId, fetchImpl });
-        results[mediaId] = {
-          mediaId,
-          url: detail?.url || '',
-          contentType: detail?.contentType || 'image/jpeg',
-          contentLength: detail?.contentLength || 0,
-          uploadedAt: detail?.uploadedAt || null,
-          error: null,
-        };
-      } catch (err) {
+      let lastErr = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const detail = await fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId, fetchImpl });
+          results[mediaId] = {
+            mediaId,
+            url: detail?.url || '',
+            contentType: detail?.contentType || 'image/jpeg',
+            contentLength: detail?.contentLength || 0,
+            uploadedAt: detail?.uploadedAt || null,
+            error: null,
+          };
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt >= maxRetries || !isRetryableMediaError(err)) break;
+          const delay = Number(retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 400);
+          if (delay > 0) {
+            await new Promise((r) => setTimeout(r, delay));
+          }
+        }
+      }
+      if (lastErr) {
         results[mediaId] = {
           mediaId,
           url: '',
           contentType: '',
           contentLength: 0,
           uploadedAt: null,
-          error: err?.message || '媒体加载失败',
+          error: lastErr?.message || '媒体加载失败',
         };
       }
     }

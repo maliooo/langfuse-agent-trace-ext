@@ -210,21 +210,7 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
   const name = String(toolObs.name || 'tool');
   const meta = normalizeMetadata(toolObs.metadata);
 
-  let args = matchedCallArgs && typeof matchedCallArgs === 'object' && Object.keys(matchedCallArgs).length > 0
-    ? matchedCallArgs
-    : null;
-  if (!args) {
-    const parsedIn = parseAndUnwrap(toolObs.input);
-    if (parsedIn && typeof parsedIn === 'object') {
-      args = parsedIn;
-    } else if (typeof toolObs.input === 'string') {
-      args = parsePythonDictFallback(toolObs.input) || { raw: toolObs.input };
-    } else {
-      args = {};
-    }
-  }
-
-  // Unwrap LangChain.js ToolMessage envelopes seamlessly
+  // Unwrap LangChain.js ToolMessage envelopes first so we can read exact tool_call_id
   const unwrappedOut = parseAndUnwrap(toolObs.output);
   let toolCallId = meta.tool_call_id || null;
   let outputStatus = null;
@@ -238,10 +224,36 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     outputText = unwrappedOut;
   }
 
-  // Collect media from BOTH toolObs.output AND parent CHAIN/SPAN:tools.output
+  // Parse this observation's own authoritative `toolObs.input`
+  let ownArgs = null;
+  const parsedIn = parseAndUnwrap(toolObs.input);
+  if (parsedIn && typeof parsedIn === 'object' && !Array.isArray(parsedIn) && Object.keys(parsedIn).length > 0) {
+    ownArgs = parsedIn;
+  } else if (typeof toolObs.input === 'string' && toolObs.input.trim()) {
+    const py = parsePythonDictFallback(toolObs.input);
+    if (py && Object.keys(py).length > 0) ownArgs = py;
+  }
+
+  // Arg precedence:
+  // 1. Exact tool_call_id match from parent LLM tool_calls (`options.exactCallArgs`)
+  // 2. This observation's own authoritative `toolObs.input` (critical for parallel same-name tools!)
+  // 3. Fallback heuristic `matchedCallArgs` (only when own input is absent/unparseable)
+  const exactCallArgs = options?.exactCallArgs && typeof options.exactCallArgs === 'object' && Object.keys(options.exactCallArgs).length > 0
+    ? options.exactCallArgs
+    : null;
+  const fallbackCallArgs = matchedCallArgs && typeof matchedCallArgs === 'object' && Object.keys(matchedCallArgs).length > 0
+    ? matchedCallArgs
+    : null;
+  const args = exactCallArgs || ownArgs || fallbackCallArgs || (typeof toolObs.input === 'string' && toolObs.input.trim() ? { raw: toolObs.input } : {});
+
+  // Collect media from toolObs.output; only pull from parent CHAIN/SPAN:tools when the tool itself
+  // had no media (e.g. Python VisualEvidence injecting image after binary preview error), avoiding
+  // duplicate PNG+JPEG copies in JS SDK where SPAN:tools wraps a resized copy of the same image.
   const mediaFromTool = extractMediaTokens(toolObs.output);
+  const artifactFromTool = extractArtifactImages(unwrappedOut, { toolCallId, toolName: name, extraPrefixes });
   let mediaFromChain = [];
-  if (parentChainObs) {
+  let artifactFromChain = [];
+  if (parentChainObs && mediaFromTool.length === 0 && artifactFromTool.length === 0) {
     const chainParsed = parseAndUnwrap(parentChainObs.output);
     if (toolCallId && Array.isArray(chainParsed?.messages)) {
       const matchedMsgs = chainParsed.messages.filter((m) => m && m.tool_call_id === toolCallId);
@@ -249,11 +261,8 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     } else {
       mediaFromChain = extractMediaTokens(parentChainObs.output);
     }
+    artifactFromChain = extractArtifactImages(parentChainObs.output, { toolCallId, toolName: name, extraPrefixes });
   }
-  const artifactFromTool = extractArtifactImages(unwrappedOut, { toolCallId, toolName: name, extraPrefixes });
-  const artifactFromChain = parentChainObs
-    ? extractArtifactImages(parentChainObs.output, { toolCallId, toolName: name, extraPrefixes })
-    : [];
 
   const mediaMap = new Map();
   for (const m of [...mediaFromTool, ...mediaFromChain, ...artifactFromTool, ...artifactFromChain]) {
@@ -786,17 +795,23 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
   function handleTool(toolObs, parentChain) {
     signalCount++;
     const toolMeta = normalizeMetadata(toolObs.metadata);
-    const metaCallId = toolMeta.tool_call_id || null;
-    const matchedArgs =
-      (metaCallId && currentStep?._callArgsById?.get(metaCallId)) ||
-      currentStep?.generation?.toolCalls?.find(
-        (tc) =>
-          tc.name === toolObs.name &&
-          !currentStep.tools.some((done) => done.toolCallId && done.toolCallId === tc.id),
-      )?.args ||
-      null;
+    let exactCallId = toolMeta.tool_call_id || null;
+    if (!exactCallId && toolObs.output) {
+      const unwrappedForId = parseAndUnwrap(toolObs.output);
+      if (unwrappedForId && typeof unwrappedForId === 'object' && unwrappedForId.tool_call_id) {
+        exactCallId = unwrappedForId.tool_call_id;
+      }
+    }
+    const exactCallArgs = (exactCallId && currentStep?._callArgsById?.get(exactCallId)) || null;
+    const fallbackArgs = !exactCallArgs
+      ? currentStep?.generation?.toolCalls?.find(
+          (tc) =>
+            tc.name === toolObs.name &&
+            !currentStep.tools.some((done) => done.toolCallId && done.toolCallId === tc.id),
+        )?.args || null
+      : null;
 
-    const tool = parseToolObservation(toolObs, parentChain, matchedArgs, { extraPrefixes });
+    const tool = parseToolObservation(toolObs, parentChain, fallbackArgs, { extraPrefixes, exactCallArgs });
     toolLatency += tool.latency;
     if (tool.name === 'execute' || tool.semanticKind === 'image_gen' || tool.semanticKind === 'mcp') {
       executeLatency += tool.latency;
