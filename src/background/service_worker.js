@@ -21,6 +21,7 @@ import {
   testProjectConnection,
   fetchSessionRootTraces,
   fetchTraceObservations,
+  fetchObservationById,
   fetchRecentRootTraces,
   resolveMediaBatch,
 } from '../core/langfuse_client.js';
@@ -80,8 +81,20 @@ async function pingNativeUpdater() {
 
 const sessionCache = new Map();
 const mediaCache = new Map();
+const rawObsCache = new Map(); // traceId -> { ts, byId } (keeps 64MiB MV3 IPC slim!)
 const SESSION_TTL_MS = 10_000;
 const MEDIA_TTL_MS = 30 * 60_000;
+const RAW_OBS_CACHE_MAX = 15;
+
+function cacheRawObservations(traceId, byId) {
+  if (!traceId || !byId) return;
+  if (rawObsCache.has(traceId)) rawObsCache.delete(traceId);
+  rawObsCache.set(traceId, { ts: Date.now(), byId });
+  while (rawObsCache.size > RAW_OBS_CACHE_MAX) {
+    const oldestKey = rawObsCache.keys().next().value;
+    rawObsCache.delete(oldestKey);
+  }
+}
 
 async function syncSingleDynamicScript(id, matches, js, css) {
   if (!chrome.scripting?.registerContentScripts) return;
@@ -329,6 +342,14 @@ async function loadTrace({ baseUrl, projectId, traceId }) {
     throw new Error(`未在项目 ${project.name} 中找到 Trace (${traceId})`);
   }
 
+  // Keep raw observationsById in Service Worker memory & serve on-demand via GET_OBSERVATION_DETAIL
+  // so huge 50-step / 30K-prompt traces never hit Chrome MV3's 64MiB sendMessage IPC limit!
+  if (conversation.observationsById) {
+    cacheRawObservations(traceId, conversation.observationsById);
+    conversation.observationsById = null;
+    conversation.hasRemoteRawObs = true;
+  }
+
   return {
     baseUrl: effectiveBase,
     project: {
@@ -399,6 +420,38 @@ async function loadSession({ baseUrl, projectId, sessionId, forceRefresh = false
     turns,
     totalTraces: roots.length,
   };
+}
+
+async function getObservationDetail({ baseUrl, projectId, traceId, obsId }) {
+  if (!obsId) throw new Error('缺少 obsId');
+  const cached = traceId ? rawObsCache.get(traceId)?.byId?.[obsId] : null;
+  if (cached) return cached;
+
+  const { env, project } = await resolveProjectCredentials({ projectId, baseUrl });
+  const effectiveBase = normalizeBaseUrl(baseUrl || env.baseUrl);
+  try {
+    const single = await fetchObservationById({
+      baseUrl: effectiveBase,
+      publicKey: project.publicKey,
+      secretKey: project.secretKey,
+      observationId: obsId,
+    });
+    if (single && single.id) return single;
+  } catch {
+    // Fallback: re-fetch trace observations if single-obs endpoint isn't enabled on this Langfuse build
+  }
+  if (!traceId) throw new Error(`未找到 Observation (${obsId})`);
+  const { observations } = await fetchTraceObservations({
+    baseUrl: effectiveBase,
+    publicKey: project.publicKey,
+    secretKey: project.secretKey,
+    traceId,
+  });
+  const byId = Object.fromEntries(observations.map((o) => [o.id, o]));
+  cacheRawObservations(traceId, byId);
+  const found = byId[obsId];
+  if (!found) throw new Error(`未在 Trace 中找到 Observation (${obsId})`);
+  return found;
 }
 
 async function resolveMedia({ baseUrl, projectId, mediaIds }) {
@@ -658,6 +711,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'LOAD_TRACE':
         return await loadTrace(message);
+
+      case 'GET_OBSERVATION_DETAIL':
+        return await getObservationDetail(message);
 
       case 'RESOLVE_MEDIA':
         return await resolveMedia(message);

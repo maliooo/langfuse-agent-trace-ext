@@ -13,14 +13,15 @@ export const imageDrawAndCorePlugin = {
     return true;
   },
 
-  enrich({ name, args, status, media, primaryJson, unwrappedOut, outputText, extraPrefixes }) {
+  enrich({ name, args, status, errorReason, media, primaryJson, unwrappedOut, outputText, extraPrefixes }) {
     // 1. generate_image / generate_image_draw
     if (name === 'generate_image' || name === 'generate_image_draw') {
       const imgName = args?.image_name || args?.name || '';
       const count = media.length;
+      const errClip = status === 'error' && errorReason ? ` · ${String(errorReason).slice(0, 60)}` : '';
       const summary = imgName
-        ? `生成图片 · ${imgName}`
-        : `生成图片${args?.query ? ` · ${String(args.query).slice(0, 48)}` : ''}`;
+        ? `生成图片 · ${imgName}${errClip}`
+        : `生成图片${args?.query ? ` · ${String(args.query).slice(0, 48)}` : ''}${errClip}`;
       const badge = status === 'error'
         ? { text: '❌ 生图失败', tone: 'red' }
         : count > 0
@@ -97,7 +98,7 @@ export const imageDrawAndCorePlugin = {
       };
     }
 
-    // 4. read_image / get_image_by_taskid / read_schema / read_rewrite_doc
+    // 4. read_image / get_file_content / get_image_by_taskid / read_schema / read_rewrite_doc
     if (name === 'read_image') {
       const target = args?.url || args?.image_url || args?.path || '';
       const short = target ? pathBasename(target) : '';
@@ -108,15 +109,34 @@ export const imageDrawAndCorePlugin = {
       };
     }
 
+    if (name === 'get_file_content') {
+      const paths = Array.isArray(args?.file_paths)
+        ? args.file_paths
+        : (args?.file_path || args?.path ? [args.file_path || args.path] : []);
+      const firstName = paths[0] ? pathBasename(String(paths[0])) : '';
+      const more = paths.length > 1 ? ` 等 ${paths.length} 个` : '';
+      return {
+        semanticKind: 'file_read',
+        summary: `读取附件内容${firstName ? ` · ${firstName}${more}` : ''}`,
+        badge: media.length > 0
+          ? { text: `👁 视觉加载 (${media.length}图)`, tone: 'teal' }
+          : { text: `📄 附件读取${paths.length > 1 ? ` (${paths.length})` : ''}`, tone: 'blue' },
+        pathHint: paths[0] ? String(paths[0]) : null,
+      };
+    }
+
     if (name === 'get_image_by_taskid') {
       const taskId = args?.task_id || args?.taskId || parsedOutJson?.task_id || '';
-      const count = media.length;
+      const genCount = media.filter((m) => m.tagKind !== 'input').length;
+      const errClip = status === 'error' && errorReason ? ` · ${String(errorReason).slice(0, 60)}` : '';
       return {
         semanticKind: 'image_gen',
-        summary: `查询生图结果${taskId ? ` #${taskId}` : ''}`,
-        badge: count > 0
-          ? { text: `🖼 生图结果 (${count} 张)`, tone: 'green' }
-          : { text: '🖼 查询生图结果', tone: 'teal' },
+        summary: `查询生图结果${taskId ? ` #${taskId}` : ''}${errClip}`,
+        badge: status === 'error'
+          ? { text: '❌ 生图任务失败', tone: 'red' }
+          : genCount > 0
+            ? { text: `🖼 生图结果 (${genCount} 张)`, tone: 'green' }
+            : { text: '🖼 查询生图结果', tone: 'teal' },
       };
     }
 

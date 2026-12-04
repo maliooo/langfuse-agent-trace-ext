@@ -1477,3 +1477,176 @@ test('Opening input images cross-link to read_file media (uploadedImages + <file
   assert.equal(deskConv.opening.media.length, 1);
   assert.equal(deskConv.opening.media[0].mediaId, 'media-desk-456');
 });
+
+test('Recursive Python literal parser, ask_user resume {question,selected,text}, and Anthropic image.source.url in get_file_content', () => {
+  const pyParsed = parsePythonDictFallback(
+    "{'questions': [{'question': '风格方向？', 'options': ['现代简约', '法式复古'], 'multi': False}], 'file_paths': ['https://cdn.example.com/chart_1.jpg'], 'limit': None}",
+  );
+  assert.ok(Array.isArray(pyParsed.questions));
+  assert.equal(pyParsed.questions[0].question, '风格方向？');
+  assert.deepEqual(pyParsed.questions[0].options, ['现代简约', '法式复古']);
+  assert.equal(pyParsed.questions[0].multi, false);
+  assert.deepEqual(pyParsed.file_paths, ['https://cdn.example.com/chart_1.jpg']);
+  assert.equal(pyParsed.limit, null);
+
+  // Resume with {question, selected, text} must NOT leak raw JSON
+  const resOpen = parseOpeningMessage({
+    graph: null,
+    update: null,
+    resume: [
+      { question: '桌子用途？', selected: ['餐桌 1.6m'], text: null },
+      { question: '材质偏好？', selected: ['原木色'], text: '预算控制' },
+    ],
+  });
+  assert.equal(resOpen.role, 'resume');
+  assert.equal(resOpen.displayText, '桌子用途？：餐桌 1.6m\n材质偏好？：原木色；预算控制');
+  assert.ok(!resOpen.displayText.includes('{"question"'));
+
+  // get_file_content returning Anthropic image block `{type:'image', source:{type:'url', url}}`
+  const conv = parseTraceToConversation([
+    { id: 'r', traceId: 't-anth-1', isRootObservation: true, type: 'CHAIN', name: 'LangGraph', startTime: '2026-12-04T07:00:00Z', input: '查规范图' },
+    {
+      id: 't-ask',
+      parentObservationId: 'r',
+      traceId: 't-anth-1',
+      type: 'TOOL',
+      name: 'ask_user',
+      startTime: '2026-12-04T07:00:01Z',
+      input: "{'questions': [{'question': '风格方向？', 'options': ['现代', '极简']}]}",
+      output: JSON.stringify({ content: '用户已回答' }),
+    },
+    {
+      id: 't-gfc',
+      parentObservationId: 'r',
+      traceId: 't-anth-1',
+      type: 'TOOL',
+      name: 'get_file_content',
+      startTime: '2026-12-04T07:00:02Z',
+      input: "{'file_paths': ['https://cdn.example.com/std_table_p30.jpg', 'https://cdn.example.com/std_table_p31.jpg']}",
+      output: JSON.stringify({
+        content: [
+          { type: 'image', source: { type: 'url', url: 'https://cdn.example.com/std_table_p30.jpg' } },
+          { type: 'image', source: { type: 'url', url: 'https://cdn.example.com/std_table_p31.jpg' } },
+        ],
+      }),
+    },
+  ]);
+
+  const [tAsk, tGfc] = conv.steps[0].tools;
+  assert.equal(tAsk.structuredView?.kind, 'ask_user');
+  assert.equal(tAsk.structuredView.questions.length, 1);
+  assert.equal(tGfc.semanticKind, 'file_read');
+  assert.ok(tGfc.summary.includes('std_table_p30.jpg'));
+  assert.equal(tGfc.media.length, 2);
+  assert.equal(tGfc.badge.text, '👁 视觉加载 (2图)');
+});
+
+test('Soft tool JSON failures, trace-level root/wrapper errors with 0 steps, and CAD/Desktop MCP plugins', () => {
+  // 1. Root ERROR with 0 generations/tools must expose traceError and errorCount = 1
+  const aborted = parseTraceToConversation([
+    {
+      id: 'ab-root',
+      traceId: 't-ab-1',
+      isRootObservation: true,
+      type: 'CHAIN',
+      name: 'LangGraph',
+      level: 'ERROR',
+      statusMessage: 'user_stopped: 用户停止',
+      startTime: '2026-12-04T07:00:00Z',
+      latency: 12.1,
+      input: JSON.stringify({ messages: [{ role: 'user', content: '你好' }] }),
+    },
+    {
+      id: 'ab-m',
+      parentObservationId: 'ab-root',
+      traceId: 't-ab-1',
+      type: 'CHAIN',
+      name: 'model',
+      level: 'ERROR',
+      statusMessage: 'user_stopped: 用户停止',
+      startTime: '2026-12-04T07:00:01Z',
+    },
+  ]);
+  assert.equal(aborted.steps.length, 0);
+  assert.ok(aborted.traceError);
+  assert.equal(aborted.traceError.statusMessage, 'user_stopped: 用户停止');
+  assert.equal(aborted.metrics.errorCount, 1);
+
+  // 2. Soft JSON business errors + CAD / Computer-Use / SketchUp MCP enrichment
+  const conv = parseTraceToConversation([
+    { id: 'r2', traceId: 't-soft-1', isRootObservation: true, type: 'SPAN', name: 'LangGraph', startTime: '2026-12-04T07:00:00Z', input: 'test' },
+    {
+      id: 't-gen-fail',
+      parentObservationId: 'r2',
+      traceId: 't-soft-1',
+      type: 'TOOL',
+      name: 'generate_image',
+      startTime: '2026-12-04T07:00:01Z',
+      input: JSON.stringify({ image_name: '夜景图' }),
+      output: JSON.stringify({
+        status: 'success',
+        content: JSON.stringify({
+          success: false,
+          count: 0,
+          images: [],
+          reason: "接口异常：{'error': {'errorMsg': '描述中包含敏感词'}}",
+        }),
+      }),
+    },
+    {
+      id: 't-task-fail',
+      parentObservationId: 'r2',
+      traceId: 't-soft-1',
+      type: 'TOOL',
+      name: 'get_image_by_taskid',
+      startTime: '2026-12-04T07:00:02Z',
+      input: JSON.stringify({ task_id: '8334899' }),
+      output: JSON.stringify({
+        status: 'success',
+        content: JSON.stringify({
+          kind: 'draw_generation_result',
+          task_id: '8334899',
+          status: 'query_error',
+          error_kind: 'generation_failed',
+          error: '绘图端已返回任务失败',
+          actual_params: { params: { baseImageUrl: 'https://cdn.example.com/base_plan.png' } },
+          result: [],
+        }),
+      }),
+    },
+    {
+      id: 't-cad',
+      parentObservationId: 'r2',
+      traceId: 't-soft-1',
+      type: 'TOOL',
+      name: 'demo-cad__cad_edit_entities',
+      startTime: '2026-12-04T07:00:03Z',
+      input: JSON.stringify({}),
+      output: JSON.stringify({ content: 'ok' }),
+    },
+    {
+      id: 't-su',
+      parentObservationId: 'r2',
+      traceId: 't-soft-1',
+      type: 'TOOL',
+      name: 'sketchup__eval_ruby',
+      startTime: '2026-12-04T07:00:04Z',
+      input: JSON.stringify({ code: 'Sketchup.active_model.entities.count' }),
+      output: JSON.stringify({ content: '42' }),
+    },
+  ]);
+
+  const [tGen, tTask, tCad, tSu] = conv.steps[0].tools;
+  assert.equal(tGen.status, 'error');
+  assert.equal(tGen.errorReason, '描述中包含敏感词');
+  assert.equal(tGen.badge.text, '❌ 生图失败');
+  assert.equal(tTask.status, 'error');
+  assert.equal(tTask.badge.text, '❌ 生图任务失败');
+  assert.equal(tTask.media.length, 1);
+  assert.equal(tTask.media[0].tag, '底图参考');
+  assert.equal(tCad.mcpServer, 'CAD');
+  assert.equal(tCad.summary, '编辑 CAD 图元');
+  assert.equal(tSu.codePreview?.lang, 'ruby');
+  assert.equal(tSu.codePreview?.label, 'Ruby 脚本');
+  assert.equal(conv.metrics.errorCount, 2);
+});

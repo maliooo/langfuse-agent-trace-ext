@@ -163,7 +163,7 @@ export async function fetchTraceObservations({
   publicKey,
   secretKey,
   traceId,
-  maxPages = 12,
+  maxPages = 20,
   fetchImpl,
 }) {
   const byId = new Map();
@@ -172,7 +172,7 @@ export async function fetchTraceObservations({
   for (let page = 0; page < maxPages; page++) {
     const params = new URLSearchParams({
       traceId,
-      limit: '200',
+      limit: '100',
       fields: 'core,basic,time,io,metadata,model,usage,metrics',
     });
     if (cursor) params.set('cursor', cursor);
@@ -182,6 +182,7 @@ export async function fetchTraceObservations({
       publicKey,
       secretKey,
       path: `/api/public/v2/observations?${params.toString()}`,
+      timeoutMs: 45000,
       fetchImpl,
     });
 
@@ -202,6 +203,21 @@ export async function fetchTraceObservations({
     observations: all,
     truncated: Boolean(cursor),
   };
+}
+
+/**
+ * Fetch a single observation by ID (used for on-demand JSON / Context inspection
+ * when Service Worker LRU cache was evicted after idle).
+ */
+export async function fetchObservationById({ baseUrl, publicKey, secretKey, observationId, fetchImpl }) {
+  return langfuseFetchJson({
+    baseUrl,
+    publicKey,
+    secretKey,
+    path: `/api/public/observations/${encodeURIComponent(observationId)}`,
+    timeoutMs: 20000,
+    fetchImpl,
+  });
 }
 
 /**

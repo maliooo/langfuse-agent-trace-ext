@@ -80,10 +80,23 @@ function summarizeResumePayload(resumeVal) {
     const lines = resumeVal.map((item, idx) => {
       if (typeof item === 'string') return `${idx + 1}. ${item}`;
       if (item && typeof item === 'object') {
-        const q = item.question || item.id || `问题 ${idx + 1}`;
-        const a = Array.isArray(item.answers)
-          ? item.answers.join('、')
-          : (item.answer ?? item.value ?? item.decision ?? JSON.stringify(item));
+        const q = item.question || item.title || item.id || `问题 ${idx + 1}`;
+        const parts = [];
+        if (Array.isArray(item.selected) && item.selected.length > 0) {
+          parts.push(item.selected.map((x) => String(x)).filter(Boolean).join('、'));
+        } else if (typeof item.selected === 'string' && item.selected.trim()) {
+          parts.push(item.selected.trim());
+        }
+        if (Array.isArray(item.answers) && item.answers.length > 0) {
+          parts.push(item.answers.map((x) => String(x)).filter(Boolean).join('、'));
+        } else if (item.answer != null && String(item.answer).trim()) {
+          parts.push(String(item.answer).trim());
+        }
+        const freeText = item.text ?? item.customText ?? item.value ?? item.decision;
+        if (freeText != null && String(freeText).trim()) {
+          parts.push(String(freeText).trim());
+        }
+        const a = parts.length > 0 ? parts.join('；') : '（未作答）';
         return `${q}：${a}`;
       }
       return `${idx + 1}. ${String(item)}`;
@@ -95,12 +108,17 @@ function summarizeResumePayload(resumeVal) {
       return resumeVal.decisions
         .map((d) => {
           const t = d?.type || d?.decision || JSON.stringify(d);
-          if (t === 'approve') return '✅ 用户已批准执行';
-          if (t === 'reject') return `❌ 用户拒绝执行${d?.message ? `：${d.message}` : ''}`;
-          if (t === 'edit') return '✏️ 用户修改参数后放行';
+          const actionName = d?.edited_action?.name || d?.action?.name || d?.toolName || '';
+          const suffix = actionName ? ` · ${actionName}` : '';
+          if (t === 'approve') return `✅ 用户已批准执行${suffix}`;
+          if (t === 'reject') return `❌ 用户拒绝执行${suffix}${d?.message ? `：${d.message}` : ''}`;
+          if (t === 'edit') return `✏️ 用户修改参数后放行${suffix}`;
           return String(t);
         })
         .join('\n');
+    }
+    if (Array.isArray(resumeVal.answers)) {
+      return summarizeResumePayload(resumeVal.answers);
     }
     return JSON.stringify(resumeVal, null, 2);
   }

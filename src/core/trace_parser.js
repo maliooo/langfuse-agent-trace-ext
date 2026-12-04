@@ -275,13 +275,15 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     }
   }
 
-  // Determine status
+  // Determine status (including structured JSON soft business failures)
   let status = 'ok';
+  let errorReason = '';
   const binaryPreviewErr = /Binary file exceeds maximum preview size/i.test(outputText);
   if (media.length > 0 && binaryPreviewErr) {
     status = 'visual_loaded';
   } else if (outputStatus === 'error' || toolObs.level === 'ERROR') {
     status = 'error';
+    if (toolObs.statusMessage) errorReason = String(toolObs.statusMessage);
   }
 
   // Parse structured JSON lines inside outputText (common in execute stdout)
@@ -299,10 +301,29 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     }
   }
   const primaryJson = jsonLines.length > 0 ? jsonLines[jsonLines.length - 1] : null;
-  if (primaryJson && primaryJson.ok === false) {
-    status = 'error';
-  } else if (primaryJson && primaryJson.status === 'running') {
-    status = 'running';
+  const contentJson = primaryJson || safeJsonParse(unwrappedOut?.content ?? outputText);
+  const softObj = contentJson && typeof contentJson === 'object' && !Array.isArray(contentJson)
+    ? (contentJson.type === 'text' && typeof contentJson.text === 'string' ? safeJsonParse(contentJson.text) : contentJson)
+    : null;
+
+  if (softObj && typeof softObj === 'object' && !Array.isArray(softObj)) {
+    const softStatus = String(softObj.status || '').toLowerCase();
+    const isSoftFail =
+      softObj.ok === false ||
+      softObj.success === false ||
+      Boolean(softObj.error_kind) ||
+      softStatus === 'error' ||
+      softStatus === 'failed' ||
+      softStatus === 'query_error' ||
+      softStatus === 'timeout';
+    if (isSoftFail && status !== 'visual_loaded') {
+      status = 'error';
+      const rawReason = String(softObj.reason || softObj.error || softObj.message || softObj.error_kind || '').trim();
+      const nestedErrMsg = rawReason.match(/['"]errorMsg['"]\s*:\s*['"]([^'"]+)['"]/i)?.[1];
+      errorReason = nestedErrMsg || rawReason || errorReason;
+    } else if (softStatus === 'running' && status === 'ok') {
+      status = 'running';
+    }
   }
 
   // Enrich via feature plugin registry (MCP, deliver v2, write_todos, generate_image, fill_draft, core FS/shell)
@@ -310,6 +331,7 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     name,
     args,
     status,
+    errorReason,
     media,
     primaryJson,
     unwrappedOut,
@@ -333,6 +355,7 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     endTime: toolObs.endTime,
     latency: Number(toolObs.latency || 0),
     status,
+    errorReason: errorReason || '',
     pluginId: enriched.pluginId || 'generic',
     semanticKind: enriched.semanticKind || 'generic',
     summary: enriched.summary || name,
@@ -354,7 +377,6 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     media,
     pathHint: enriched.pathHint || args.file_path || args.path || primaryJson?.output || primaryJson?.out || null,
     subagentConversation: null,
-    rawObs: toolObs,
   };
 }
 
@@ -748,11 +770,9 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
         text: out.text,
         toolCalls: out.toolCalls,
         totalInputMessages: conversationMessages.length,
-        newMessages,
         newMedia,
         level: genObs.level,
         statusMessage: genObs.statusMessage || '',
-        rawObs: genObs,
       },
       _callArgsById: callArgsById,
       tools: [],
@@ -927,6 +947,40 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
   for (const s of steps) delete s._callArgsById;
   linkOpeningInputMedia(opening, allMedia, extraPrefixes);
 
+  // Detect trace-level / root / wrapper errors (e.g. user_stopped, upstream crash before Step 1)
+  let traceError = null;
+  if (scopeRoot.level === 'ERROR' || scopeRoot.statusMessage) {
+    traceError = {
+      level: scopeRoot.level || 'ERROR',
+      statusMessage: String(scopeRoot.statusMessage || 'Trace 执行异常终止'),
+      obsId: scopeRoot.id,
+      obsName: scopeRoot.name || 'LangGraph',
+      obsType: scopeRoot.type || 'SPAN',
+    };
+  } else {
+    const stackErr = [...directChildren];
+    while (stackErr.length > 0 && !traceError) {
+      const cur = stackErr.shift();
+      if (!cur) continue;
+      if (cur.type !== 'GENERATION' && cur.type !== 'TOOL' && cur.level === 'ERROR') {
+        traceError = {
+          level: 'ERROR',
+          statusMessage: String(cur.statusMessage || `${cur.name || cur.type} 执行报错`),
+          obsId: cur.id,
+          obsName: cur.name || cur.type,
+          obsType: cur.type || 'SPAN',
+        };
+        break;
+      }
+      if (cur.type !== 'TOOL') {
+        stackErr.push(...(childrenByParent.get(cur.id) || []));
+      }
+    }
+  }
+  if (traceError && errorCount === 0) {
+    errorCount = 1;
+  }
+
   // Determine final answer text
   let finalAnswer = '';
   const lastStep = steps[steps.length - 1];
@@ -970,6 +1024,7 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     steps,
     finalAnswer,
     verdict,
+    traceError,
     allMedia,
     metrics: {
       totalLatency,

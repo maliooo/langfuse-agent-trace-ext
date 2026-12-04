@@ -14,6 +14,7 @@ import { exportConversationToMarkdown, exportConversationToHtml } from '../core/
 import {
   calculateGenerationCost,
   calculateConversationsCost,
+  isPricingPopulated,
   formatCost,
   formatPoints,
   formatCostByMode,
@@ -310,10 +311,11 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
       }
 
       if (!state.combineSessionMode && !state.selectedTraceId && state.turns.length > 0) {
-        // Default to latest turn; if latest turn has multiple traces (e.g. Pass 1 + Verifier + Retry), show combined turn!
+        // Default to latest turn; auto-combine turns with 2..8 traces (e.g. Pass 1 + Verifier + Retry),
+        // while keeping huge 20+ resume-approval turns instant to open with an explicit "串联 N 条" button.
         const latest = state.turns[state.turns.length - 1];
         state.selectedTurnId = latest.turnId;
-        state.combineTurnMode = latest.traces.length > 1;
+        state.combineTurnMode = latest.traces.length > 1 && latest.traces.length <= 8;
         state.selectedTraceId = latest.traces[latest.traces.length - 1].traceId;
       }
     }
@@ -712,6 +714,11 @@ function renderHeaderAndMetrics() {
           <button type="button" class="cost-mode-btn${cMode === 'cny' ? ' active' : ''}" data-cost-mode="cny" title="按人民币上游成本显示">¥</button>
         </span>
       </span>`;
+  } else if (isPricingPopulated(state.pricing)) {
+    const zeroTip = tok.total === 0
+      ? '本条 Trace 未产生 LLM Token 消耗（0 费用）'
+      : '未能匹配模型单价，点击查看计费明细';
+    costChipHtml = `<button type="button" class="metric-chip cost-muted" id="btn-cost-breakdown" title="${escapeHtml(zeroTip)}">💰 费用 <strong>0 ${escapeHtml(ptsLbl)}</strong>${tok.total === 0 ? ' · 无 Token' : ''}</button>`;
   } else {
     costChipHtml = `<button type="button" class="metric-chip cost-muted" id="btn-cost-breakdown" title="点击导入 pricing.local.json 即可实时核算点数 / 美元 / 人民币费用">💰 费用 <strong>未配置单价</strong></button>`;
   }
@@ -998,12 +1005,17 @@ function renderToolCard(tool, conv, stepKey) {
       </div>`;
   }
 
-  // Structured primary JSON error highlight
+  // Structured soft/hard tool error highlight
   if (tool.primaryJson && tool.primaryJson.ok === false) {
     bodyHtml += `
-      <div style="padding:8px 10px;border-radius:7px;background:var(--red-soft);color:var(--red);font-size:12px">
+      <div class="tool-err-banner">
         <strong>报错摘要：</strong>${escapeHtml(tool.primaryJson.error || JSON.stringify(tool.primaryJson))}
         ${tool.primaryJson.hint ? `<div style="margin-top:4px;opacity:0.9">💡 ${escapeHtml(tool.primaryJson.hint)}</div>` : ''}
+      </div>`;
+  } else if (tool.status === 'error' && tool.errorReason) {
+    bodyHtml += `
+      <div class="tool-err-banner">
+        <strong>报错摘要：</strong>${escapeHtml(tool.errorReason)}
       </div>`;
   }
 
@@ -1121,13 +1133,13 @@ function renderStepCard(step, conv, prefix = '') {
 
   let body = '';
 
-  // Newly injected visual media in GENERATION input (collapse if >3 historical images in Step 1)
+  // Newly injected visual media in GENERATION input (collapse when >4 images or >3 historical images on first LLM step, incl. Step 2 after resumed tool)
   if (g?.newMedia?.length) {
-    if (step.stepIndex === 1 && g.newMedia.length > 3) {
+    if (g.newMedia.length > 4 || (step.stepIndex <= 2 && g.newMedia.length > 3)) {
       body += `
         <details style="border:1px solid var(--border);border-radius:9px;padding:7px 11px;background:var(--surface-2)">
           <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--teal)">
-            📚 多轮上下文历史图片 (${g.newMedia.length} 张，点击展开预览 · 也可在「图片对比」标签查看)
+            📚 多轮上下文历史 / 批量视觉图片 (${g.newMedia.length} 张，点击展开预览 · 也可在「图片对比」标签查看)
           </summary>
           <div style="margin-top:8px">${renderMediaStrip(g.newMedia)}</div>
         </details>`;
@@ -1203,7 +1215,7 @@ function renderStepCard(step, conv, prefix = '') {
           ${g ? `<a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, g.id))}" target="_blank" rel="noopener">↗ 原 Span</a>` : ''}
         </div>
       </div>
-      <div class="step-body">${body || '<div style="color:var(--muted);font-size:12px">(空输出)</div>'}</div>
+      <div class="step-body">${body || `<div style="color:var(--muted);font-size:12px">(模型返回空内容${g?.usage?.output ? ` · output ${g.usage.output} tokens` : ''})</div>`}</div>
     </article>`;
 }
 
@@ -1318,13 +1330,24 @@ function renderSingleConversation(conv, idx, total) {
     )
     .join('');
 
+  const rawDisp = op.displayText || '';
+  const lineCount = rawDisp.split(/\r?\n/).length;
+  const shouldClampUserText = rawDisp.length > 900 || lineCount > 16;
+  const userTextId = `user-txt-${escapeHtml(conv.traceId || idx)}`;
+  const userTextHtml = shouldClampUserText
+    ? `<div class="user-text-wrap">
+        <div id="${userTextId}" class="user-text is-clamped">${escapeHtml(rawDisp)}</div>
+        <button type="button" class="user-text-toggle" data-expand-user-text="${userTextId}" data-char-count="${rawDisp.length}">展开全部用户输入 (${formatNumber(rawDisp.length)} 字符)</button>
+      </div>`
+    : `<div class="user-text">${escapeHtml(rawDisp)}</div>`;
+
   parts.push(`
     <section class="user-card ${cardCls}">
       <div class="card-kicker">
         <span>${kickerTitle}</span>
         <span style="font-family:ui-monospace,monospace;font-weight:400">${conv.turnId ? escapeHtml(conv.turnId) : escapeHtml(conv.traceId.slice(0, 14))}</span>
       </div>
-      <div class="user-text">${escapeHtml(op.displayText)}</div>
+      ${userTextHtml}
       ${extraPills}
       ${openingMediaList.length ? renderMediaStrip(openingMediaList) : ''}
       ${ctxBlocksHtml}
@@ -1337,6 +1360,28 @@ function renderSingleConversation(conv, idx, total) {
     parts.push(`<div class="state-box" style="margin:20px auto">当前筛选条件下没有匹配的步骤</div>`);
   } else {
     parts.push(...renderedSteps);
+  }
+
+  // Trace-level / root / wrapper error banner (e.g. user_stopped or crash before Step 1)
+  if (conv.traceError) {
+    const te = conv.traceError;
+    const alreadyShownInGen = conv.steps.some(
+      (s) => s.generation?.level === 'ERROR' && s.generation?.statusMessage && te.statusMessage && s.generation.statusMessage.slice(0, 60) === te.statusMessage.slice(0, 60),
+    );
+    if (!alreadyShownInGen || conv.steps.length === 0) {
+      const isUserStop = /user_stopped|用户停止|AbortError/i.test(te.statusMessage || '');
+      parts.push(`
+        <section class="trace-error-card${isUserStop ? ' is-stopped' : ''}">
+          <div class="trace-error-head">
+            <span>${isUserStop ? '⏹ Trace 已主动停止' : '❌ Trace 执行异常中断'} <span class="pill ${isUserStop ? 'pill-amber' : 'pill-red'}">${escapeHtml(te.obsType)} · ${escapeHtml(te.obsName)}</span></span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button type="button" class="mini-link" data-inspect-obs="${escapeHtml(te.obsId)}" data-trace-id="${escapeHtml(conv.traceId)}">JSON</button>
+              <a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, te.obsId))}" target="_blank" rel="noopener">↗ 原 Span</a>
+            </div>
+          </div>
+          <div class="trace-error-msg">${escapeHtml(te.statusMessage || '未知错误')}</div>
+        </section>`);
+    }
   }
 
   // Verifier Verdict + Stage 1 / Stage 2 visual scoring card at the end of the trace
@@ -2198,6 +2243,19 @@ function openLightbox(url, caption, { group = 'all', pos = -1 } = {}) {
   document.getElementById('lightbox').hidden = false;
 }
 
+async function fetchObservationDetailForInspector(traceId, obsId) {
+  const conv = state.loadedTraces.get(traceId)?.conversation;
+  const local = conv?.observationsById?.[obsId];
+  if (local) return local;
+  return await sendMsg({
+    type: 'GET_OBSERVATION_DETAIL',
+    baseUrl: state.baseUrl,
+    projectId: state.projectId,
+    traceId,
+    obsId,
+  });
+}
+
 function bindStageEvents() {
   const stage = document.getElementById('stage');
 
@@ -2210,6 +2268,17 @@ function bindStageEvents() {
         const isDefect = tr.dataset.defect === '1';
         tr.classList.toggle('v-row-hidden', chk.checked && !isDefect);
       });
+    });
+  });
+
+  // Toggle long user prompt clamp
+  stage.querySelectorAll('[data-expand-user-text]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = document.getElementById(btn.dataset.expandUserText);
+      if (!target) return;
+      const expandedNow = !target.classList.toggle('is-clamped');
+      const cnt = Number(btn.dataset.charCount || 0);
+      btn.textContent = expandedNow ? '收起用户输入' : `展开全部用户输入 (${formatNumber(cnt)} 字符)`;
     });
   });
 
@@ -2247,13 +2316,18 @@ function bindStageEvents() {
 
   // Raw observation JSON inspector
   stage.querySelectorAll('[data-inspect-obs]').forEach((el) => {
-    el.addEventListener('click', (e) => {
+    el.addEventListener('click', async (e) => {
       if (e.target.closest('a')) return;
       e.stopPropagation();
       const traceId = el.dataset.traceId;
       const obsId = el.dataset.inspectObs;
-      const conv = state.loadedTraces.get(traceId)?.conversation;
-      const obs = conv?.observationsById?.[obsId];
+      let obs;
+      try {
+        obs = await fetchObservationDetailForInspector(traceId, obsId);
+      } catch (err) {
+        showToast(`加载原始 Span 失败：${err.message}`);
+        return;
+      }
       if (!obs) return;
       const pretty = JSON.stringify(obs, null, 2);
       openInspector(
@@ -2267,10 +2341,17 @@ function bindStageEvents() {
 
   // Full LLM Context Inspector (System + Messages + Tool Schemas)
   stage.querySelectorAll('[data-inspect-context]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
+    btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const conv = state.loadedTraces.get(btn.dataset.traceId)?.conversation;
-      const obs = conv?.observationsById?.[btn.dataset.inspectContext];
+      const traceId = btn.dataset.traceId;
+      const obsId = btn.dataset.inspectContext;
+      let obs;
+      try {
+        obs = await fetchObservationDetailForInspector(traceId, obsId);
+      } catch (err) {
+        showToast(`加载完整上下文失败：${err.message}`);
+        return;
+      }
       if (!obs) return;
       const { systemMessages, conversationMessages, toolSchemas } = splitGenerationInput(obs.input);
       const rawStr = JSON.stringify({ systemMessages, conversationMessages, toolSchemas, output: obs.output }, null, 2);

@@ -32,7 +32,35 @@ const ACTION_LABELS = {
   manage_files: '管理 CAD 文件',
   manage_entities: '操作 CAD 图元',
   draw_entities: '绘制 CAD 图元',
+  cad_status: '检查 CAD 状态',
+  cad_open_dxf: '打开 DXF 图纸',
+  cad_inspect: '检查 CAD 图纸',
+  cad_draw_entities: '绘制 CAD 图元',
+  cad_edit_entities: '编辑 CAD 图元',
+  cad_define_block: '定义 CAD 图块',
+  cad_draw_dimension_chains: '绘制尺寸标注链',
+  cad_purge_unused_layers: '清理冗余图层',
+  cad_audit_delivery: '核验 CAD 交付',
+  cad_save_delivery: '保存 CAD 交付文件',
+  get_window_state: '获取窗口状态',
+  list_windows: '列出桌面窗口',
+  launch_app: '启动本地应用',
+  zoom: '局部放大截屏',
+  screenshot: '截取桌面画面',
+  lookup_layout_knowledge: '检索户型知识库',
 };
+
+function resolveServerMeta(serverRaw) {
+  const key = String(serverRaw || '').toLowerCase();
+  if (SERVER_META[key]) return SERVER_META[key];
+  if (/(?:^|[-_])cad$/i.test(key)) return { label: 'CAD', tone: 'blue' };
+  if (/computer[-_]?use/i.test(key)) return { label: '桌面操控', tone: 'amber' };
+  if (/floor[-_]?library|layout[-_]?library/i.test(key)) return { label: '户型知识库', tone: 'teal' };
+  if (/blender/i.test(key)) return { label: 'Blender', tone: 'indigo' };
+  if (/sketchup/i.test(key)) return { label: 'SketchUp', tone: 'blue' };
+  if (/3dsmax|maxscript/i.test(key)) return { label: '3ds Max', tone: 'teal' };
+  return { label: serverRaw, tone: 'indigo' };
+}
 
 export function splitMcpToolName(name) {
   const s = String(name || '');
@@ -43,8 +71,10 @@ export function splitMcpToolName(name) {
 
 function pickCodePreview(args, server) {
   if (!args || typeof args !== 'object') return null;
+  const codeLang = server === 'blender' ? 'python' : server === 'sketchup' ? 'ruby' : server === '3dsmax' ? 'maxscript' : 'code';
+  const codeLabel = server === 'sketchup' ? 'Ruby 脚本' : server === '3dsmax' ? 'MaxScript' : '代码脚本';
   const candidates = [
-    { key: 'code', lang: server === 'blender' ? 'python' : 'code', label: '代码脚本' },
+    { key: 'code', lang: codeLang, label: codeLabel },
     { key: 'script', lang: 'code', label: '执行脚本' },
     { key: 'ruby_code', lang: 'ruby', label: 'Ruby 脚本' },
     { key: 'ruby', lang: 'ruby', label: 'Ruby 脚本' },
@@ -94,7 +124,7 @@ export const mcpToolsPlugin = {
     const mcp = splitMcpToolName(name);
     if (!mcp) return null;
     const serverKey = mcp.server.toLowerCase();
-    const srv = SERVER_META[serverKey] || { label: mcp.server, tone: 'indigo' };
+    const srv = resolveServerMeta(mcp.server);
     const actionLabel = ACTION_LABELS[mcp.action] || mcp.action;
 
     let targetHint = '';

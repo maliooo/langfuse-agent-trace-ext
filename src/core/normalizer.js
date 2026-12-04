@@ -16,7 +16,7 @@ const DEFAULT_NOISE_NAME_PATTERNS = [
   /^RunnableLambda$/i,
 ];
 
-const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)(?:[?#].*)?$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|jfif)(?:[?#].*)?$/i;
 
 export function safeJsonParse(value) {
   if (value == null) return null;
@@ -135,13 +135,147 @@ export function parseAndUnwrap(value) {
 }
 
 /**
+ * Recursive-descent parser for Python literal expressions emitted by LangChain
+ * `on_tool_start` (`repr(dict)` with single quotes, nested lists/dicts, True/False/None).
+ */
+function parsePythonLiteral(src) {
+  let i = 0;
+  const len = src.length;
+  const skipWs = () => { while (i < len && /\s/.test(src[i])) i++; };
+
+  function parseString() {
+    const q = src[i];
+    if (q !== "'" && q !== '"') return undefined;
+    // Triple-quoted Python string '''...''' or """..."""
+    const triple = src.slice(i, i + 3) === q + q + q;
+    i += triple ? 3 : 1;
+    let out = '';
+    while (i < len) {
+      if (triple && src.slice(i, i + 3) === q + q + q) {
+        i += 3;
+        return out;
+      }
+      if (!triple && src[i] === q) {
+        i++;
+        return out;
+      }
+      if (src[i] === '\\' && i + 1 < len) {
+        const nxt = src[i + 1];
+        i += 2;
+        if (nxt === 'n') out += '\n';
+        else if (nxt === 'r') out += '\r';
+        else if (nxt === 't') out += '\t';
+        else if (nxt === '\\') out += '\\';
+        else if (nxt === "'") out += "'";
+        else if (nxt === '"') out += '"';
+        else if (nxt === 'u' && i + 4 <= len && /^[0-9a-fA-F]{4}$/.test(src.slice(i, i + 4))) {
+          out += String.fromCharCode(parseInt(src.slice(i, i + 4), 16));
+          i += 4;
+        } else if (nxt === 'x' && i + 2 <= len && /^[0-9a-fA-F]{2}$/.test(src.slice(i, i + 2))) {
+          out += String.fromCharCode(parseInt(src.slice(i, i + 2), 16));
+          i += 2;
+        } else {
+          out += nxt;
+        }
+      } else {
+        out += src[i++];
+      }
+    }
+    throw new Error('unterminated string');
+  }
+
+  function parseValue(depth = 0) {
+    if (depth > 32) throw new Error('max depth');
+    skipWs();
+    if (i >= len) throw new Error('unexpected EOF');
+    const ch = src[i];
+
+    // String (also handle r'...' / u'...' / b'...' prefixes)
+    if (ch === "'" || ch === '"') return parseString();
+    if ((ch === 'r' || ch === 'u' || ch === 'b' || ch === 'R' || ch === 'U' || ch === 'B') && (src[i + 1] === "'" || src[i + 1] === '"')) {
+      i++;
+      return parseString();
+    }
+
+    // Dict
+    if (ch === '{') {
+      i++;
+      const obj = {};
+      skipWs();
+      if (src[i] === '}') { i++; return obj; }
+      while (i < len) {
+        skipWs();
+        if (src[i] === '}') { i++; return obj; }
+        const k = parseValue(depth + 1);
+        skipWs();
+        if (src[i] !== ':') throw new Error('expected :');
+        i++;
+        const v = parseValue(depth + 1);
+        obj[String(k)] = v;
+        skipWs();
+        if (src[i] === ',') { i++; continue; }
+        if (src[i] === '}') { i++; return obj; }
+        throw new Error('expected , or }');
+      }
+      throw new Error('unterminated dict');
+    }
+
+    // List or Tuple
+    if (ch === '[' || ch === '(') {
+      const closeCh = ch === '[' ? ']' : ')';
+      i++;
+      const arr = [];
+      skipWs();
+      if (src[i] === closeCh) { i++; return arr; }
+      while (i < len) {
+        skipWs();
+        if (src[i] === closeCh) { i++; return arr; }
+        arr.push(parseValue(depth + 1));
+        skipWs();
+        if (src[i] === ',') { i++; continue; }
+        if (src[i] === closeCh) { i++; return arr; }
+        throw new Error(`expected , or ${closeCh}`);
+      }
+      throw new Error('unterminated list');
+    }
+
+    // Keywords: True, False, None
+    if (src.startsWith('True', i) && !/[a-zA-Z0-9_]/.test(src[i + 4] || '')) { i += 4; return true; }
+    if (src.startsWith('False', i) && !/[a-zA-Z0-9_]/.test(src[i + 5] || '')) { i += 5; return false; }
+    if (src.startsWith('None', i) && !/[a-zA-Z0-9_]/.test(src[i + 4] || '')) { i += 4; return null; }
+
+    // Number
+    const numM = src.slice(i).match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/);
+    if (numM) {
+      i += numM[0].length;
+      return Number(numM[0]);
+    }
+    throw new Error(`unexpected token at ${i}`);
+  }
+
+  const val = parseValue(0);
+  skipWs();
+  if (i !== len) throw new Error('trailing tokens');
+  return val;
+}
+
+/**
  * Best-effort parser for Python single-quoted dict strings emitted by LangChain
- * on_tool_start (e.g. "{'file_path': '/a/b.txt', 'content': '...'}").
+ * on_tool_start (e.g. "{'file_path': '/a/b.txt', 'questions': [{'question': '...'}]}").
  */
 export function parsePythonDictFallback(str) {
   if (typeof str !== 'string') return null;
   const t = str.trim();
   if (!t.startsWith('{') || !t.endsWith('}')) return null;
+
+  try {
+    const parsed = parsePythonLiteral(t);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Fall back to flat regex extraction for truncated or non-literal Python reprs
+  }
 
   const result = {};
   const keyRe = /['"]([a-zA-Z0-9_]+)['"]\s*:\s*/g;
@@ -290,7 +424,10 @@ export function classifyArtifactImage(img, art = null, toolName = '') {
   if (/^ai_search(?:_v\d+)?$|search_inspiration/.test(tName) || cat === 'search') {
     return { tag: '检索图', tagKind: 'search' };
   }
-  if (tName === 'read_image' || cat === 'read_image') {
+  if (cat === 'base_ref') {
+    return { tag: '底图参考', tagKind: 'input' };
+  }
+  if (tName === 'read_image' || tName === 'get_file_content' || cat === 'read_image') {
     return { tag: '视觉看图', tagKind: 'input' };
   }
   if (cat === 'gen' || tName === 'generate_image' || tName === 'generate_image_draw') {
@@ -393,7 +530,7 @@ export function extractArtifactImages(value, { toolCallId = null, toolName = '',
 
   function collectFromContentJson(contentVal, depth = 0) {
     if (depth > 4 || contentVal == null) return;
-    // Multimodal content block array: [{type:"image_url", image_url:{url}}, {type:"image", url}, {type:"text", text}]
+    // Multimodal content block array: [{type:"image_url", image_url:{url}}, {type:"image", url|source:{url}}, {type:"text", text}]
     if (Array.isArray(contentVal)) {
       for (const blk of contentVal) {
         if (!blk || typeof blk !== 'object') continue;
@@ -402,8 +539,14 @@ export function extractArtifactImages(value, { toolCallId = null, toolName = '',
           if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
             pushImage({ url: u, kind: 'image' }, { category: toolName === 'read_image' ? 'read_image' : 'artifact', kind: 'image' });
           }
-        } else if (blk.type === 'image' && typeof blk.url === 'string' && /^https?:\/\//i.test(blk.url)) {
-          pushImage({ url: blk.url, kind: 'image' }, { category: 'artifact', kind: 'image' });
+        } else if (blk.type === 'image') {
+          const u =
+            (typeof blk.url === 'string' && blk.url) ||
+            (typeof blk.source?.url === 'string' && blk.source.url) ||
+            '';
+          if (/^https?:\/\//i.test(u)) {
+            pushImage({ url: u, kind: 'image' }, { category: toolName === 'get_file_content' || toolName === 'read_image' ? 'read_image' : 'artifact', kind: 'image' });
+          }
         } else if (blk.type === 'text' && typeof blk.text === 'string') {
           collectFromContentJson(blk.text, depth + 1);
         }
@@ -418,7 +561,7 @@ export function extractArtifactImages(value, { toolCallId = null, toolName = '',
       return;
     }
 
-    // Single multimodal image block: {type:"image_url", image_url:{url}} or {type:"image", url}
+    // Single multimodal image block: {type:"image_url", image_url:{url}} or {type:"image", url|source:{url}}
     if (obj.type === 'image_url') {
       const u = typeof obj.image_url === 'string' ? obj.image_url : obj.image_url?.url;
       if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
@@ -426,8 +569,14 @@ export function extractArtifactImages(value, { toolCallId = null, toolName = '',
       }
       return;
     }
-    if (obj.type === 'image' && typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url)) {
-      pushImage({ url: obj.url, kind: 'image' }, { category: 'artifact', kind: 'image' });
+    if (obj.type === 'image') {
+      const u =
+        (typeof obj.url === 'string' && obj.url) ||
+        (typeof obj.source?.url === 'string' && obj.source.url) ||
+        '';
+      if (/^https?:\/\//i.test(u)) {
+        pushImage({ url: u, kind: 'image' }, { category: toolName === 'get_file_content' || toolName === 'read_image' ? 'read_image' : 'artifact', kind: 'image' });
+      }
       return;
     }
 
@@ -454,6 +603,19 @@ export function extractArtifactImages(value, { toolCallId = null, toolName = '',
           } else if (item && typeof item === 'object' && typeof item.url === 'string') {
             pushImage(item, { category: 'gen', kind: 'image' });
           }
+        }
+      }
+    }
+
+    // Draw generation query result (`get_image_by_taskid`): extract baseImageUrl reference when present
+    if (toolName === 'get_image_by_taskid' || obj.kind === 'draw_generation_result') {
+      const baseUrl = obj.actual_params?.params?.baseImageUrl || obj.params?.baseImageUrl || '';
+      if (typeof baseUrl === 'string' && /^https?:\/\//i.test(baseUrl)) {
+        pushImage({ url: baseUrl, kind: 'image' }, { category: 'base_ref', kind: 'image' });
+      }
+      for (const directKey of ['image_url', 'result_url', 'output_url']) {
+        if (typeof obj[directKey] === 'string' && /^https?:\/\//i.test(obj[directKey])) {
+          pushImage({ url: obj[directKey], kind: 'image' }, { category: 'gen', kind: 'image' });
         }
       }
     }
