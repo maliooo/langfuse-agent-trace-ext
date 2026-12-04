@@ -53,6 +53,63 @@
         }
       }
     },
+    "mediaMeta": {
+      "type": "object",
+      "description": "Optional external image metadata enrichment service for generated/delivered images (kept private in config.local.json; disabled by default)",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "baseUrl": { "type": "string", "format": "uri", "description": "Base URL of external metadata service (no trailing slash)" },
+        "urlHosts": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Allowed image URL hostnames (use ['*'] to allow any host)"
+        },
+        "excludePathPatterns": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Regex patterns (case-insensitive) of URL paths to skip"
+        },
+        "tagKinds": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["gen", "deliver", "output"],
+          "description": "Image tag kinds eligible for auto enrichment"
+        },
+        "stripQueryParams": { "type": "boolean", "default": true },
+        "strictUrlMatch": { "type": "boolean", "default": true },
+        "concurrency": { "type": "integer", "minimum": 1, "maximum": 6, "default": 2 },
+        "timeoutMs": { "type": "integer", "minimum": 2000, "maximum": 30000, "default": 20000 },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "primaryEndpoint": {
+          "type": "string",
+          "description": "Primary endpoint path template supporting {url} and {taskId}"
+        },
+        "taskEndpoint": {
+          "type": "string",
+          "description": "Optional secondary task lookup path template supporting {taskId} and {url}"
+        },
+        "metaEndpoint": {
+          "type": "string",
+          "description": "Optional fallback lightweight metadata path template supporting {url}"
+        },
+        "fields": {
+          "type": "object",
+          "description": "Configurable dot-path selectors for extracting metadata fields from JSON responses",
+          "properties": {
+            "workflowName": { "type": "array", "items": { "type": "string" } },
+            "sceneName": { "type": "array", "items": { "type": "string" } },
+            "checkpoint": { "type": "array", "items": { "type": "string" } },
+            "taskId": { "type": "array", "items": { "type": "string" } },
+            "taskItems": { "type": "array", "items": { "type": "string" } },
+            "taskItemUrl": { "type": "array", "items": { "type": "string" } },
+            "taskItemWorkflow": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
     "preferences": {
       "type": "object",
       "properties": {

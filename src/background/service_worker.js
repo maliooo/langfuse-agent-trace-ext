@@ -37,6 +37,11 @@ import {
   buildViewerParams,
 } from '../core/url_builder.js';
 import { checkGithubUpdate, normalizeGithubRepo } from '../core/updater.js';
+import {
+  resolveMediaMetaBatch,
+  cleanMediaMetaUrl,
+  isMediaMetaEnabled,
+} from '../core/media_meta.js';
 
 const LANGFUSE_SCRIPT_ID = 'lf-ext-langfuse-injector';
 const CHAT_SITE_SCRIPT_ID = 'lf-ext-chat-site-injector';
@@ -81,9 +86,13 @@ async function pingNativeUpdater() {
 
 const sessionCache = new Map();
 const mediaCache = new Map();
+const mediaMetaCache = new Map(); // cleanUrl -> { ts, ttl, data }
 const rawObsCache = new Map(); // traceId -> { ts, byId } (keeps 64MiB MV3 IPC slim!)
 const SESSION_TTL_MS = 10_000;
 const MEDIA_TTL_MS = 30 * 60_000;
+const MEDIA_META_HIT_TTL_MS = 30 * 60_000;
+const MEDIA_META_MISS_TTL_MS = 5 * 60_000;
+const MEDIA_META_CACHE_MAX = 500;
 const RAW_OBS_CACHE_MAX = 15;
 
 function cacheRawObservations(traceId, byId) {
@@ -490,6 +499,51 @@ async function resolveMedia({ baseUrl, projectId, mediaIds }) {
   return results;
 }
 
+async function resolveMediaMeta({ items }) {
+  const cfg = await loadConfig();
+  const metaCfg = cfg?.mediaMeta;
+  if (!isMediaMetaEnabled(metaCfg) || !Array.isArray(items) || items.length === 0) {
+    return {};
+  }
+
+  const results = {};
+  const missing = [];
+  const now = Date.now();
+
+  for (const rawItem of items) {
+    const rawUrl = typeof rawItem === 'string' ? rawItem : rawItem?.url;
+    const clean = cleanMediaMetaUrl(rawUrl, metaCfg.stripQueryParams !== false);
+    if (!clean) continue;
+    const hit = mediaMetaCache.get(clean);
+    if (hit && now - hit.ts < hit.ttl) {
+      results[clean] = hit.data;
+    } else {
+      missing.push(rawItem);
+    }
+  }
+
+  if (missing.length > 0) {
+    const fresh = await resolveMediaMetaBatch({ items: missing, config: metaCfg });
+    for (const [cleanUrl, data] of Object.entries(fresh)) {
+      results[cleanUrl] = data;
+      if (!data?.error) {
+        if (mediaMetaCache.has(cleanUrl)) mediaMetaCache.delete(cleanUrl);
+        mediaMetaCache.set(cleanUrl, {
+          ts: now,
+          ttl: data.hasData ? MEDIA_META_HIT_TTL_MS : MEDIA_META_MISS_TTL_MS,
+          data,
+        });
+        while (mediaMetaCache.size > MEDIA_META_CACHE_MAX) {
+          const oldest = mediaMetaCache.keys().next().value;
+          mediaMetaCache.delete(oldest);
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
 async function fetchRecent({ projectId, limit = 15 }) {
   const config = await loadConfig();
   if (!isConfigPopulated(config)) {
@@ -571,6 +625,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'SAVE_CONFIG': {
         sessionCache.clear();
         mediaCache.clear();
+        mediaMetaCache.clear();
         const saved = await saveConfig(message.config);
         await syncDynamicContentScripts(saved);
         return { ...saved, _configured: isConfigPopulated(saved) };
@@ -579,6 +634,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'IMPORT_CONFIG_JSON': {
         sessionCache.clear();
         mediaCache.clear();
+        mediaMetaCache.clear();
         const parsed = parseConfigJsonText(message.jsonText);
         const saved = await saveConfig(parsed);
         await syncDynamicContentScripts(saved);
@@ -592,6 +648,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         sessionCache.clear();
         mediaCache.clear();
+        mediaMetaCache.clear();
         const saved = await saveConfig(localCfg);
         await syncDynamicContentScripts(saved);
         return { ...saved, _configured: isConfigPopulated(saved) };
@@ -600,6 +657,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'RESET_CONFIG': {
         sessionCache.clear();
         mediaCache.clear();
+        mediaMetaCache.clear();
         const reset = await saveConfig(cloneDefaultConfig());
         await syncDynamicContentScripts(reset);
         return { ...reset, _configured: false };
@@ -717,6 +775,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'RESOLVE_MEDIA':
         return await resolveMedia(message);
+
+      case 'RESOLVE_MEDIA_META':
+        return await resolveMediaMeta(message);
 
       case 'FETCH_RECENT_TRACES':
         return await fetchRecent(message);

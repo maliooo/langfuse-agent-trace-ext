@@ -8,6 +8,11 @@ import {
   resolveMediaBatch,
 } from '../src/core/langfuse_client.js';
 import {
+  normalizeMediaMetaConfig,
+  isEligibleForMediaMeta,
+  resolveMediaMetaBatch,
+} from '../src/core/media_meta.js';
+import {
   parseChatSiteUrl,
   buildChatPageUrl,
   parseLangfuseUrl,
@@ -1781,4 +1786,148 @@ test('resolveMediaBatch retries transient network/5xx failures automatically and
   assert.equal(res['missing-404'].url, '');
   assert.match(res['missing-404'].error, /404/);
   assert.equal(attempts.get('missing-404'), 1); // Did NOT retry permanent 404!
+});
+
+test('mediaMeta: generic config normalization, host/tag filtering, exact URL workflow match & cross-env mismatch protection', async () => {
+  const cfg = normalizeMediaMetaConfig({
+    enabled: true,
+    baseUrl: 'https://inspector.example.com/api/',
+    urlHosts: ['cdn.example.com'],
+    excludePathPatterns: ['/uploads/', '/look_'],
+    tagKinds: ['gen', 'deliver'],
+    stripQueryParams: true,
+    strictUrlMatch: true,
+    concurrency: 2,
+    primaryEndpoint: '/inspect?url={url}&task_id={taskId}',
+    taskEndpoint: '/tasks/{taskId}',
+    metaEndpoint: '/meta?url={url}',
+    fields: {
+      workflowName: ['workflow_name'],
+      sceneName: ['generation_info.input_info_json.scene_label'],
+      checkpoint: ['checkpoint'],
+      taskId: ['generation_info.input_info_json.task_id'],
+      taskItems: ['generation_info.task_info', 'items'],
+      taskItemUrl: ['image_url', 'url'],
+      taskItemWorkflow: ['workflow_name'],
+    },
+  });
+
+  // Eligibility checks
+  assert.equal(isEligibleForMediaMeta({ url: 'https://cdn.example.com/a.png?v=123', tagKind: 'gen' }, cfg), true);
+  assert.equal(isEligibleForMediaMeta({ url: 'https://cdn.example.com/a.png', tagKind: 'input' }, cfg), false);
+  assert.equal(isEligibleForMediaMeta({ url: 'https://cdn.example.com/uploads/u1.png', tagKind: 'gen' }, cfg), false);
+  assert.equal(isEligibleForMediaMeta({ url: 'https://other.example.com/a.png', tagKind: 'gen' }, cfg), false);
+
+  const calledUrls = [];
+  const fakeFetch = async (url) => {
+    calledUrls.push(url);
+    const u = new URL(url);
+    if (u.pathname === '/api/inspect') {
+      const target = u.searchParams.get('url');
+      if (target === 'https://cdn.example.com/prod-1.png') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            generation_info: {
+              input_info_json: { task_id: 9001, scene_label: 'style-agent' },
+              task_info: [],
+            },
+          }),
+        };
+      }
+      if (target === 'https://cdn.example.com/test-2.png') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            generation_info: {
+              input_info_json: { task_id: 1002, scene_label: 'enhance-mode' },
+              task_info: [],
+            },
+          }),
+        };
+      }
+    }
+    if (u.pathname === '/api/tasks/9001') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            { image_url: 'https://cdn.example.com/prod-other.png', workflow_name: 'other-wf.api.json' },
+            { image_url: 'https://cdn.example.com/prod-1.png', workflow_name: 'render-v3-prod.api.json' },
+          ],
+        }),
+      };
+    }
+    if (u.pathname === '/api/tasks/1002') {
+      // Simulated cross-env collision: task 1002 in prod belongs to a totally different image URL!
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            { image_url: 'https://cdn.example.com/unrelated-old-prod.png', workflow_name: 'WRONG-upscale-v1.api.json' },
+          ],
+        }),
+      };
+    }
+    if (u.pathname === '/api/meta') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ checkpoint: 'flux-kontext-fp8', has_workflow: true }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const results = await resolveMediaMetaBatch({
+    items: [
+      { url: 'https://cdn.example.com/prod-1.png?v=999', tagKind: 'gen' },
+      { url: 'https://cdn.example.com/test-2.png', tagKind: 'gen' },
+      { url: 'https://cdn.example.com/ignored-input.png', tagKind: 'input' },
+    ],
+    config: cfg,
+    fetchImpl: fakeFetch,
+  });
+
+  // PROD image matched exact URL -> shows exact workflow_name (without .api.json suffix in short label)
+  const r1 = results['https://cdn.example.com/prod-1.png'];
+  assert.equal(r1.workflowName, 'render-v3-prod.api.json');
+  assert.equal(r1.displayKind, 'workflow');
+  assert.equal(r1.displayShort, 'render-v3-prod');
+  assert.equal(r1.urlMismatch, false);
+
+  // TEST image collided with prod taskId -> MUST reject WRONG-upscale-v1 and fall back to scene + checkpoint!
+  const r2 = results['https://cdn.example.com/test-2.png'];
+  assert.equal(r2.workflowName, null);
+  assert.equal(r2.urlMismatch, true);
+  assert.equal(r2.sceneName, 'enhance-mode');
+  assert.equal(r2.checkpoint, 'flux-kontext-fp8');
+  assert.equal(r2.displayKind, 'scene');
+  assert.equal(r2.displayShort, 'enhance-mode · flux-kontext-fp8');
+
+  // Input image skipped completely
+  assert.equal(results['https://cdn.example.com/ignored-input.png'], undefined);
+
+  // Disabled config performs zero network calls
+  const disabledCalls = [];
+  const disabledRes = await resolveMediaMetaBatch({
+    items: [{ url: 'https://cdn.example.com/prod-1.png', tagKind: 'gen' }],
+    config: { ...cfg, enabled: false },
+    fetchImpl: async (u) => { disabledCalls.push(u); return { ok: true, json: async () => ({}) }; },
+  });
+  assert.deepEqual(disabledRes, {});
+  assert.equal(disabledCalls.length, 0);
+
+  // normalizeConfig preserves mediaMeta cleanly
+  const normalizedRoot = normalizeConfig({
+    version: 1,
+    mediaMeta: cfg,
+    environments: [{ id: 'e1', name: 'E1', baseUrl: 'http://lf.example.com', projects: [] }],
+  });
+  assert.equal(normalizedRoot.mediaMeta?.enabled, true);
+  assert.equal(normalizedRoot.mediaMeta?.baseUrl, 'https://inspector.example.com/api');
 });

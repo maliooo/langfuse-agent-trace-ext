@@ -11,6 +11,28 @@
       "chatPathTemplate": "/chat/c/{chatId}"
     }
   ],
+  "mediaMeta": {
+    "enabled": false,
+    "baseUrl": "https://your-media-meta.example.com/api",
+    "urlHosts": ["cdn.example.com"],
+    "excludePathPatterns": ["/uploads/"],
+    "tagKinds": ["gen", "deliver", "output"],
+    "stripQueryParams": true,
+    "strictUrlMatch": true,
+    "concurrency": 2,
+    "primaryEndpoint": "/inspect?url={url}&task_id={taskId}",
+    "taskEndpoint": "/tasks/{taskId}",
+    "metaEndpoint": "/meta?url={url}",
+    "fields": {
+      "workflowName": ["workflow_name"],
+      "sceneName": ["scene_name"],
+      "checkpoint": ["checkpoint"],
+      "taskId": ["task_id"],
+      "taskItems": ["items"],
+      "taskItemUrl": ["image_url", "url"],
+      "taskItemWorkflow": ["workflow_name"]
+    }
+  },
   "preferences": {
     "defaultOpenMode": "tab",
     "defaultLangfuseJump": "peek",

@@ -19,6 +19,11 @@ import {
   formatPoints,
   formatCostByMode,
 } from '../core/pricing.js';
+import {
+  cleanMediaMetaUrl,
+  isMediaMetaEnabled,
+  isEligibleForMediaMeta,
+} from '../core/media_meta.js';
 
 const COST_MODE_STORAGE_KEY = 'lf_ext_cost_display_mode';
 
@@ -39,6 +44,9 @@ const state = {
   sessionUrl: '',
   loadedTraces: new Map(), // traceId -> { conversation, langfuseTraceUrl, langfusePeekUrl, truncated }
   mediaMap: {}, // mediaId -> { url, contentType, error }
+  mediaMetaConfig: null, // optional external image metadata enricher config
+  mediaMetaMap: {}, // cleanUrl -> { workflowName, sceneName, checkpoint, taskId, displayLabel, displayShort, displayKind, hasData }
+  mediaMetaInFlight: new Set(),
   activeView: 'conversation', // 'conversation' | 'raw' | 'gallery'
   showThinking: true,
   expandAllTools: false,
@@ -240,6 +248,117 @@ async function resolveMediaForActive(explicitIds = null) {
   }
 }
 
+function getMediaMetaForUrl(url) {
+  if (!url || !isMediaMetaEnabled(state.mediaMetaConfig)) return null;
+  const clean = cleanMediaMetaUrl(url, state.mediaMetaConfig.stripQueryParams !== false);
+  if (!clean) return null;
+  const meta = state.mediaMetaMap[clean];
+  return meta && meta.hasData ? meta : null;
+}
+
+function buildMediaMetaTooltip(meta) {
+  if (!meta?.hasData) return '';
+  const parts = [];
+  if (meta.workflowName) parts.push(`工作流: ${meta.workflowName}`);
+  if (meta.sceneName) parts.push(`场景: ${meta.sceneName}`);
+  if (meta.checkpoint) parts.push(`底模: ${meta.checkpoint}`);
+  if (meta.taskId) parts.push(`Task ID: ${meta.taskId}`);
+  if (meta.urlMismatch) parts.push('注: 仅展示图片内嵌信息（任务 ID 与线上图未精确匹配）');
+  parts.push('点击复制');
+  return parts.join('\n');
+}
+
+function renderMediaMetaBadge(url) {
+  const meta = getMediaMetaForUrl(url);
+  if (!meta) return '';
+  const icon = meta.displayKind === 'workflow' ? '⚙' : '🧩';
+  const cls = meta.displayKind === 'workflow' ? 'is-workflow' : 'is-scene';
+  const copyVal = meta.workflowName || meta.displayLabel || '';
+  const tip = buildMediaMetaTooltip(meta);
+  return `
+    <div class="media-meta-row">
+      <button type="button" class="media-meta-badge ${cls}" data-copy-text="${escapeHtml(copyVal)}" title="${escapeHtml(tip)}">${icon} ${escapeHtml(meta.displayShort || meta.displayLabel)}</button>
+    </div>`;
+}
+
+function extractTaskIdHintFromTool(tool) {
+  if (!tool) return '';
+  if (tool.args?.task_id) return String(tool.args.task_id).trim();
+  const txt = String(tool.outputText || '');
+  if (!txt) return '';
+  const m = txt.match(/["']?task_id["']?\s*[:=]\s*["']?(\d{4,15})["']?/i);
+  return m ? m[1] : '';
+}
+
+async function resolveMediaMetaForActive() {
+  const cfg = state.mediaMetaConfig;
+  if (!isMediaMetaEnabled(cfg)) return;
+
+  const candidates = new Map();
+  for (const conv of activeConversations()) {
+    // 1. Walk tool-level media so we can attach any task_id hint from tool output
+    for (const step of conv.steps || []) {
+      for (const tool of step.tools || []) {
+        const taskHint = extractTaskIdHintFromTool(tool);
+        for (const m of tool.media || []) {
+          const url = getMediaUrl(m);
+          if (!url || !isEligibleForMediaMeta({ url, tagKind: m.tagKind }, cfg)) continue;
+          const clean = cleanMediaMetaUrl(url, cfg.stripQueryParams !== false);
+          if (!clean || state.mediaMetaMap[clean] || state.mediaMetaInFlight.has(clean)) continue;
+          if (!candidates.has(clean)) {
+            candidates.set(clean, { url: clean, tagKind: m.tagKind, taskId: taskHint });
+          } else if (!candidates.get(clean).taskId && taskHint) {
+            candidates.get(clean).taskId = taskHint;
+          }
+        }
+      }
+    }
+    // 2. Also sweep conv.allMedia in case a generated/delivered image lived outside step.tools
+    for (const m of conv.allMedia || []) {
+      const url = getMediaUrl(m);
+      if (!url || !isEligibleForMediaMeta({ url, tagKind: m.tagKind }, cfg)) continue;
+      const clean = cleanMediaMetaUrl(url, cfg.stripQueryParams !== false);
+      if (!clean || state.mediaMetaMap[clean] || state.mediaMetaInFlight.has(clean)) continue;
+      if (!candidates.has(clean)) {
+        candidates.set(clean, { url: clean, tagKind: m.tagKind, taskId: '' });
+      }
+    }
+  }
+
+  const items = Array.from(candidates.values());
+  if (items.length === 0) return;
+
+  for (const it of items) state.mediaMetaInFlight.add(it.url);
+  const chunkSize = Math.max(2, Number(cfg.concurrency) || 2);
+  try {
+    for (let i = 0; i < items.length; i += chunkSize) {
+      const chunk = items.slice(i, i + chunkSize);
+      const res = await sendMsg({
+        type: 'RESOLVE_MEDIA_META',
+        items: chunk,
+      });
+      let anyData = false;
+      for (const [cleanUrl, data] of Object.entries(res || {})) {
+        if (!data?.error) {
+          state.mediaMetaMap[cleanUrl] = data;
+        }
+        if (data?.hasData) anyData = true;
+      }
+      if (anyData) {
+        renderActiveView();
+        const lb = document.getElementById('lightbox');
+        if (lb && !lb.hidden) {
+          renderLightboxCurrent();
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  } finally {
+    for (const it of items) state.mediaMetaInFlight.delete(it.url);
+  }
+}
+
 async function ensureTraceLoaded(traceId, forceRefresh = false) {
   if (!traceId) return null;
   if (!forceRefresh && state.loadedTraces.has(traceId)) {
@@ -366,6 +485,7 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
       stage.scrollTop = prevScrollTop;
     }
     void resolveMediaForActive();
+    void resolveMediaMetaForActive();
 
     // Scroll to specific observationId if requested
     if (observationId) {
@@ -644,6 +764,7 @@ async function selectAndRenderTraces(traceIds, { sessionWide = false } = {}) {
   renderHeaderAndMetrics();
   renderActiveView();
   void resolveMediaForActive();
+  void resolveMediaMetaForActive();
 }
 
 function renderHeaderAndMetrics() {
@@ -850,6 +971,7 @@ function renderMediaStrip(mediaList) {
           ${tagBadge}
           <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" />
           <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
+          ${renderMediaMetaBadge(url)}
         </div>`;
     }
     return `
@@ -1820,10 +1942,12 @@ function renderGalleryView() {
           <div class="compare-pane">
             ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}" data-lightbox-group="compare" data-lightbox-pos="0" />` : `<div class="media-placeholder">加载中…</div>`}
             <div class="compare-pane-cap">左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}</div>
+            ${leftUrl ? renderMediaMetaBadge(leftUrl) : ''}
           </div>
           <div class="compare-pane">
             ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}" data-lightbox-group="compare" data-lightbox-pos="1" />` : `<div class="media-placeholder">加载中…</div>`}
             <div class="compare-pane-cap">右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}</div>
+            ${rightUrl ? renderMediaMetaBadge(rightUrl) : ''}
           </div>
         </div>
       </div>` : ''}
@@ -1844,6 +1968,7 @@ function renderGalleryView() {
                   ${tagBadge}
                   ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" />` : `<div class="media-placeholder">${res?.error || '加载中…'}</div>`}
                   <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
+                  ${url ? renderMediaMetaBadge(url) : ''}
                 </div>`;
             })
             .join('')}
@@ -2192,7 +2317,9 @@ function renderLightboxCurrent() {
   const cur = items[idx];
 
   document.getElementById('lightbox-img').src = cur.url;
-  document.getElementById('lightbox-caption').textContent = cur.caption || '';
+  const lbMeta = getMediaMetaForUrl(cur.url);
+  const lbMetaTxt = lbMeta?.displayShort ? `  ·  ${lbMeta.displayKind === 'workflow' ? '⚙' : '🧩'} ${lbMeta.displayShort}` : '';
+  document.getElementById('lightbox-caption').textContent = `${cur.caption || ''}${lbMetaTxt}`;
   document.getElementById('lightbox-open-raw').href = cur.url;
 
   const counter = document.getElementById('lightbox-counter');
@@ -2748,6 +2875,7 @@ async function init() {
       sendMsg({ type: 'GET_PRICING' }).catch(() => null),
     ]);
     state.chatSites = Array.isArray(cfg?.chatSites) ? cfg.chatSites : [];
+    state.mediaMetaConfig = cfg?.mediaMeta || null;
     state.pricing = pricing;
     if (cfg?.preferences) {
       state.jumpMode = cfg.preferences.defaultLangfuseJump || 'peek';
@@ -2775,13 +2903,20 @@ async function init() {
     }
   });
 
-  // Live-update displayed costs whenever pricing.local.json is updated in Options
+  // Live-update displayed costs / mediaMeta whenever local config changes in Options
   if (chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName === 'local' && changes.lf_agent_trace_ext_pricing_v1) {
         state.pricing = changes.lf_agent_trace_ext_pricing_v1.newValue || null;
         renderHeaderAndMetrics();
         renderActiveView();
+      }
+      if (areaName === 'local' && changes.lf_agent_trace_ext_config_v1) {
+        const nextCfg = changes.lf_agent_trace_ext_config_v1.newValue || null;
+        state.mediaMetaConfig = nextCfg?.mediaMeta || null;
+        state.mediaMetaMap = {};
+        renderActiveView();
+        void resolveMediaMetaForActive();
       }
     });
   }

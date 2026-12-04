@@ -10,6 +10,7 @@ import {
 } from './defaults.js';
 import { normalizeGithubRepo } from './updater.js';
 import { normalizePricingConfig, isPricingPopulated } from './pricing.js';
+import { normalizeMediaMetaConfig } from './media_meta.js';
 
 export function normalizeBaseUrl(url) {
   return String(url || '').trim().replace(/\/+$/, '');
@@ -114,6 +115,7 @@ export function normalizeConfig(raw) {
     activeEnvId,
     githubRepo: normalizeGithubRepo(raw.githubRepo || DEFAULT_GITHUB_REPO),
     chatSites: normalizeChatSites(raw.chatSites),
+    mediaMeta: normalizeMediaMetaConfig(raw.mediaMeta),
     preferences,
     environments,
   };

@@ -35,6 +35,7 @@ export const DEFAULT_CONFIG = {
   activeEnvId: 'default-env',
   githubRepo: DEFAULT_GITHUB_REPO,
   chatSites: [],
+  mediaMeta: null,
   preferences: {
     defaultOpenMode: 'tab', // 'tab' | 'sidepanel'
     defaultLangfuseJump: 'peek', // 'peek' | 'trace' | 'session'
