@@ -836,14 +836,21 @@ function renderStructuredToolView(sv) {
     const errHtml = sv.errors?.length
       ? `<div class="draft-errors">${sv.errors.map((e) => `<div>⚠ ${escapeHtml(typeof e === 'string' ? e : JSON.stringify(e))}</div>`).join('')}</div>`
       : '';
+    const notesHtml = sv.reviewNotes?.length
+      ? `<div class="draft-notes">${sv.reviewNotes.map((n) => `<div>💡 ${escapeHtml(String(n))}</div>`).join('')}</div>`
+      : '';
     return `
       <div class="structured-box draft-card${sv.failed ? ' is-failed' : ''}">
         <div class="structured-head">
           <span>🎛 参数草稿${sv.primaryId ? ` · ${escapeHtml(sv.primaryId)}` : ''}</span>
-          ${sv.schemaVersion ? `<span class="pill pill-gray">v${escapeHtml(sv.schemaVersion)}</span>` : ''}
+          <span style="display:flex;gap:5px;align-items:center">
+            ${sv.modelCode ? `<span class="pill pill-indigo">${escapeHtml(sv.modelCode)}</span>` : ''}
+            ${sv.schemaVersion ? `<span class="pill pill-gray">v${escapeHtml(sv.schemaVersion)}</span>` : ''}
+          </span>
         </div>
         ${errHtml}
         ${kvRows ? `<table class="draft-table"><tbody>${kvRows}</tbody></table>` : ''}
+        ${notesHtml}
       </div>`;
   }
 

@@ -1772,3 +1772,12 @@ body.narrow-mode .compare-grid { grid-template-columns: 1fr; }
   line-height: 1.5;
   word-break: break-word;
 }
+
+.draft-notes {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+}

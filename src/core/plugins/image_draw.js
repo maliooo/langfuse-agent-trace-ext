@@ -44,7 +44,13 @@ export const imageDrawAndCorePlugin = {
       const primaryId = draftObj?.primaryId || parsedOutJson?.primaryId || '';
       const params = draftObj?.params && typeof draftObj.params === 'object' ? draftObj.params : {};
       const failed = draftKind === 'draw_param_validation_failed' || status === 'error';
-      const errors = Array.isArray(parsedOutJson?.errors) ? parsedOutJson.errors : [];
+      const errors = Array.isArray(parsedOutJson?.errors)
+        ? parsedOutJson.errors
+        : (Array.isArray(draftObj?.validation?.errors) ? draftObj.validation.errors : []);
+      const reviewNotes = Array.isArray(draftObj?.validation?.reviewNotes)
+        ? draftObj.validation.reviewNotes
+        : [];
+      const modelCode = draftObj?.modelCode || parsedOutJson?.modelCode || '';
       return {
         semanticKind: 'draw_draft',
         summary: `填充生图参数草稿${primaryId ? ` · ${primaryId}` : ''}`,
@@ -54,10 +60,12 @@ export const imageDrawAndCorePlugin = {
         structuredView: {
           kind: 'draw_param_draft',
           primaryId,
+          modelCode,
           schemaVersion: draftObj?.schemaVersion || '',
           draftId: parsedOutJson?.draftId || '',
           params,
           errors,
+          reviewNotes,
           failed,
         },
       };
@@ -89,7 +97,19 @@ export const imageDrawAndCorePlugin = {
       };
     }
 
-    // 4. read_schema / read_rewrite_doc
+    // 4. read_schema / read_rewrite_doc / get_image_by_taskid
+    if (name === 'get_image_by_taskid') {
+      const taskId = args?.task_id || args?.taskId || parsedOutJson?.task_id || '';
+      const count = media.length;
+      return {
+        semanticKind: 'image_gen',
+        summary: `查询生图结果${taskId ? ` #${taskId}` : ''}`,
+        badge: count > 0
+          ? { text: `🖼 生图结果 (${count} 张)`, tone: 'green' }
+          : { text: '🖼 查询生图结果', tone: 'teal' },
+      };
+    }
+
     if (name === 'read_schema' || name === 'read_rewrite_doc') {
       const target = args?.primaryId || args?.filename || args?.schema || '';
       return {
