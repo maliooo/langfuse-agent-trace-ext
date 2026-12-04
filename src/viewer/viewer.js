@@ -662,7 +662,11 @@ function renderHeaderAndMetrics() {
   filterBar.hidden = state.activeView !== 'conversation';
 
   const firstMeta = convs[0]?.traceMeta || null;
+  const hasSyntheticRoot = convs.some((c) => c.isSyntheticRoot);
   const runtimeChips = [];
+  if (hasSyntheticRoot) {
+    runtimeChips.push(`<span class="metric-chip" style="border-color:rgba(217,119,6,0.45);color:var(--amber)" title="该 Trace 仍在执行中或根 Span 未落库，已自动按孤儿子节点重建完整调用树">⏳ <strong>运行中 / 无根Span重建</strong></span>`);
+  }
   if (firstMeta?.appVersion) {
     runtimeChips.push(`<span class="metric-chip" title="客户端/应用版本">🖥 <strong>v${escapeHtml(firstMeta.appVersion.replace(/^v/i, ''))}</strong></span>`);
   }

@@ -288,6 +288,30 @@ export function parseOpeningMessage(rawInput, { extraPrefixes = [] } = {}) {
     return '';
   });
 
+  // <mcp>...</mcp> & <mcp-status>...</mcp-status> (Desktop local host software connector info/status)
+  working = working.replace(/<mcp(?:-status)?([^>]*)>([\s\S]*?)<\/mcp(?:-status)?>/gi, (full, _attrs, body) => {
+    const content = String(body || '').trim();
+    if (content) {
+      const isStatus = /^<mcp-status/i.test(full);
+      contextBlocks.push({
+        kind: isStatus ? 'mcp_status' : 'mcp_context',
+        title: isStatus ? '🔌 本机连接器状态' : '🔌 连接器上下文',
+        content,
+      });
+    }
+    return '';
+  });
+
+  // Desktop pre-injected recent delivered asset paths block: "最近已交付的 ... 路径（JSON）\n[...]"
+  working = working.replace(/\r?\n*最近已交付的[^\r\n]*（JSON）\r?\n(\[[\s\S]*?\])(?=\r?\n|$)/g, (_all, jsonArr) => {
+    contextBlocks.push({
+      kind: 'recent_delivered_paths',
+      title: '📦 最近已交付素材路径',
+      content: jsonArr.trim(),
+    });
+    return '';
+  });
+
   // Draw / Param Selector: "[场景参数]: {...}" (strip empty {}, fold non-empty into contextBlocks)
   working = working.replace(/\r?\n?\[场景参数\][：:]\s*(\{[\s\S]*?\})(?=\r?\n|$)/g, (_all, jsonStr) => {
     const trimmedJson = jsonStr.trim();
@@ -362,10 +386,14 @@ export function parseOpeningMessage(rawInput, { extraPrefixes = [] } = {}) {
       ? `主控 Agent · ${scene.tool}`
       : '主控 Agent';
 
+  const hadStructuredBlocks =
+    Boolean(scene || dateText || attachedFiles.length || uploadedImages.length || contextBlocks.length);
+  const finalDisplayText = displayText || (hadStructuredBlocks ? '（仅发送附件 / 场景指令）' : trimmed);
+
   return {
     role: 'main',
     roleLabel,
-    displayText: displayText || trimmed,
+    displayText: finalDisplayText,
     rawText: trimmed,
     scene,
     uploadedImages,

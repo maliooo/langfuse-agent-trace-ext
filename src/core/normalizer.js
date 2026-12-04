@@ -53,8 +53,10 @@ export function safeJsonParse(value) {
 }
 
 /**
- * Unwrap LangChain.js constructor serialization envelopes:
- *   {"lc": 1, "type": "constructor", "id": ["langchain_core", "messages", "ToolMessage"], "kwargs": {...}}
+ * Unwrap LangChain.js constructor envelopes AND LangGraph `Command` envelopes:
+ *  - {"lc": 1, "type": "constructor", "id": ["langchain_core", "messages", "ToolMessage"], "kwargs": {...}}
+ *  - {"lg_name": "Command", "update": {"messages": [...], "todos": [...], "promoted": {...}}}
+ *  - Python Command dict: {"graph": null, "update": {"todos": [...], "messages": [...]}}
  * Safe no-op on plain Python dicts / arrays / primitives.
  */
 export function unwrapLangChainObject(value, depth = 0) {
@@ -83,8 +85,37 @@ export function unwrapLangChainObject(value, depth = 0) {
     }
     return unwrapped;
   }
+
+  // LangGraph Command envelope (both JS `{lg_name: "Command", update: ...}` and Python `{graph: null, update: ...}`)
+  if (
+    (value.lg_name === 'Command' || ('graph' in value && value.update && typeof value.update === 'object')) &&
+    value.update &&
+    typeof value.update === 'object' &&
+    !Array.isArray(value.update)
+  ) {
+    const upd = unwrapLangChainObject(value.update, depth + 1);
+    const msgs = Array.isArray(upd.messages)
+      ? upd.messages.map((m) => unwrapLangChainObject(m, depth + 1))
+      : [];
+    const primaryMsg = msgs[0] && typeof msgs[0] === 'object' ? msgs[0] : null;
+    if (primaryMsg) {
+      return {
+        ...primaryMsg,
+        update: upd,
+        _isCommand: true,
+      };
+    }
+    return {
+      ...value,
+      update: upd,
+      _isCommand: true,
+    };
+  }
+
   if (Array.isArray(value.messages)) {
-    const hasWrapped = value.messages.some((m) => m && typeof m === 'object' && m.lc === 1 && m.kwargs);
+    const hasWrapped = value.messages.some(
+      (m) => m && typeof m === 'object' && ((m.lc === 1 && m.kwargs) || m.lg_name === 'Command'),
+    );
     if (hasWrapped) {
       return {
         ...value,
@@ -256,6 +287,12 @@ export function classifyArtifactImage(img, art = null, toolName = '') {
   if (/viewport_screenshot|capture_viewport|screenshot/.test(tName)) {
     return { tag: '视口预览', tagKind: 'viewport' };
   }
+  if (/^ai_search(?:_v\d+)?$|search_inspiration/.test(tName) || cat === 'search') {
+    return { tag: '检索图', tagKind: 'search' };
+  }
+  if (tName === 'read_image' || cat === 'read_image') {
+    return { tag: '视觉看图', tagKind: 'input' };
+  }
   if (cat === 'gen' || tName === 'generate_image' || tName === 'generate_image_draw') {
     return { tag: '生图结果', tagKind: 'gen' };
   }
@@ -354,15 +391,90 @@ export function extractArtifactImages(value, { toolCallId = null, toolName = '',
     for (const img of imgs) pushImage(img, art);
   }
 
-  function collectFromContentJson(contentVal) {
+  function collectFromContentJson(contentVal, depth = 0) {
+    if (depth > 4 || contentVal == null) return;
+    // Multimodal content block array: [{type:"image_url", image_url:{url}}, {type:"image", url}, {type:"text", text}]
+    if (Array.isArray(contentVal)) {
+      for (const blk of contentVal) {
+        if (!blk || typeof blk !== 'object') continue;
+        if (blk.type === 'image_url') {
+          const u = typeof blk.image_url === 'string' ? blk.image_url : blk.image_url?.url;
+          if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
+            pushImage({ url: u, kind: 'image' }, { category: toolName === 'read_image' ? 'read_image' : 'artifact', kind: 'image' });
+          }
+        } else if (blk.type === 'image' && typeof blk.url === 'string' && /^https?:\/\//i.test(blk.url)) {
+          pushImage({ url: blk.url, kind: 'image' }, { category: 'artifact', kind: 'image' });
+        } else if (blk.type === 'text' && typeof blk.text === 'string') {
+          collectFromContentJson(blk.text, depth + 1);
+        }
+      }
+      return;
+    }
+
     const obj = safeJsonParse(contentVal);
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    if (!obj || typeof obj !== 'object') return;
+    if (Array.isArray(obj)) {
+      collectFromContentJson(obj, depth + 1);
+      return;
+    }
+
+    // Single multimodal image block: {type:"image_url", image_url:{url}} or {type:"image", url}
+    if (obj.type === 'image_url') {
+      const u = typeof obj.image_url === 'string' ? obj.image_url : obj.image_url?.url;
+      if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
+        pushImage({ url: u, kind: 'image' }, { category: toolName === 'read_image' ? 'read_image' : 'artifact', kind: 'image' });
+      }
+      return;
+    }
+    if (obj.type === 'image' && typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url)) {
+      pushImage({ url: obj.url, kind: 'image' }, { category: 'artifact', kind: 'image' });
+      return;
+    }
+
+    // Unwrap single text block envelope `{ type: "text", text: "<json>" }` (Desktop generate_image / ai_search_v2)
+    if (obj.type === 'text' && typeof obj.text === 'string') {
+      collectFromContentJson(obj.text, depth + 1);
+      return;
+    }
+
+    // String URL array: `urls: ["https://..."]` (Desktop generate_image)
+    if (Array.isArray(obj.urls)) {
+      for (const u of obj.urls) {
+        if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
+          pushImage({ url: u, kind: 'image' }, { category: 'gen', kind: 'image' });
+        }
+      }
+    }
+
     for (const key of ['images', 'path_b_urls', 'all_result', 'result']) {
       if (Array.isArray(obj[key])) {
         for (const item of obj[key]) {
-          if (item && typeof item === 'object' && typeof item.url === 'string') {
+          if (typeof item === 'string' && /^https?:\/\//i.test(item)) {
+            pushImage({ url: item, kind: 'image' }, { category: 'gen', kind: 'image' });
+          } else if (item && typeof item === 'object' && typeof item.url === 'string') {
             pushImage(item, { category: 'gen', kind: 'image' });
           }
+        }
+      }
+    }
+
+    // Search results (ai_search / ai_search_v2): collect up to 8 thumbnail/cover image URLs safely
+    if (/^ai_search(?:_v\d+)?$|search_inspiration/i.test(toolName)) {
+      const searchItems = [
+        ...(Array.isArray(obj.items) ? obj.items : []),
+        ...(Array.isArray(obj.results) ? obj.results : []),
+        ...(Array.isArray(obj.hits) ? obj.hits : []),
+        ...(Array.isArray(obj.data?.items) ? obj.data.items : []),
+      ];
+      let added = 0;
+      for (const it of searchItems) {
+        if (added >= 8) break;
+        if (!it || typeof it !== 'object') continue;
+        const u = it.imageUrl || it.image_url || it.coverUrl || it.cover_url || it.thumbnail || it.url;
+        if (typeof u === 'string' && /^https?:\/\//i.test(u) && isImageUrlOrPath(u)) {
+          const before = found.length;
+          pushImage({ url: u, title: it.title || it.name || '', kind: 'image' }, { category: 'search', kind: 'image' });
+          if (found.length > before) added++;
         }
       }
     }
@@ -371,7 +483,11 @@ export function extractArtifactImages(value, { toolCallId = null, toolName = '',
   for (const item of targets) {
     if (!item || typeof item !== 'object') continue;
     if (item.artifact) collectFromArtifact(item.artifact);
-    if (item.content != null) collectFromContentJson(item.content);
+    if (item.content != null) {
+      collectFromContentJson(item.content);
+    } else {
+      collectFromContentJson(item);
+    }
   }
   return found;
 }
@@ -439,9 +555,19 @@ export function extractDeliveryArtifacts(unwrappedOut, args = null, extraPrefixe
 
 export function extractTextFromContent(content) {
   if (content == null) return '';
-  if (typeof content === 'string') return content;
+  if (typeof content === 'string') {
+    // Unwrap single JSON text block envelope `{"type":"text","text":"..."}` used by Desktop MCP/tool adapters
+    const t = content.trim();
+    if (t.startsWith('{') && t.endsWith('}') && t.includes('"type"') && t.includes('"text"')) {
+      const p = safeJsonParse(t);
+      if (p && typeof p === 'object' && !Array.isArray(p) && p.type === 'text' && typeof p.text === 'string') {
+        return p.text;
+      }
+    }
+    return content;
+  }
   const unwrapped = unwrapLangChainObject(content);
-  if (typeof unwrapped === 'string') return unwrapped;
+  if (typeof unwrapped === 'string') return extractTextFromContent(unwrapped);
   if (Array.isArray(unwrapped)) {
     const parts = [];
     for (const block of unwrapped) {
@@ -457,7 +583,7 @@ export function extractTextFromContent(content) {
   }
   if (typeof unwrapped === 'object') {
     if (typeof unwrapped.text === 'string') return unwrapped.text;
-    if (typeof unwrapped.content === 'string') return unwrapped.content;
+    if (typeof unwrapped.content === 'string') return extractTextFromContent(unwrapped.content);
     if (Array.isArray(unwrapped.content)) return extractTextFromContent(unwrapped.content);
     return JSON.stringify(unwrapped, null, 2);
   }

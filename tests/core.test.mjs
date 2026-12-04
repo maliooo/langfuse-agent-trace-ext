@@ -1211,3 +1211,154 @@ test('Project hints normalize cleanly and apply custom workspacePrefixes + extra
   );
   assert.equal(conv.rawTree.children[0].isNoise, true);
 });
+
+test('Running/incomplete trace without root span reconstructs orphan forest & general-purpose subagents', () => {
+  const obs = [
+    // All top-level nodes point to missing root `missing-root-1` (e.g. trace still running!)
+    { id: 'n0', parentObservationId: 'missing-root-1', traceId: 't-run-1', type: 'SPAN', name: '__start__', startTime: '2026-12-04T04:00:00Z' },
+    { id: 'mr1', parentObservationId: 'missing-root-1', traceId: 't-run-1', sessionId: 'sess-run-1', type: 'SPAN', name: 'model_request', startTime: '2026-12-04T04:00:01Z', latency: 2 },
+    {
+      id: 'g1',
+      parentObservationId: 'mr1',
+      traceId: 't-run-1',
+      type: 'GENERATION',
+      name: 'ChatOpenAI',
+      providedModelName: 'gpt-demo',
+      startTime: '2026-12-04T04:00:01.1Z',
+      latency: 1.9,
+      usageDetails: { input: 1000, output: 100, total: 1100 },
+      input: JSON.stringify([{ role: 'user', content: '打开blender，按图片建模\n\n<mcp>\n{"name":"blender"}\n</mcp>' }]),
+      output: JSON.stringify({ role: 'assistant', content: '', tool_calls: [{ id: 'tc-sub', name: 'task', args: { subname: '建模专家', sublabel: '测量尺寸' } }] }),
+    },
+    { id: 'tw1', parentObservationId: 'missing-root-1', traceId: 't-run-1', type: 'SPAN', name: 'tools', startTime: '2026-12-04T04:00:03Z', latency: 8 },
+    { id: 'task1', parentObservationId: 'tw1', traceId: 't-run-1', type: 'TOOL', name: 'task', startTime: '2026-12-04T04:00:03.1Z', latency: 7.8, output: 'done' },
+    // Nested DeepAgents subagent named `general-purpose` (not matching /LangGraph|agent/)
+    { id: 'subroot', parentObservationId: 'task1', traceId: 't-run-1', type: 'SPAN', name: 'general-purpose', startTime: '2026-12-04T04:00:03.2Z', latency: 7.5 },
+    { id: 'submr', parentObservationId: 'subroot', traceId: 't-run-1', type: 'SPAN', name: 'model_request', startTime: '2026-12-04T04:00:04Z', latency: 3 },
+    {
+      id: 'subg1',
+      parentObservationId: 'submr',
+      traceId: 't-run-1',
+      type: 'GENERATION',
+      name: 'ChatAnthropic',
+      providedModelName: 'deepseek-flash',
+      startTime: '2026-12-04T04:00:04.1Z',
+      latency: 2.8,
+      usageDetails: { input: 500, output: 80, total: 580 },
+      input: JSON.stringify([{ role: 'user', content: '测量尺寸' }]),
+      output: JSON.stringify({ role: 'assistant', content: '尺寸测量完成' }),
+    },
+  ];
+  const conv = parseTraceToConversation(obs);
+  assert.equal(conv.isSyntheticRoot, true);
+  assert.equal(conv.orphanCount, 3);
+  assert.equal(conv.opening.displayText, '打开blender，按图片建模');
+  assert.equal(conv.opening.contextBlocks[0].kind, 'mcp_context');
+  assert.equal(conv.steps.length, 1);
+  assert.equal(conv.steps[0].tools.length, 1);
+  assert.equal(conv.steps[0].tools[0].subagentConversation.steps.length, 1);
+  assert.equal(conv.steps[0].tools[0].subagentConversation.steps[0].generation.text, '尺寸测量完成');
+
+  // Standalone single-LLM trace whose root observation IS a GENERATION itself
+  const soloConv = parseTraceToConversation([
+    {
+      id: 'solo-g',
+      traceId: 't-solo-1',
+      isRootObservation: true,
+      type: 'GENERATION',
+      name: 'ChatOpenAI',
+      providedModelName: 'gpt-demo',
+      startTime: '2026-12-04T05:00:00Z',
+      latency: 1.2,
+      usageDetails: { input: 200, output: 40, total: 240 },
+      input: JSON.stringify([{ role: 'user', content: '起个标题' }]),
+      output: JSON.stringify({ role: 'assistant', content: '现代客厅方案' }),
+    },
+  ]);
+  assert.equal(soloConv.steps.length, 1);
+  assert.equal(soloConv.steps[0].generation.text, '现代客厅方案');
+});
+
+test('LangGraph Command unwrapping, Desktop generate_image urls, read_image image_url, ai_search_v2 & attachment-only opening', () => {
+  // Attachment-only opening must NOT fall back to raw XML
+  const attachOnly = parseOpeningMessage({
+    messages: [{ role: 'user', content: '<files>\n{"path":"/tmp/a.png","mime":"image/png"}\n</files>\n\n<date>\n当前日期：2026-12-04\n</date>' }],
+  });
+  assert.equal(attachOnly.displayText, '（仅发送附件 / 场景指令）');
+  assert.equal(attachOnly.attachedFiles.length, 1);
+  assert.equal(attachOnly.dateText, '2026-12-04');
+
+  const conv = parseTraceToConversation([
+    { id: 'r', traceId: 't-cmd-1', isRootObservation: true, type: 'SPAN', name: 'LangGraph', startTime: '2026-12-04T06:00:00Z', input: 'test' },
+    {
+      id: 't-search',
+      parentObservationId: 'r',
+      traceId: 't-cmd-1',
+      type: 'TOOL',
+      name: 'tool_search',
+      startTime: '2026-12-04T06:00:01Z',
+      output: JSON.stringify({
+        lg_name: 'Command',
+        update: {
+          promoted: { names: ['sketchup__eval_ruby', 'sketchup__export_scene'] },
+          messages: [{ lc: 1, type: 'constructor', id: ['langchain_core', 'messages', 'ToolMessage'], kwargs: { status: 'success', content: '已加载 2 个工具' } }],
+        },
+      }),
+    },
+    {
+      id: 't-gen',
+      parentObservationId: 'r',
+      traceId: 't-cmd-1',
+      type: 'TOOL',
+      name: 'generate_image',
+      startTime: '2026-12-04T06:00:02Z',
+      output: JSON.stringify({
+        lc: 1,
+        type: 'constructor',
+        id: ['langchain_core', 'messages', 'ToolMessage'],
+        kwargs: {
+          status: 'success',
+          content: JSON.stringify({ type: 'text', text: JSON.stringify({ summary: '已生成 1 张', urls: ['https://cdn.example.com/desk_gen.png'] }) }),
+        },
+      }),
+    },
+    {
+      id: 't-read-img',
+      parentObservationId: 'r',
+      traceId: 't-cmd-1',
+      type: 'TOOL',
+      name: 'read_image',
+      startTime: '2026-12-04T06:00:03Z',
+      output: JSON.stringify({
+        content: [
+          { type: 'text', text: '图片 URL：https://cdn.example.com/read_img.png' },
+          { type: 'image_url', image_url: { url: 'https://cdn.example.com/read_img.png' } },
+        ],
+      }),
+    },
+    {
+      id: 't-ais',
+      parentObservationId: 'r',
+      traceId: 't-cmd-1',
+      type: 'TOOL',
+      name: 'ai_search_v2',
+      startTime: '2026-12-04T06:00:04Z',
+      output: JSON.stringify({
+        type: 'text',
+        text: JSON.stringify({ total: 2, items: [{ title: '案例1', imageUrl: 'https://cdn.example.com/ref1.jpg' }] }),
+      }),
+    },
+  ]);
+
+  const [ts, tg, tr, ta] = conv.steps[0].tools;
+  assert.equal(ts.outputText, '已加载 2 个工具');
+  assert.ok(ts.summary.includes('sketchup__eval_ruby'));
+  assert.equal(tg.media.length, 1);
+  assert.equal(tg.media[0].url, 'https://cdn.example.com/desk_gen.png');
+  assert.equal(tr.semanticKind, 'file_read');
+  assert.equal(tr.media.length, 1);
+  assert.equal(tr.media[0].url, 'https://cdn.example.com/read_img.png');
+  assert.equal(ta.semanticKind, 'search');
+  assert.equal(ta.media.length, 1);
+  assert.equal(ta.media[0].tagKind, 'search');
+});

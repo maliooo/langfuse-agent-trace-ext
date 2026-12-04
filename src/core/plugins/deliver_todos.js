@@ -12,6 +12,8 @@ const REGULATION_LABELS = {
   retrieve_regulation_chunks: { title: '检索规范片段', badge: '📚 检索规范', tone: 'blue' },
 };
 
+const AI_SEARCH_RE = /^ai_search(?:_v\d+)?$/i;
+
 export const deliverTodosPlugin = {
   id: 'deliver-todos-interaction',
   match({ name, unwrappedOut }) {
@@ -22,7 +24,7 @@ export const deliverTodosPlugin = {
       name === 'ask_user' ||
       name === 'create_canvas_generator' ||
       name === 'text_search' ||
-      name === 'ai_search' ||
+      AI_SEARCH_RE.test(name) ||
       name === 'search_inspiration' ||
       name === 'search_project_files' ||
       Boolean(REGULATION_LABELS[name])
@@ -131,21 +133,29 @@ export const deliverTodosPlugin = {
       };
     }
 
-    // 6. Search tools
-    if (name === 'text_search' || name === 'ai_search' || name === 'search_inspiration' || name === 'search_project_files') {
+    // 6. Search tools (including ai_search, ai_search_v2, ai_search_v3)
+    if (name === 'text_search' || AI_SEARCH_RE.test(name) || name === 'search_inspiration' || name === 'search_project_files') {
       const q = args?.queryText || args?.query || args?.keyword || '';
-      const parsedContent = safeJsonParse(unwrappedOut?.content);
-      const total = unwrappedOut?.artifact?.total ?? parsedContent?.total;
-      const labelMap = {
-        text_search: '站内搜索',
-        ai_search: '全网搜索',
-        search_inspiration: '灵感检索',
-        search_project_files: '项目文件检索',
-      };
+      const rawContent = safeJsonParse(unwrappedOut?.content ?? unwrappedOut);
+      const innerContent = rawContent?.type === 'text' && typeof rawContent?.text === 'string'
+        ? safeJsonParse(rawContent.text)
+        : rawContent;
+      const total =
+        unwrappedOut?.artifact?.total ??
+        innerContent?.total ??
+        (Array.isArray(innerContent?.items) ? innerContent.items.length : null) ??
+        (Array.isArray(innerContent?.results) ? innerContent.results.length : null);
+      const label = AI_SEARCH_RE.test(name)
+        ? '全网搜索'
+        : name === 'text_search'
+          ? '站内搜索'
+          : name === 'search_inspiration'
+            ? '灵感检索'
+            : '项目文件检索';
       return {
         semanticKind: 'search',
-        summary: `${labelMap[name] || name}${q ? ` · ${String(q).slice(0, 50)}` : ''}`,
-        badge: { text: `🔎 ${Number.isFinite(Number(total)) ? `${total} 条结果` : (labelMap[name] || '搜索')}`, tone: 'teal' },
+        summary: `${label}${q ? ` · ${String(q).slice(0, 50)}` : ''}`,
+        badge: { text: `🔎 ${Number.isFinite(Number(total)) && total !== null ? `${total} 条结果` : label}`, tone: 'teal' },
       };
     }
 

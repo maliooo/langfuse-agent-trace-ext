@@ -1781,3 +1781,5 @@ body.narrow-mode .compare-grid { grid-template-columns: 1fr; }
   font-size: 11.5px;
   line-height: 1.5;
 }
+
+.media-tag-search { background: #64748b; color: #fff; }

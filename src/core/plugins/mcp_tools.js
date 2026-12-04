@@ -76,11 +76,17 @@ export const mcpToolsPlugin = {
 
     if (name === 'tool_search') {
       const q = args?.query || args?.keyword || '';
-      const loaded = unwrappedOut?.artifact?.loaded;
-      const loadedTxt = Number.isFinite(Number(loaded)) ? `已加载 ${loaded} 个` : '动态加载工具';
+      const promotedNames = Array.isArray(unwrappedOut?.update?.promoted?.names)
+        ? unwrappedOut.update.promoted.names
+        : [];
+      const loaded = unwrappedOut?.artifact?.loaded ?? (promotedNames.length > 0 ? promotedNames.length : null);
+      const loadedTxt = Number.isFinite(Number(loaded)) && loaded !== null ? `已加载 ${loaded} 个` : '动态加载工具';
+      const detail = promotedNames.length > 0
+        ? promotedNames.slice(0, 3).join(', ') + (promotedNames.length > 3 ? ` 等 ${promotedNames.length} 个` : '')
+        : (q ? String(q).slice(0, 60) : '');
       return {
         semanticKind: 'mcp_discovery',
-        summary: `加载工具${q ? ` · ${String(q).slice(0, 60)}` : ''}`,
+        summary: `加载工具${detail ? ` · ${detail}` : ''}`,
         badge: { text: `🧰 ${loadedTxt}`, tone: 'indigo' },
       };
     }

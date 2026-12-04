@@ -97,7 +97,17 @@ export const imageDrawAndCorePlugin = {
       };
     }
 
-    // 4. read_schema / read_rewrite_doc / get_image_by_taskid
+    // 4. read_image / get_image_by_taskid / read_schema / read_rewrite_doc
+    if (name === 'read_image') {
+      const target = args?.url || args?.image_url || args?.path || '';
+      const short = target ? pathBasename(target) : '';
+      return {
+        semanticKind: 'file_read',
+        summary: `视觉看图${short ? ` ${short}` : ''}`,
+        badge: { text: `👁 视觉加载${media.length > 0 ? ` (${media.length}图)` : ''}`, tone: 'teal' },
+      };
+    }
+
     if (name === 'get_image_by_taskid') {
       const taskId = args?.task_id || args?.taskId || parsedOutJson?.task_id || '';
       const count = media.length;

@@ -372,11 +372,87 @@ function buildTree(observations) {
     list.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
   }
 
-  const rootObs =
+  const explicitRoot =
     observations.find((o) => o.isRootObservation) ||
     observations.find((o) => !o.parentObservationId) ||
-    observations[0] ||
     null;
+
+  // Detect orphan forest (e.g. live running trace or crashed/aborted trace whose root span was not exported yet)
+  const orphans = observations.filter((o) => !o.parentObservationId || !byId.has(o.parentObservationId));
+
+  let rootObs = explicitRoot;
+  if (!rootObs || (orphans.length > 1 && (childrenByParent.get(rootObs.id)?.length || 0) === 0)) {
+    // Pick the missing parent ID shared by the most orphans (or synthesize a stable virtual root)
+    const missingCounts = new Map();
+    for (const o of orphans) {
+      if (o.parentObservationId && !byId.has(o.parentObservationId)) {
+        missingCounts.set(o.parentObservationId, (missingCounts.get(o.parentObservationId) || 0) + 1);
+      }
+    }
+    let syntheticId = '__synthetic_root__';
+    let bestCnt = 0;
+    for (const [pid, cnt] of missingCounts.entries()) {
+      if (cnt > bestCnt) {
+        bestCnt = cnt;
+        syntheticId = pid;
+      }
+    }
+
+    const sortedAll = [...observations].sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+    const first = sortedAll[0];
+    const startMs = first?.startTime ? Date.parse(first.startTime) : NaN;
+    let maxEndMs = startMs;
+    for (const o of observations) {
+      const t = Date.parse(o.endTime || o.startTime || '');
+      if (Number.isFinite(t) && (!Number.isFinite(maxEndMs) || t > maxEndMs)) maxEndMs = t;
+    }
+    const elapsedSec =
+      Number.isFinite(startMs) && Number.isFinite(maxEndMs) && maxEndMs > startMs
+        ? (maxEndMs - startMs) / 1000
+        : 0;
+
+    // Recover metadata/session/user from whichever observation carries them
+    const metaCarrier =
+      observations.find((o) => extractTurnIdFromMetadata(o.metadata)) ||
+      observations.find((o) => o.sessionId) ||
+      first;
+
+    // Recover opening user message from the earliest GENERATION input if root input is absent
+    let recoveredInput = null;
+    const firstGen = sortedAll.find((o) => o.type === 'GENERATION' && o.input);
+    if (firstGen) {
+      const { conversationMessages } = splitGenerationInput(firstGen.input);
+      const firstUser = conversationMessages.find((m) => m && (m.role === 'user' || m.type === 'human'));
+      if (firstUser) {
+        recoveredInput = { messages: [firstUser] };
+      }
+    }
+
+    rootObs = {
+      id: syntheticId,
+      parentObservationId: null,
+      isRootObservation: true,
+      isSyntheticRoot: true,
+      traceId: first?.traceId || '',
+      projectId: first?.projectId || '',
+      sessionId: metaCarrier?.sessionId || '',
+      userId: metaCarrier?.userId || '',
+      type: 'SPAN',
+      name: 'LangGraph',
+      startTime: first?.startTime || null,
+      endTime: sortedAll[sortedAll.length - 1]?.endTime || sortedAll[sortedAll.length - 1]?.startTime || null,
+      latency: elapsedSec,
+      metadata: metaCarrier?.metadata || {},
+      tags: metaCarrier?.tags || [],
+      input: recoveredInput,
+      output: null,
+      orphanCount: orphans.length,
+    };
+
+    const sortedOrphans = [...orphans].sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+    byId.set(rootObs.id, rootObs);
+    childrenByParent.set(rootObs.id, sortedOrphans);
+  }
 
   return { byId, childrenByParent, rootObs };
 }
@@ -554,9 +630,19 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
 
     const toolChildren = childrenByParent.get(toolObs.id) || [];
     if (toolChildren.length > 0 && depth < 4) {
-      const subRoot =
-        toolChildren.find((c) => (c.type === 'CHAIN' || c.type === 'SPAN') && /LangGraph|agent/i.test(c.name || '')) ||
-        toolObs;
+      // Pick the child CHAIN/SPAN/AGENT with the most descendants (handles `CHAIN:general-purpose`,
+      // `SPAN:general-purpose`, `CHAIN:LangGraph`, or custom subagent names cleanly!)
+      let subRoot = null;
+      let bestScore = -1;
+      for (const c of toolChildren) {
+        if (c.type !== 'CHAIN' && c.type !== 'SPAN' && c.type !== 'AGENT') continue;
+        const directCnt = (childrenByParent.get(c.id) || []).length;
+        if (directCnt > bestScore) {
+          bestScore = directCnt;
+          subRoot = c;
+        }
+      }
+      if (!subRoot || bestScore <= 0) subRoot = toolObs;
       const subConv = buildConversationForScope(subRoot, tree, globalSeenMedia, depth + 1, ctx);
       if (subConv.steps.length > 0) {
         tool.subagentConversation = subConv;
@@ -578,6 +664,11 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
       steps.push(currentStep);
     }
     currentStep.tools.push(tool);
+  }
+
+  // Standalone single-LLM trace whose root observation IS a GENERATION itself
+  if (scopeRoot.type === 'GENERATION') {
+    handleGeneration(scopeRoot, null);
   }
 
   // Walk direct children of scopeRoot (both Python CHAIN and JS SPAN structures)
@@ -694,6 +785,8 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
 
   return {
     rootObsId: scopeRoot.id,
+    isSyntheticRoot: Boolean(scopeRoot.isSyntheticRoot),
+    orphanCount: Number(scopeRoot.orphanCount || 0),
     traceId: scopeRoot.traceId,
     sessionId: scopeRoot.sessionId || rootMeta.thread_id || '',
     userId: scopeRoot.userId || '',
@@ -912,7 +1005,7 @@ export function pickDefaultComparePair(mediaList) {
   if (rightIdx < 0) {
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i];
-      if (m?.tagKind === 'annot' || m?.tagKind === 'mask' || m?.tagKind === 'grid' || m?.tagKind === 'check') {
+      if (m?.tagKind === 'annot' || m?.tagKind === 'mask' || m?.tagKind === 'grid' || m?.tagKind === 'check' || m?.tagKind === 'search') {
         continue;
       }
       const t = textOf(m);
@@ -926,6 +1019,15 @@ export function pickDefaultComparePair(mediaList) {
   if (rightIdx < 0) {
     for (let i = list.length - 1; i >= 0; i--) {
       if (list[i]?.tagKind === 'viewport') {
+        rightIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (rightIdx < 0) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]?.tagKind !== 'search' && i !== leftIdx) {
         rightIdx = i;
         break;
       }
