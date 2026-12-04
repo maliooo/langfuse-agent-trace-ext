@@ -1362,3 +1362,118 @@ test('LangGraph Command unwrapping, Desktop generate_image urls, read_image imag
   assert.equal(ta.media.length, 1);
   assert.equal(ta.media[0].tagKind, 'search');
 });
+
+test('Opening input images cross-link to read_file media (uploadedImages + <files> Windows paths, no duplicates)', () => {
+  // 1. design_image style: root input only passes local path, Step 1 read_file captures langfuseMedia
+  const conv = parseTraceToConversation([
+    {
+      id: 'r1',
+      traceId: 't-open-img-1',
+      isRootObservation: true,
+      type: 'CHAIN',
+      name: 'LangGraph',
+      startTime: '2026-12-04T06:00:00Z',
+      input: JSON.stringify({
+        messages: [
+          {
+            role: 'user',
+            content:
+              '用户需求：生成一张夜景。\n本轮输入图片：\n- 图1（sample_building.jpeg）：`"/home/user/workspace/uploads/sample_building.jpeg"`\n<scene tool="智能生图">\nentry: image\ndrawMode: pro\n</scene>',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'g1',
+      parentObservationId: 'r1',
+      traceId: 't-open-img-1',
+      type: 'GENERATION',
+      name: 'ReasoningChatOpenAI',
+      model: 'google/gemini-4-neon',
+      startTime: '2026-12-04T06:00:01Z',
+      output: JSON.stringify({
+        tool_calls: [{ id: 'tc1', name: 'read_file', args: { file_path: '/home/user/workspace/uploads/sample_building.jpeg' } }],
+      }),
+    },
+    {
+      id: 't1',
+      parentObservationId: 'r1',
+      traceId: 't-open-img-1',
+      type: 'TOOL',
+      name: 'read_file',
+      startTime: '2026-12-04T06:00:02Z',
+      metadata: { tool_call_id: 'tc1' },
+      input: JSON.stringify({ file_path: '/home/user/workspace/uploads/sample_building.jpeg' }),
+      output: JSON.stringify({
+        content: [
+          { type: 'image_url', image_url: { url: '@@@langfuseMedia:type=image/jpeg|id=media-input-123|source=base64_data_uri@@@' } },
+        ],
+      }),
+    },
+    {
+      id: 't2',
+      parentObservationId: 'r1',
+      traceId: 't-open-img-1',
+      type: 'TOOL',
+      name: 'generate_image',
+      startTime: '2026-12-04T06:00:10Z',
+      output: JSON.stringify({
+        artifact: {
+          category: 'gen',
+          images: [{ url: 'https://cdn.example.com/out_night.png', path: 'work/t1/out_night.png' }],
+        },
+      }),
+    },
+  ]);
+
+  assert.equal(conv.opening.uploadedImages.length, 1);
+  assert.equal(conv.opening.uploadedImages[0].mediaId, 'media-input-123');
+  assert.equal(conv.opening.media.length, 1);
+  assert.equal(conv.opening.media[0].mediaId, 'media-input-123');
+  assert.equal(conv.opening.media[0].tag, '输入原图');
+  assert.equal(conv.opening.media[0].tagKind, 'input');
+  // No duplicate entry in allMedia; input image promoted to index 0 with 输入原图 tag
+  assert.equal(conv.allMedia.length, 2);
+  assert.equal(conv.allMedia[0].mediaId, 'media-input-123');
+  assert.equal(conv.allMedia[0].tag, '输入原图');
+  const pair = pickDefaultComparePair(conv.allMedia);
+  assert.equal(pair.leftIdx, 0);
+  assert.equal(pair.rightIdx, 1);
+
+  // 2. Desktop <files> Windows backslash path matched against read_file forward-slash path
+  const deskConv = parseTraceToConversation([
+    {
+      id: 'dr1',
+      traceId: 't-open-img-2',
+      isRootObservation: true,
+      type: 'SPAN',
+      name: 'LangGraph',
+      startTime: '2026-12-04T06:00:00Z',
+      input: JSON.stringify({
+        messages: [
+          {
+            role: 'user',
+            content: '按图建模\n<files>\n{"path":"C:\\\\Users\\\\demo\\\\uploads\\\\ref_room.png","mime":"image/png"}\n</files>',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'dt1',
+      parentObservationId: 'dr1',
+      traceId: 't-open-img-2',
+      type: 'TOOL',
+      name: 'read_file',
+      startTime: '2026-12-04T06:00:01Z',
+      input: JSON.stringify({ file_path: 'C:/Users/demo/uploads/ref_room.png' }),
+      output: JSON.stringify({
+        content: '@@@langfuseMedia:type=image/png|id=media-desk-456|source=base64_data_uri@@@',
+      }),
+    },
+  ]);
+
+  assert.equal(deskConv.opening.attachedFiles.length, 1);
+  assert.equal(deskConv.opening.attachedFiles[0].mediaId, 'media-desk-456');
+  assert.equal(deskConv.opening.media.length, 1);
+  assert.equal(deskConv.opening.media[0].mediaId, 'media-desk-456');
+});

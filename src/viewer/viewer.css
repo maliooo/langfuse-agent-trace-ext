@@ -733,6 +733,18 @@ body {
 .pill-blue { background: rgba(59, 130, 246, 0.14); color: #2563eb; }
 [data-theme="dark"] .pill-blue { color: #60a5fa; }
 .pill-gray { background: var(--surface-3); color: var(--muted); }
+.pill-clickable {
+  border: 1px solid currentColor;
+  font-family: inherit;
+  cursor: zoom-in;
+  transition: transform 0.12s, box-shadow 0.14s, filter 0.14s;
+}
+.pill-clickable:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.12);
+  filter: brightness(0.95);
+}
+.user-card .media-strip { margin-top: 10px; }
 
 .user-text {
   font-size: 14.5px;
@@ -981,6 +993,7 @@ body {
 .media-tag-grid { background: rgba(37, 99, 235, 0.9); }
 .media-tag-gen { background: rgba(5, 150, 105, 0.92); }
 .media-tag-output { background: rgba(79, 70, 229, 0.92); }
+.media-tag-input { background: rgba(13, 148, 136, 0.94); }
 .media-tag-look { background: rgba(13, 148, 136, 0.9); }
 .media-thumb-cap {
   padding: 5px 8px;

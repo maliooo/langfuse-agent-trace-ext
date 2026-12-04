@@ -13,6 +13,7 @@ import {
   extractArtifactImages,
   extractTextFromContent,
   shortenWorkspacePath,
+  pathBasename,
   compileExtraNoisePatterns,
   isModelWrapperObservation,
   isToolsWrapperObservation,
@@ -469,6 +470,143 @@ function extractUsage(obs) {
   return { input, output, cacheRead, cacheWrite, reasoning, total, langfuseCost };
 }
 
+function normalizeMediaMatchPath(p, extraPrefixes = []) {
+  if (!p) return '';
+  let s = String(p).trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/');
+  if (/^https?:\/\//i.test(s)) {
+    try { s = new URL(s).pathname; } catch {}
+  }
+  s = shortenWorkspacePath(s, extraPrefixes);
+  return s.replace(/^\.\/+/, '').replace(/^\/+/, '').toLowerCase();
+}
+
+/**
+ * Match a user-uploaded / attached image reference (`{ path, name, url, mediaId }`)
+ * against resolved media entries collected across a trace or session.
+ */
+export function findMatchingMediaForRef(ref, mediaList, extraPrefixes = []) {
+  if (!ref || !Array.isArray(mediaList) || mediaList.length === 0) return null;
+  if (ref.mediaId) {
+    const direct = mediaList.find((m) => m && m.mediaId === ref.mediaId);
+    if (direct) return direct;
+  }
+  if (ref.url && /^https?:\/\//i.test(ref.url)) {
+    const byUrl = mediaList.find((m) => m && (m.url === ref.url || m.mediaId === `url:${ref.url}`));
+    if (byUrl) return byUrl;
+  }
+
+  const refPath = normalizeMediaMatchPath(ref.path || '', extraPrefixes);
+  const refBase = String(pathBasename(ref.path || ref.name || '') || '').trim().toLowerCase();
+  const hasImgExt = /\.(png|jpe?g|webp|gif|bmp|avif|jfif)$/i.test(refBase);
+
+  // Exclude anonymous `Step N 视觉输入` tokens that have no path/name/url metadata
+  const candidates = mediaList.filter((m) => m && (m.pathHint || m.path || m.name || m.url));
+  if (candidates.length === 0) return null;
+
+  // 1. Exact normalized path match
+  if (refPath) {
+    const exact = candidates.find((m) => {
+      const mp = normalizeMediaMatchPath(m.pathHint || m.path || '', extraPrefixes);
+      return mp && mp === refPath;
+    });
+    if (exact) return exact;
+
+    // 2. Suffix path match (e.g. `uploads/foo.jpg` vs `/abs/workspace/uploads/foo.jpg`)
+    const suffix = candidates.find((m) => {
+      const mp = normalizeMediaMatchPath(m.pathHint || m.path || '', extraPrefixes);
+      return mp && (mp.endsWith(`/${refPath}`) || refPath.endsWith(`/${mp}`));
+    });
+    if (suffix) return suffix;
+  }
+
+  // 3. Exact basename match (requires explicit image extension to avoid false positives)
+  if (refBase && hasImgExt) {
+    const matches = candidates.filter((m) => {
+      const mb1 = String(pathBasename(m.pathHint || m.path || '') || '').trim().toLowerCase();
+      const mb2 = String(pathBasename(m.name || '') || '').trim().toLowerCase();
+      return (mb1 && mb1 === refBase) || (mb2 && mb2 === refBase);
+    });
+    if (matches.length > 0) {
+      const inUploads = matches.find((m) => /(?:^|\/)uploads\//i.test(String(m.pathHint || m.path || '').replace(/\\/g, '/')));
+      return inUploads || matches[0];
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Backfill `opening.media` and attach `mediaId` / `url` onto `opening.uploadedImages` &
+ * image `opening.attachedFiles` when the root span only recorded local workspace paths
+ * while a downstream `read_file` / `read_image` / artifact tool captured the actual image.
+ */
+function linkOpeningInputMedia(opening, allMedia, extraPrefixes = []) {
+  if (!opening || !Array.isArray(allMedia)) return;
+  if (!Array.isArray(opening.media)) opening.media = [];
+  const seenOpeningIds = new Set(opening.media.map((m) => m.mediaId));
+
+  const refs = [];
+  for (const im of opening.uploadedImages || []) {
+    refs.push({ obj: im, label: `[输入原图] 图${im.index}: ${im.name}` });
+  }
+  for (const f of opening.attachedFiles || []) {
+    if (f?.isImage) {
+      refs.push({ obj: f, label: `[输入原图] ${f.name}` });
+    }
+  }
+
+  const promotedInputIds = new Set();
+  for (const { obj, label } of refs) {
+    if (obj.url && /^https?:\/\//i.test(obj.url)) {
+      const urlId = `url:${obj.url}`;
+      if (!obj.mediaId) obj.mediaId = urlId;
+      if (seenOpeningIds.has(urlId)) {
+        promotedInputIds.add(urlId);
+        continue;
+      }
+    }
+    const matched = findMatchingMediaForRef(obj, allMedia, extraPrefixes);
+    if (!matched) continue;
+
+    obj.mediaId = matched.mediaId;
+    if (matched.url && !obj.url) obj.url = matched.url;
+    if (matched.mime && !obj.mime) obj.mime = matched.mime;
+
+    if (!seenOpeningIds.has(matched.mediaId)) {
+      seenOpeningIds.add(matched.mediaId);
+      opening.media.push({
+        ...matched,
+        stepIndex: 0,
+        tag: '输入原图',
+        tagKind: 'input',
+        label,
+        pathHint: obj.path || matched.pathHint || null,
+      });
+    }
+
+    if (!matched.tag || matched.tag === '视觉看图' || matched.tag === '产物图片') {
+      matched.tag = '输入原图';
+      matched.tagKind = 'input';
+    }
+    if (!matched.label || !matched.label.startsWith('[')) {
+      matched.label = label;
+    }
+    promotedInputIds.add(matched.mediaId);
+  }
+
+  // Keep linked user-input images at the front of allMedia so 双图对比 picks 输入原图 on the left
+  if (promotedInputIds.size > 0) {
+    const front = [];
+    const rest = [];
+    for (const m of allMedia) {
+      if (promotedInputIds.has(m.mediaId)) front.push(m);
+      else rest.push(m);
+    }
+    allMedia.length = 0;
+    allMedia.push(...front, ...rest);
+  }
+}
+
 /**
  * Recursively convert a subtree rooted at `scopeRoot` into a structured Agent Conversation.
  * Handles top-level traces AND nested subagent (`task`) subgraphs across Python & JS SDKs.
@@ -537,6 +675,35 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     prevMsgCount = conversationMessages.length;
 
     const newMedia = [];
+    // If the root span stripped binary images but Step 1's current user message carries them inline, attach to opening.media
+    if (steps.length === 0 && opening.media.length === 0 && conversationMessages.length > 0) {
+      let lastUserMsg = null;
+      for (let i = conversationMessages.length - 1; i >= 0; i--) {
+        const cm = conversationMessages[i];
+        if (cm && (cm.role === 'user' || cm.type === 'human')) {
+          lastUserMsg = cm;
+          break;
+        }
+      }
+      if (lastUserMsg) {
+        const inlineUserToks = extractMediaTokens(lastUserMsg);
+        for (const m of inlineUserToks) {
+          if (!globalSeenMedia.has(m.mediaId)) {
+            globalSeenMedia.add(m.mediaId);
+            const item = {
+              ...m,
+              stepIndex: 0,
+              tag: '输入原图',
+              tagKind: 'input',
+              label: '[输入原图] 用户输入图片',
+              pathHint: null,
+            };
+            opening.media.push(item);
+            allMedia.push(item);
+          }
+        }
+      }
+    }
     for (const m of extractMediaTokens(newMessages)) {
       if (!globalSeenMedia.has(m.mediaId)) {
         globalSeenMedia.add(m.mediaId);
@@ -758,6 +925,7 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
   }
 
   for (const s of steps) delete s._callArgsById;
+  linkOpeningInputMedia(opening, allMedia, extraPrefixes);
 
   // Determine final answer text
   let finalAnswer = '';

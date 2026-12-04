@@ -6,6 +6,7 @@ import {
   splitGenerationInput,
   extractTextFromContent,
   pickDefaultComparePair,
+  findMatchingMediaForRef,
   VERIFIER_STAGE2_LABELS,
 } from '../core/trace_parser.js';
 import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
@@ -138,10 +139,75 @@ function getMediaUrl(m) {
   return m.url || state.mediaMap[m.mediaId]?.url || '';
 }
 
+function collectAllLoadedSessionMedia(primaryConv) {
+  const list = [];
+  const seen = new Set();
+  const addFrom = (c) => {
+    if (!c) return;
+    for (const m of [...(c.opening?.media || []), ...(c.allMedia || [])]) {
+      if (m?.mediaId && !seen.has(m.mediaId)) {
+        seen.add(m.mediaId);
+        list.push(m);
+      }
+    }
+  };
+  addFrom(primaryConv);
+  for (const entry of state.loadedTraces.values()) {
+    addFrom(entry?.conversation);
+  }
+  return list;
+}
+
+function findOpeningMediaForRef(ref, conv) {
+  if (!ref) return null;
+  const pool = collectAllLoadedSessionMedia(conv);
+  return findMatchingMediaForRef(ref, pool);
+}
+
+function collectOpeningDisplayMedia(conv) {
+  const op = conv?.opening;
+  if (!op) return [];
+  const list = [];
+  const seen = new Set();
+  const push = (m) => {
+    if (!m?.mediaId || seen.has(m.mediaId)) return;
+    seen.add(m.mediaId);
+    list.push(m);
+  };
+  for (const m of op.media || []) push(m);
+  // Cross-trace fallback: if Pass 2 / Retry didn't re-read an uploaded image, borrow from loaded session traces
+  for (const im of op.uploadedImages || []) {
+    const matched = findOpeningMediaForRef(im, conv);
+    if (matched) {
+      push({
+        ...matched,
+        stepIndex: 0,
+        tag: '输入原图',
+        tagKind: 'input',
+        label: `[输入原图] 图${im.index}: ${im.name}`,
+      });
+    }
+  }
+  for (const f of op.attachedFiles || []) {
+    if (!f?.isImage) continue;
+    const matched = findOpeningMediaForRef(f, conv);
+    if (matched) {
+      push({
+        ...matched,
+        stepIndex: 0,
+        tag: '输入原图',
+        tagKind: 'input',
+        label: `[输入原图] ${f.name}`,
+      });
+    }
+  }
+  return list;
+}
+
 async function resolveMediaForActive() {
   const missingSet = new Set();
   for (const conv of activeConversations()) {
-    for (const m of conv.allMedia || []) {
+    for (const m of [...(conv.allMedia || []), ...collectOpeningDisplayMedia(conv)]) {
       if (!m.url && m.mediaId && !state.mediaMap[m.mediaId]?.url) {
         missingSet.add(m.mediaId);
       }
@@ -1194,19 +1260,53 @@ function renderSingleConversation(conv, idx, total) {
   }
   if (op.uploadedImages?.length) {
     for (const im of op.uploadedImages) {
-      pillItems.push(`<span class="pill pill-teal" title="${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)}</span>`);
+      const matched = findOpeningMediaForRef(im, conv);
+      const url = getMediaUrl(matched || im);
+      const cap = `[输入原图] 图${im.index}: ${im.name}`;
+      if (url) {
+        pillItems.push(
+          `<button type="button" class="pill pill-teal pill-clickable" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" title="点击放大查看输入原图 · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} 🔍</button>`,
+        );
+      } else if (matched?.mediaId || im.mediaId) {
+        pillItems.push(
+          `<span class="pill pill-teal" title="正在加载输入原图… · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} ⏳</span>`,
+        );
+      } else {
+        pillItems.push(
+          `<span class="pill pill-teal" title="${escapeHtml(im.path)}（当前 Trace 中未捕获此图二进制或 URL）">🖼 图${im.index}: ${escapeHtml(im.name)}</span>`,
+        );
+      }
     }
   }
   if (op.attachedFiles?.length) {
     for (const f of op.attachedFiles) {
       const ico = f.isImage ? '🖼' : '📄';
-      pillItems.push(`<span class="pill pill-blue" title="${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)}</span>`);
+      if (f.isImage) {
+        const matched = findOpeningMediaForRef(f, conv);
+        const url = getMediaUrl(matched || f);
+        const cap = `[输入原图] ${f.name}`;
+        if (url) {
+          pillItems.push(
+            `<button type="button" class="pill pill-blue pill-clickable" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" title="点击放大查看输入原图 · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} 🔍</button>`,
+          );
+          continue;
+        } else if (matched?.mediaId || f.mediaId) {
+          pillItems.push(
+            `<span class="pill pill-blue" title="正在加载输入原图… · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} ⏳</span>`,
+          );
+          continue;
+        }
+      }
+      pillItems.push(
+        `<span class="pill pill-blue" title="${escapeHtml(f.path)}${f.isImage ? '（当前 Trace 中未捕获此图二进制或 URL）' : ''}">${ico} ${escapeHtml(f.name)}</span>`,
+      );
     }
   }
   if (op.dateText) {
     pillItems.push(`<span class="pill pill-gray">📅 ${escapeHtml(op.dateText)}</span>`);
   }
   const extraPills = pillItems.length ? `<div class="scene-row">${pillItems.join('')}</div>` : '';
+  const openingMediaList = collectOpeningDisplayMedia(conv);
 
   const ctxBlocksHtml = (op.contextBlocks || [])
     .map(
@@ -1226,7 +1326,7 @@ function renderSingleConversation(conv, idx, total) {
       </div>
       <div class="user-text">${escapeHtml(op.displayText)}</div>
       ${extraPills}
-      ${op.media?.length ? renderMediaStrip(op.media) : ''}
+      ${openingMediaList.length ? renderMediaStrip(openingMediaList) : ''}
       ${ctxBlocksHtml}
       ${op.systemNotes ? `<details class="opening-ctx-box"><summary>查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
     </section>`);
