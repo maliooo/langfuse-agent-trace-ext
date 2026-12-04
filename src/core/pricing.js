@@ -228,7 +228,7 @@ function scaleBreakdown(b, factor) {
 /**
  * Calculate cost for a single LLM generation step across CNY, USD, and Points.
  */
-export function calculateGenerationCost(gen, pricing) {
+export function calculateGenerationCost(gen, pricing, { defaultProvider = '' } = {}) {
   const cfg = normalizePricingConfig(pricing);
   const usage = gen?.usage || {};
   const input = Math.max(0, Number(usage.input || 0));
@@ -236,10 +236,11 @@ export function calculateGenerationCost(gen, pricing) {
   const cacheRead = Math.max(0, Number(usage.cacheRead || 0));
   const cacheWrite = Math.max(0, Number(usage.cacheWrite || 0));
   const reasoning = Math.max(0, Number(usage.reasoning || 0));
-  const lfUsdCost = toNonNegNumber(gen?.langfuseCost ?? usage.langfuseCost ?? 0);
+  const lfRawCost = toNonNegNumber(gen?.langfuseCost ?? usage.langfuseCost ?? 0);
+  const lfCostCurrency = String(gen?.langfuseCostCurrency || '').trim().toUpperCase();
 
   const { rule, matchedBy } = resolveModelPrice(cfg, {
-    provider: gen?.provider || '',
+    provider: gen?.provider || defaultProvider || '',
     model: gen?.model || '',
   });
 
@@ -251,7 +252,7 @@ export function calculateGenerationCost(gen, pricing) {
   const ptsUnit = cfg.points.unitPriceCny;
   const ptsFactor = ptsUnit > 0 ? mult / ptsUnit : 0;
 
-  if (isStrongLocalMatch || (rule && matchedBy === 'default' && lfUsdCost <= 0)) {
+  if (isStrongLocalMatch || (rule && matchedBy === 'default' && lfRawCost <= 0)) {
     const inP = rule.inputPer1k;
     const outP = rule.outputPer1k;
     const crP = rule.cacheReadPer1k > 0 ? rule.cacheReadPer1k : inP;
@@ -301,18 +302,20 @@ export function calculateGenerationCost(gen, pricing) {
     };
   }
 
-  if (lfUsdCost > 0) {
+  if (lfRawCost > 0) {
+    const isNativeCny = lfCostCurrency === 'CNY';
     const hasLocalCny = isPricingPopulated(cfg) && cfg.currency === 'CNY';
-    const costCny = lfUsdCost * cfg.usdToCny;
-    const cost = hasLocalCny ? costCny : lfUsdCost;
-    const currency = hasLocalCny ? 'CNY' : 'USD';
-    const symbol = hasLocalCny ? cfg.symbol : '$';
+    const costCny = isNativeCny ? lfRawCost : lfRawCost * cfg.usdToCny;
+    const costUsd = isNativeCny ? lfRawCost / cfg.usdToCny : lfRawCost;
+    const cost = (hasLocalCny || isNativeCny) ? costCny : costUsd;
+    const currency = (hasLocalCny || isNativeCny) ? 'CNY' : 'USD';
+    const symbol = currency === 'CNY' ? '¥' : '$';
     const zeroB = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 };
     return {
       hasCost: true,
       cost,
       costCny,
-      costUsd: lfUsdCost,
+      costUsd,
       points: costCny * ptsFactor,
       pointsLabel: cfg.points.label,
       profitMultiplier: mult,
@@ -395,10 +398,11 @@ export function calculateConversationsCost(conversations, pricing) {
 
   function walkConversation(conv, traceLabel) {
     if (!conv || !Array.isArray(conv.steps)) return;
+    const defaultProvider = conv.traceMeta?.providerHint || '';
     for (const step of conv.steps) {
       const g = step.generation;
       if (g) {
-        const res = calculateGenerationCost(g, cfg);
+        const res = calculateGenerationCost(g, cfg, { defaultProvider });
         const u = g.usage || {};
         tokens.input += Number(u.input || 0);
         tokens.cacheRead += Number(u.cacheRead || 0);

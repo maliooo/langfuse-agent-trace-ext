@@ -324,7 +324,7 @@ async function loadTrace({ baseUrl, projectId, traceId }) {
     traceId,
   });
 
-  const conversation = parseTraceToConversation(observations);
+  const conversation = parseTraceToConversation(observations, { hints: project.hints || null });
   if (!conversation) {
     throw new Error(`未在项目 ${project.name} 中找到 Trace (${traceId})`);
   }

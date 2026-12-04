@@ -88,6 +88,18 @@ export function normalizeConfig(raw) {
                 secretKey: String(p.secretKey || '').trim(),
                 enabled: p.enabled !== false,
                 priority: Number.isFinite(Number(p.priority)) ? Number(p.priority) : pIdx + 1,
+                ...(p.hints && typeof p.hints === 'object'
+                  ? {
+                      hints: {
+                        workspacePrefixes: Array.isArray(p.hints.workspacePrefixes)
+                          ? p.hints.workspacePrefixes.map((x) => String(x || '').trim()).filter(Boolean)
+                          : [],
+                        extraNoisePatterns: Array.isArray(p.hints.extraNoisePatterns)
+                          ? p.hints.extraNoisePatterns.map((x) => String(x || '').trim()).filter(Boolean)
+                          : [],
+                      },
+                    }
+                  : {}),
               }))
             : [],
         }))

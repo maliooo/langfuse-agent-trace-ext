@@ -27,6 +27,9 @@ import {
   extractProviderFromMetadata,
   pickDefaultComparePair,
   formatDuration,
+  unwrapLangChainObject,
+  splitMcpToolName,
+  shortenWorkspacePath,
 } from '../src/core/trace_parser.js';
 import {
   normalizePricingConfig,
@@ -783,4 +786,428 @@ test('pickDefaultComparePair defaults to first input image vs final deliverable 
     { stepIndex: 3, label: '拼图核查', pathHint: 'work/t1/look.jpg', tagKind: 'check' },
   ];
   assert.deepEqual(pickDefaultComparePair(mediaNoDeliver), { leftIdx: 0, rightIdx: 1 });
+});
+
+test('Desktop JS runtime: LangChain.js constructor unwrapping, SPAN:model_request/tools, MCP & deliver v2', () => {
+  const unwrapped = unwrapLangChainObject({
+    lc: 1,
+    type: 'constructor',
+    id: ['langchain_core', 'messages', 'ToolMessage'],
+    kwargs: {
+      status: 'success',
+      content: '已把 2 项成品交付给用户。',
+      artifact: {
+        kind: 'delivery_receipt',
+        schemaVersion: 2,
+        artifacts: [
+          { path: 'C:/Users/alice/Documents/AppProjects/agent-workspace/sess-1/交付/report.docx', size: 1812207 },
+          { path: 'C:/Users/alice/Documents/AppProjects/agent-workspace/sess-1/交付/render.png', size: 512000, url: 'https://cdn.example.com/render.png', kind: 'image' },
+        ],
+      },
+    },
+  });
+  assert.equal(unwrapped.status, 'success');
+  assert.equal(unwrapped.artifact.kind, 'delivery_receipt');
+  assert.equal(unwrapped._lcClass, 'ToolMessage');
+
+  const observations = [
+    {
+      id: 'root',
+      traceId: 'trace-desk-1',
+      sessionId: 'sess-desk-1',
+      isRootObservation: true,
+      type: 'SPAN',
+      name: 'LangGraph',
+      startTime: '2026-12-04T01:00:00Z',
+      latency: 18.5,
+      metadata: JSON.stringify({
+        appTurnId: 'sess-desk-1#2',
+        appVersion: '1.2.3',
+        permissionMode: 'default',
+        omittedMessages: 6,
+        'resourceAttributes.telemetry.sdk.language': 'nodejs',
+      }),
+      input: JSON.stringify({
+        messages: [
+          {
+            role: 'user',
+            content: '帮我建一个书架模型\n\n<date>\n当前日期：2026-12-04 星期五\n</date>',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'mw1',
+      parentObservationId: 'root',
+      traceId: 'trace-desk-1',
+      type: 'SPAN',
+      name: 'Steer.before_model',
+      startTime: '2026-12-04T01:00:01Z',
+      latency: 0.01,
+    },
+    {
+      id: 'rl1',
+      parentObservationId: 'root',
+      traceId: 'trace-desk-1',
+      type: 'SPAN',
+      name: 'RunnableLambda',
+      startTime: '2026-12-04T01:00:01.5Z',
+      latency: 0.01,
+    },
+    {
+      id: 'mr1',
+      parentObservationId: 'root',
+      traceId: 'trace-desk-1',
+      type: 'SPAN',
+      name: 'model_request',
+      startTime: '2026-12-04T01:00:02Z',
+      latency: 4.2,
+    },
+    {
+      id: 'gen1',
+      parentObservationId: 'mr1',
+      traceId: 'trace-desk-1',
+      type: 'GENERATION',
+      name: 'ChatOpenAI',
+      providedModelName: 'gpt-demo',
+      startTime: '2026-12-04T01:00:02.1Z',
+      latency: 4.1,
+      usageDetails: { input: 2000, output: 150, input_cache_read: 500, total: 2650 },
+      input: JSON.stringify([{ role: 'system', content: 'You are desktop agent.' }, { role: 'user', content: '帮我建一个书架模型' }]),
+      output: JSON.stringify({
+        role: 'assistant',
+        content: '正在通过 SketchUp 建立书架并交付。',
+        tool_calls: [
+          { id: 'c1', name: 'sketchup__eval_ruby', args: { code: 'puts "hello"' } },
+          { id: 'c2', name: 'deliver', args: { items: [{ path: 'C:/Users/alice/Documents/AppProjects/agent-workspace/sess-1/交付/report.docx' }] } },
+        ],
+      }),
+    },
+    {
+      id: 'tw1',
+      parentObservationId: 'root',
+      traceId: 'trace-desk-1',
+      type: 'SPAN',
+      name: 'tools',
+      startTime: '2026-12-04T01:00:07Z',
+      latency: 3.0,
+    },
+    {
+      id: 't1',
+      parentObservationId: 'tw1',
+      traceId: 'trace-desk-1',
+      type: 'TOOL',
+      name: 'sketchup__eval_ruby',
+      startTime: '2026-12-04T01:00:07.1Z',
+      latency: 1.5,
+      input: JSON.stringify({ code: 'puts "hello"' }),
+      output: JSON.stringify({
+        lc: 1,
+        type: 'constructor',
+        id: ['langchain_core', 'messages', 'ToolMessage'],
+        kwargs: { status: 'success', content: '{"success": true}', tool_call_id: 'c1' },
+      }),
+    },
+    {
+      id: 't2',
+      parentObservationId: 'tw1',
+      traceId: 'trace-desk-1',
+      type: 'TOOL',
+      name: 'deliver',
+      startTime: '2026-12-04T01:00:08.8Z',
+      latency: 1.2,
+      input: JSON.stringify({
+        items: [
+          { path: 'C:/Users/alice/Documents/AppProjects/agent-workspace/sess-1/交付/report.docx' },
+          { path: 'https://cdn.example.com/render.png' },
+        ],
+      }),
+      output: JSON.stringify({
+        lc: 1,
+        type: 'constructor',
+        id: ['langchain_core', 'messages', 'ToolMessage'],
+        kwargs: {
+          status: 'success',
+          tool_call_id: 'c2',
+          content: '已把 2 项成品交付给用户。',
+          artifact: {
+            kind: 'delivery_receipt',
+            schemaVersion: 2,
+            artifacts: [
+              { path: 'C:/Users/alice/Documents/AppProjects/agent-workspace/sess-1/交付/report.docx', size: 1812207 },
+              { path: 'generated/render.png', title: 'render.png', kind: 'image', size: 512000, url: 'https://cdn.example.com/render.png' },
+            ],
+          },
+        },
+      }),
+    },
+  ];
+
+  const conv = parseTraceToConversation(observations);
+  assert.equal(conv.turnNum, 2);
+  assert.equal(conv.traceMeta.sdkLanguage, 'nodejs');
+  assert.equal(conv.traceMeta.appVersion, '1.2.3');
+  assert.equal(conv.traceMeta.permissionMode, 'default');
+  assert.equal(conv.opening.displayText, '帮我建一个书架模型');
+  assert.equal(conv.opening.dateText, '2026-12-04 星期五');
+  assert.equal(conv.steps.length, 1);
+  assert.equal(conv.steps[0].tools.length, 2);
+
+  // MCP tool enrichment
+  const mcpTool = conv.steps[0].tools[0];
+  assert.equal(mcpTool.semanticKind, 'mcp');
+  assert.equal(mcpTool.mcpServer, 'SketchUp');
+  assert.equal(mcpTool.codePreview?.code, 'puts "hello"');
+  assert.equal(mcpTool.outputText, '{"success": true}');
+
+  // deliver v2 enrichment + image media extraction
+  const delTool = conv.steps[0].tools[1];
+  assert.equal(delTool.semanticKind, 'deliver');
+  assert.equal(delTool.deliverables.length, 2);
+  assert.equal(delTool.deliverables[0].kind, 'document');
+  assert.equal(delTool.deliverables[1].isImage, true);
+  assert.equal(delTool.media.length, 1);
+  assert.equal(delTool.media[0].tagKind, 'deliver');
+
+  // SPAN noise marked properly in rawTree
+  const childByName = Object.fromEntries(conv.rawTree.children.map((c) => [c.name, c]));
+  assert.equal(childByName.model_request.isNoise, true);
+  assert.equal(childByName.tools.isNoise, true);
+  assert.equal(childByName.RunnableLambda.isNoise, true);
+  assert.equal(conv.rawTree.omittedMessages, 6);
+});
+
+test('Opening XML blocks (<files>, <scene_guide>, <canvas_materials>, draw resources, resume)', () => {
+  const webV2Input = {
+    messages: [
+      {
+        type: 'human',
+        content:
+          '生成现代客厅效果图\n\n<files>\n{"path":"/home/user/workspace/uploads/ref.png","mime":"image/png"}\n{"path":"/home/user/workspace/brief.pdf","mime":"application/pdf"}\n</files>\n\n<scene tool="概念建模">\nstyle: modern\n</scene>\n\n<scene_guide tool="概念建模">\n详细建模指导文档内容\n</scene_guide>\n\n<canvas_materials>\n[image · node-1]\n</canvas_materials>',
+      },
+    ],
+  };
+  const op1 = parseOpeningMessage(webV2Input);
+  assert.equal(op1.displayText, '生成现代客厅效果图');
+  assert.equal(op1.attachedFiles.length, 2);
+  assert.equal(op1.attachedFiles[0].name, 'ref.png');
+  assert.equal(op1.attachedFiles[0].isImage, true);
+  assert.equal(op1.scene.tool, '概念建模');
+  assert.equal(op1.contextBlocks.length, 2);
+  assert.equal(op1.contextBlocks[0].kind, 'scene_guide');
+  assert.equal(op1.contextBlocks[1].kind, 'canvas_materials');
+
+  const drawInput = {
+    messages: [
+      {
+        content:
+          '【本次上传资源】\n- 参考图: https://cdn.example.com/in_1.png\n- 额外图片 (1 张):\n  https://cdn.example.com/in_2.jpg\n用户请求: 帮我把风格改成奶油风',
+      },
+    ],
+  };
+  const op2 = parseOpeningMessage(drawInput);
+  assert.equal(op2.displayText, '帮我把风格改成奶油风');
+  assert.equal(op2.uploadedImages.length, 2);
+  assert.equal(op2.media.length, 2);
+  assert.equal(op2.media[0].tagKind, 'input');
+
+  const resumeApproval = parseOpeningMessage({ resume: { decisions: [{ type: 'approve' }] } });
+  assert.equal(resumeApproval.role, 'resume');
+  assert.ok(resumeApproval.displayText.includes('批准'));
+});
+
+test('Multi-project tool plugins: write_todos, generate_image_draw path_b_urls, fill_draft, MCP split', () => {
+  assert.deepEqual(splitMcpToolName('blender__execute_blender_code'), { server: 'blender', action: 'execute_blender_code' });
+  assert.deepEqual(splitMcpToolName('multicad__manage__files'), { server: 'multicad', action: 'manage__files' });
+  assert.equal(splitMcpToolName('read_file'), null);
+
+  const observations = [
+    {
+      id: 'r',
+      traceId: 't-draw-1',
+      isRootObservation: true,
+      type: 'CHAIN',
+      name: 'LangGraph',
+      startTime: '2026-12-04T02:00:00Z',
+      latency: 10,
+      input: JSON.stringify({
+        messages: [{ content: '【本次上传资源】\n- 参考图: https://cdn.example.com/orig.png\n用户请求: 优化LOGO' }],
+      }),
+    },
+    {
+      id: 'g1',
+      parentObservationId: 'r',
+      traceId: 't-draw-1',
+      type: 'GENERATION',
+      name: 'ChatOpenAI',
+      providedModelName: 'kimi/kimi-k2.6',
+      startTime: '2026-12-04T02:00:01Z',
+      latency: 2,
+      usageDetails: { input: 500, output: 100, total: 600 },
+      input: JSON.stringify([{ role: 'user', content: '优化LOGO' }]),
+      output: JSON.stringify({
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'tc1', name: 'write_todos', args: { todos: [{ content: '分析原图', status: 'completed' }, { content: '生成新图', status: 'in_progress' }] } },
+          { id: 'tc2', name: 'generate_image_draw', args: { image_name: 'LOGO优化', query: 'clean brand logo' } },
+          { id: 'tc3', name: 'fill_draft', args: { draft: { schemaVersion: '0.5.0', primaryId: 'smartGenerate', params: { prompt: 'wabi-sabi lobby' } } } },
+        ],
+      }),
+    },
+    {
+      id: 'tool-todo',
+      parentObservationId: 'r',
+      traceId: 't-draw-1',
+      type: 'TOOL',
+      name: 'write_todos',
+      startTime: '2026-12-04T02:00:03Z',
+      latency: 0.1,
+      output: JSON.stringify({ update: { todos: [{ content: '分析原图', status: 'completed' }, { content: '生成新图', status: 'in_progress' }] } }),
+    },
+    {
+      id: 'tool-draw',
+      parentObservationId: 'r',
+      traceId: 't-draw-1',
+      type: 'TOOL',
+      name: 'generate_image_draw',
+      startTime: '2026-12-04T02:00:04Z',
+      latency: 5,
+      output: JSON.stringify({
+        content: JSON.stringify({
+          success: true,
+          path_b_urls: [{ name: 'logo_1.png', url: 'https://cdn.example.com/logo_1.png', image_id: 101 }],
+        }),
+      }),
+    },
+    {
+      id: 'tool-draft',
+      parentObservationId: 'r',
+      traceId: 't-draw-1',
+      type: 'TOOL',
+      name: 'fill_draft',
+      startTime: '2026-12-04T02:00:09Z',
+      latency: 0.2,
+      output: JSON.stringify({
+        content: JSON.stringify({
+          kind: 'draw_param_draft',
+          draftId: 'd-1',
+          draft: { schemaVersion: '0.5.0', primaryId: 'smartGenerate', params: { prompt: 'wabi-sabi lobby', ratio: '16:9' } },
+        }),
+      }),
+    },
+  ];
+
+  const conv = parseTraceToConversation(observations);
+  const [todoTool, drawTool, draftTool] = conv.steps[0].tools;
+  assert.equal(todoTool.semanticKind, 'todos');
+  assert.equal(todoTool.structuredView.items.length, 2);
+  assert.equal(drawTool.semanticKind, 'image_gen');
+  assert.equal(drawTool.media.length, 1);
+  assert.equal(drawTool.media[0].url, 'https://cdn.example.com/logo_1.png');
+  assert.equal(draftTool.semanticKind, 'draw_draft');
+  assert.equal(draftTool.structuredView.primaryId, 'smartGenerate');
+  assert.equal(draftTool.structuredView.params.ratio, '16:9');
+  // Opening ref URL + generated image => default compare picks orig (0) vs gen (1)
+  assert.equal(conv.allMedia.length, 2);
+  assert.deepEqual(pickDefaultComparePair(conv.allMedia), { leftIdx: 0, rightIdx: 1 });
+});
+
+test('Pricing: root tags provider disambiguation & native CNY eval currency protection', () => {
+  const pricing = normalizePricingConfig({
+    currency: 'CNY',
+    usdToCny: 6.71,
+    points: { label: '知点', unitPriceCny: 0.027, defaultMultiplier: 2.0 },
+    models: [
+      { provider: 'private', model: 'gpt-multi', inputPer1k: 0.01, outputPer1k: 0.05, profitMultiplier: 2.0 },
+      { provider: 'channel_b', model: 'gpt-multi', inputPer1k: 0.02, outputPer1k: 0.10, profitMultiplier: 2.0 },
+    ],
+  });
+
+  const conv = parseTraceToConversation([
+    {
+      id: 'r',
+      traceId: 't-tag-1',
+      isRootObservation: true,
+      type: 'CHAIN',
+      name: 'LangGraph',
+      tags: ['agent_v2', 'model:channel_b/gpt-multi', 'thinking:high'],
+      startTime: '2026-12-04T03:00:00Z',
+      latency: 2,
+      input: JSON.stringify({ messages: [{ content: 'hi' }] }),
+    },
+    {
+      id: 'g1',
+      parentObservationId: 'r',
+      traceId: 't-tag-1',
+      type: 'GENERATION',
+      name: 'ReasoningChatOpenAI',
+      providedModelName: 'gpt-multi',
+      startTime: '2026-12-04T03:00:01Z',
+      latency: 1.5,
+      usageDetails: { input: 1000, output: 1000, total: 2000 },
+      input: JSON.stringify([{ role: 'user', content: 'hi' }]),
+      output: JSON.stringify({ role: 'assistant', content: 'ok' }),
+    },
+  ]);
+
+  assert.equal(conv.traceMeta.providerHint, 'channel_b');
+  assert.equal(conv.traceMeta.thinkingTag, 'high');
+  assert.equal(conv.steps[0].generation.provider, 'channel_b');
+
+  const agg = calculateConversationsCost([conv], pricing);
+  // Must match channel_b (0.02 + 0.10 = 0.12 CNY), NOT private (0.06 CNY)
+  assert.ok(Math.abs(agg.totalCostCny - 0.12) < 1e-9);
+
+  // Native CNY eval trace (metadata.currency='CNY'): must NOT multiply by 6.71!
+  const evalCost = calculateGenerationCost(
+    {
+      model: 'unlisted-eval-model',
+      usage: { input: 1000, output: 500, total: 1500 },
+      langfuseCost: 0.671,
+      langfuseCostCurrency: 'CNY',
+    },
+    pricing,
+  );
+  assert.equal(evalCost.source, 'langfuse');
+  assert.ok(Math.abs(evalCost.costCny - 0.671) < 1e-9);
+  assert.ok(Math.abs(evalCost.costUsd - 0.1) < 1e-6);
+});
+
+test('Project hints normalize cleanly and apply custom workspacePrefixes + extraNoisePatterns', () => {
+  const cfg = normalizeConfig({
+    version: 1,
+    environments: [
+      {
+        id: 'dev',
+        name: 'Dev',
+        baseUrl: 'http://localhost:3000',
+        projects: [
+          {
+            id: 'p1',
+            name: 'custom-proj',
+            publicKey: 'pk-test',
+            secretKey: 'sk-test',
+            hints: {
+              workspacePrefixes: ['D:/custom/*/work/'],
+              extraNoisePatterns: ['^CustomWrapper$'],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(cfg.environments[0].projects[0].hints.workspacePrefixes, ['D:/custom/*/work/']);
+  assert.equal(
+    shortenWorkspacePath('D:\\custom\\tenant1\\work\\out\\a.png', cfg.environments[0].projects[0].hints.workspacePrefixes),
+    'out/a.png',
+  );
+  const conv = parseTraceToConversation(
+    [
+      { id: 'r', traceId: 't-h', isRootObservation: true, type: 'CHAIN', name: 'LangGraph', startTime: '2026-12-04T00:00:00Z', input: 'hi' },
+      { id: 'n1', parentObservationId: 'r', traceId: 't-h', type: 'SPAN', name: 'CustomWrapper', startTime: '2026-12-04T00:00:01Z' },
+    ],
+    { hints: cfg.environments[0].projects[0].hints },
+  );
+  assert.equal(conv.rawTree.children[0].isNoise, true);
 });

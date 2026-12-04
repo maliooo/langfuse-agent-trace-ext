@@ -63,7 +63,8 @@
         "showLangfuseOverlayButton": { "type": "boolean", "default": true },
         "autoRefreshRunning": { "type": "boolean", "default": false },
         "autoRefreshIntervalSec": { "type": "integer", "minimum": 2, "maximum": 60, "default": 5 },
-        "theme": { "type": "string", "enum": ["light", "dark"], "default": "light" }
+        "theme": { "type": "string", "enum": ["light", "dark"], "default": "light" },
+        "costDisplayMode": { "type": "string", "enum": ["points", "usd", "cny"], "default": "points" }
       }
     },
     "environments": {
@@ -96,7 +97,23 @@
                 "publicKey": { "type": "string", "description": "Langfuse project Public Key (pk-lf-...)" },
                 "secretKey": { "type": "string", "description": "Langfuse project Secret Key (sk-lf-...)" },
                 "enabled": { "type": "boolean", "default": true },
-                "priority": { "type": "integer", "default": 1 }
+                "priority": { "type": "integer", "default": 1 },
+                "hints": {
+                  "type": "object",
+                  "description": "Optional lightweight per-project parsing hints (all fields optional)",
+                  "properties": {
+                    "workspacePrefixes": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "Extra workspace path prefixes (supports * wildcard) trimmed in UI summaries"
+                    },
+                    "extraNoisePatterns": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "Extra regex patterns (case-insensitive) treated as foldable middleware noise"
+                    }
+                  }
+                }
               }
             }
           }

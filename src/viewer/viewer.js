@@ -2,6 +2,7 @@ import { renderMarkdown, escapeHtml } from '../core/markdown.js';
 import {
   formatDuration,
   formatNumber,
+  formatBytes,
   splitGenerationInput,
   extractTextFromContent,
   pickDefaultComparePair,
@@ -396,7 +397,11 @@ function renderSidebar() {
         const isActive = !state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId === tr.traceId;
         item.className = `trace-nav-item${isActive ? ' active' : ''}`;
         const pillCls =
-          tr.role === 'verifier' ? 'pill-purple' : tr.role === 'retry' ? 'pill-amber' : 'pill-green';
+          tr.role === 'verifier'
+            ? 'pill-purple'
+            : (tr.role === 'retry' || tr.role === 'resume')
+              ? 'pill-amber'
+              : 'pill-green';
         item.innerHTML = `
           <div class="trace-nav-top">
             <span class="pill ${pillCls}">${escapeHtml(tr.passLabel || tr.roleLabel)}</span>
@@ -656,9 +661,22 @@ function renderHeaderAndMetrics() {
   strip.hidden = false;
   filterBar.hidden = state.activeView !== 'conversation';
 
+  const firstMeta = convs[0]?.traceMeta || null;
+  const runtimeChips = [];
+  if (firstMeta?.appVersion) {
+    runtimeChips.push(`<span class="metric-chip" title="客户端/应用版本">🖥 <strong>v${escapeHtml(firstMeta.appVersion.replace(/^v/i, ''))}</strong></span>`);
+  }
+  if (firstMeta?.permissionMode) {
+    runtimeChips.push(`<span class="metric-chip" title="桌面端起跑权限档位">🔐 <strong>${escapeHtml(firstMeta.permissionMode)}</strong></span>`);
+  }
+  if (firstMeta?.thinkingTag && firstMeta.thinkingTag !== 'none' && firstMeta.thinkingTag !== 'off') {
+    runtimeChips.push(`<span class="metric-chip" title="思考档位">💭 <strong>${escapeHtml(firstMeta.thinkingTag)}</strong></span>`);
+  }
+
   strip.innerHTML = `
     <div class="metrics-row">
       ${state.combineSessionMode && state.turns.length > 1 ? `<span class="metric-chip session-scope">📚 整场 <strong>${state.turns.length}</strong> 轮 (${convs.length} 条)</span>` : ''}
+      ${runtimeChips.join('')}
       <span class="metric-chip">⏱ 总耗时 <strong>${formatDuration(totalLat)}</strong></span>
       <span class="metric-chip">🧠 LLM <strong>${gens}</strong> 步</span>
       <span class="metric-chip">🔧 工具 <strong>${tools}</strong> 次</span>
@@ -670,13 +688,13 @@ function renderHeaderAndMetrics() {
     <div class="waterfall-wrap">
       <div class="waterfall-bar">
         <div class="wf-llm" style="width:${((llmLat / denom) * 100).toFixed(1)}%" title="LLM 推理: ${formatDuration(llmLat)}"></div>
-        <div class="wf-exec" style="width:${((execLat / denom) * 100).toFixed(1)}%" title="execute 命令/生图: ${formatDuration(execLat)}"></div>
+        <div class="wf-exec" style="width:${((execLat / denom) * 100).toFixed(1)}%" title="execute / 生图 / MCP: ${formatDuration(execLat)}"></div>
         <div class="wf-tool" style="width:${((otherToolLat / denom) * 100).toFixed(1)}%" title="其他工具: ${formatDuration(otherToolLat)}"></div>
         <div class="wf-other" style="width:${((overheadLat / denom) * 100).toFixed(1)}%" title="框架调度: ${formatDuration(overheadLat)}"></div>
       </div>
       <div class="waterfall-legend">
         <span><i class="wf-dot wf-llm"></i>LLM 推理 ${formatDuration(llmLat)}</span>
-        <span><i class="wf-dot wf-exec"></i>execute / 生图 ${formatDuration(execLat)}</span>
+        <span><i class="wf-dot wf-exec"></i>execute / 生图 / MCP ${formatDuration(execLat)}</span>
         <span><i class="wf-dot wf-tool"></i>文件与其他工具 ${formatDuration(otherToolLat)}</span>
         ${overheadLat > 0.2 ? `<span><i class="wf-dot wf-other"></i>调度/中间件 ${formatDuration(overheadLat)}</span>` : ''}
         ${parallelOverlap ? `<span>(含并行工具调用累计耗时)</span>` : ''}
@@ -749,20 +767,117 @@ function renderMediaStrip(mediaList) {
   return `<div class="media-strip">${items.join('')}</div>`;
 }
 
+function renderStructuredToolView(sv) {
+  if (!sv || typeof sv !== 'object') return '';
+
+  if (sv.kind === 'deliverables' && Array.isArray(sv.items) && sv.items.length > 0) {
+    const iconOf = (k) => (k === 'image' ? '🖼' : k === 'model' ? '🧊' : k === 'document' ? '📄' : k === 'archive' ? '🗜' : '📎');
+    const rows = sv.items.map((it) => {
+      const sizeStr = it.size ? formatBytes(it.size) : '';
+      const linkHtml = it.url
+        ? `<a class="mini-link" href="${escapeHtml(it.url)}" target="_blank" rel="noopener">↗ 打开</a>`
+        : '';
+      return `
+        <div class="deliver-item">
+          <span class="deliver-icon">${iconOf(it.kind)}</span>
+          <div class="deliver-meta">
+            <div class="deliver-title" title="${escapeHtml(it.path)}">${escapeHtml(it.title)}</div>
+            <div class="deliver-sub">${escapeHtml(it.shortPath)}${sizeStr ? ` · ${escapeHtml(sizeStr)}` : ''}${it.kind ? ` · ${escapeHtml(it.kind)}` : ''}</div>
+          </div>
+          ${linkHtml}
+        </div>`;
+    });
+    return `
+      <div class="structured-box deliver-list">
+        <div class="structured-head">📦 交付成品清单 (${sv.items.length} 项)${sv.groupTitle ? ` · ${escapeHtml(sv.groupTitle)}` : ''}</div>
+        ${rows.join('')}
+      </div>`;
+  }
+
+  if (sv.kind === 'todos' && Array.isArray(sv.items) && sv.items.length > 0) {
+    const iconOf = (st) => (st === 'completed' || st === 'done' ? '✅' : st === 'in_progress' ? '🔄' : '⬜');
+    const rows = sv.items.map((it) => `
+      <div class="todo-row status-${escapeHtml(it.status)}">
+        <span class="todo-icon">${iconOf(it.status)}</span>
+        <span class="todo-text">${escapeHtml(it.content)}</span>
+      </div>`);
+    return `
+      <div class="structured-box todo-checklist">
+        <div class="structured-head">📋 任务执行计划 (${sv.items.length} 步)</div>
+        ${rows.join('')}
+      </div>`;
+  }
+
+  if (sv.kind === 'ask_user' && Array.isArray(sv.questions) && sv.questions.length > 0) {
+    const rows = sv.questions.map((q, idx) => {
+      const opts = Array.isArray(q.options) ? q.options : [];
+      const optChips = opts
+        .map((o) => `<span class="pill pill-gray">${escapeHtml(typeof o === 'string' ? o : (o?.label || o?.title || JSON.stringify(o)))}</span>`)
+        .join('');
+      return `
+        <div class="ask-q-item">
+          <div class="ask-q-title">${idx + 1}. ${escapeHtml(q.question || q.title || JSON.stringify(q))}</div>
+          ${optChips ? `<div class="ask-q-opts">${optChips}</div>` : ''}
+        </div>`;
+    });
+    return `
+      <div class="structured-box ask-user-box">
+        <div class="structured-head">❓ 向用户发起需求澄清 (${sv.questions.length} 题)</div>
+        ${rows.join('')}
+      </div>`;
+  }
+
+  if (sv.kind === 'draw_param_draft') {
+    const entries = Object.entries(sv.params || {});
+    const kvRows = entries.map(([k, v]) => {
+      const valStr = typeof v === 'string' ? v : JSON.stringify(v);
+      return `<tr><td class="draft-k">${escapeHtml(k)}</td><td class="draft-v">${escapeHtml(valStr)}</td></tr>`;
+    }).join('');
+    const errHtml = sv.errors?.length
+      ? `<div class="draft-errors">${sv.errors.map((e) => `<div>⚠ ${escapeHtml(typeof e === 'string' ? e : JSON.stringify(e))}</div>`).join('')}</div>`
+      : '';
+    return `
+      <div class="structured-box draft-card${sv.failed ? ' is-failed' : ''}">
+        <div class="structured-head">
+          <span>🎛 参数草稿${sv.primaryId ? ` · ${escapeHtml(sv.primaryId)}` : ''}</span>
+          ${sv.schemaVersion ? `<span class="pill pill-gray">v${escapeHtml(sv.schemaVersion)}</span>` : ''}
+        </div>
+        ${errHtml}
+        ${kvRows ? `<table class="draft-table"><tbody>${kvRows}</tbody></table>` : ''}
+      </div>`;
+  }
+
+  return '';
+}
+
 function renderToolCard(tool, conv, stepKey) {
   const latCls = tool.latency >= 30 ? 'very-slow' : tool.latency >= 15 ? 'slow' : '';
   const badgeTone = tool.badge?.tone || 'gray';
-  const expanded = state.expandAllTools || tool.status === 'error' || tool.media.length > 0 || tool.semanticKind === 'subagent';
+  const hasRichView = Boolean(tool.structuredView);
+  const expanded =
+    state.expandAllTools ||
+    tool.status === 'error' ||
+    tool.media.length > 0 ||
+    tool.semanticKind === 'subagent' ||
+    tool.semanticKind === 'deliver' ||
+    tool.semanticKind === 'todos' ||
+    tool.semanticKind === 'draw_draft' ||
+    tool.semanticKind === 'ask_user';
   const cardId = `tool-${stepKey}-${tool.id}`;
 
   let bodyHtml = '';
 
-  // VisualEvidence / Tool artifact images (annotations, grids, generated outputs, etc.)
+  // VisualEvidence / Tool artifact images (annotations, grids, generated outputs, deliverables, viewports)
   if (tool.media.length > 0) {
     bodyHtml += renderMediaStrip(tool.media.map((m) => ({
       ...m,
       label: m.label || (tool.pathHint ? `${tool.name} · ${tool.pathHint}` : tool.summary),
     })));
+  }
+
+  // Rich plugin structured views (deliver v2, write_todos, ask_user, fill_draft)
+  if (hasRichView) {
+    bodyHtml += renderStructuredToolView(tool.structuredView);
   }
 
   // Execute command box
@@ -774,6 +889,18 @@ function renderToolCard(tool, conv, stepKey) {
           <button class="mini-link" data-copy-text="${escapeHtml(tool.args.command)}">复制命令</button>
         </div>
         <pre class="code-block">${escapeHtml(tool.args.command)}</pre>
+      </div>`;
+  }
+
+  // Plugin code / prompt preview (MCP Blender/SketchUp/3dsMax scripts or generate_image prompt)
+  if (tool.codePreview?.code) {
+    bodyHtml += `
+      <div class="code-block-wrap">
+        <div class="code-block-head">
+          <span>${tool.codePreview.lang === 'text' ? '📝' : '💻'} ${escapeHtml(tool.codePreview.label || '代码')} (${tool.codePreview.code.length} 字符)</span>
+          <button class="mini-link" data-copy-text="${escapeHtml(tool.codePreview.code)}">复制</button>
+        </div>
+        <pre class="code-block${tool.codePreview.lang === 'text' ? ' light-pre' : ''}">${escapeHtml(tool.codePreview.code)}</pre>
       </div>`;
   }
 
@@ -803,19 +930,28 @@ function renderToolCard(tool, conv, stepKey) {
       </div>`;
   }
 
-  // Output text
+  // Output text (collapse under a toggle when structuredView already presents the main content)
+  const hideRawByDefault = hasRichView && (tool.semanticKind === 'todos' || tool.semanticKind === 'draw_draft' || tool.semanticKind === 'deliver');
   if (tool.outputText) {
     const clipped = tool.outputText.length > 4000
       ? `${tool.outputText.slice(0, 4000)}\n\n… (共 ${tool.outputText.length} 字符，点右上角「JSON」查看完整原文)`
       : tool.outputText;
-    bodyHtml += `
-      <div class="code-block-wrap">
-        <div class="code-block-head">
-          <span>输出返回 (${tool.outputText.length} 字符)</span>
-          <button class="mini-link" data-copy-text="${escapeHtml(tool.outputText)}">复制输出</button>
-        </div>
-        <pre class="code-block light-pre">${escapeHtml(clipped)}</pre>
-      </div>`;
+    if (hideRawByDefault) {
+      bodyHtml += `
+        <details class="raw-out-collapse">
+          <summary>查看原始工具返回 (${tool.outputText.length} 字符)</summary>
+          <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(clipped)}</pre>
+        </details>`;
+    } else {
+      bodyHtml += `
+        <div class="code-block-wrap">
+          <div class="code-block-head">
+            <span>输出返回 (${tool.outputText.length} 字符)</span>
+            <button class="mini-link" data-copy-text="${escapeHtml(tool.outputText)}">复制输出</button>
+          </div>
+          <pre class="code-block light-pre">${escapeHtml(clipped)}</pre>
+        </div>`;
+    }
   }
 
   // Nested Subagent conversation (for `task` tool)
@@ -877,7 +1013,7 @@ function renderStepCard(step, conv, prefix = '') {
   const tokStr = g
     ? `in ${formatNumber(g.usage.input)}${g.usage.cacheRead ? ` + cache ${formatNumber(g.usage.cacheRead)}` : ''}${g.usage.cacheWrite ? ` + cw ${formatNumber(g.usage.cacheWrite)}` : ''} → out ${formatNumber(g.usage.output)}${g.usage.reasoning ? ` (think ${formatNumber(g.usage.reasoning)})` : ''}`
     : '';
-  const stepCost = g ? calculateGenerationCost(g, state.pricing) : null;
+  const stepCost = g ? calculateGenerationCost(g, state.pricing, { defaultProvider: conv.traceMeta?.providerHint || '' }) : null;
   let stepCostHtml = '';
   if (stepCost?.hasCost) {
     const cMode = state.costDisplayMode || 'points';
@@ -938,6 +1074,14 @@ function renderStepCard(step, conv, prefix = '') {
         </summary>
         <div class="thinking-content">${renderMarkdown(thinkText)}</div>
       </details>`;
+  }
+
+  // Model error status banner (when generation itself failed with level === 'ERROR')
+  if (g?.level === 'ERROR' && g?.statusMessage) {
+    body += `
+      <div class="gen-error-banner">
+        <strong>❌ 模型调用报错：</strong>${escapeHtml(g.statusMessage)}
+      </div>`;
   }
 
   // Model prose output
@@ -1008,30 +1152,60 @@ function renderSingleConversation(conv, idx, total) {
   }
 
   // Opening / User Bubble
-  const cardCls = op.role === 'retry' ? 'retry-card' : op.role === 'verifier' ? 'verifier-card' : '';
+  const cardCls =
+    op.role === 'retry'
+      ? 'retry-card'
+      : op.role === 'verifier'
+        ? 'verifier-card'
+        : op.role === 'resume'
+          ? 'resume-card'
+          : '';
   const kickerTitle =
     op.role === 'verifier'
       ? '🔍 Verifier 独立验收任务'
       : op.role === 'retry'
         ? '🔁 Verifier 退回意见（触发重试）'
-        : '👤 用户输入';
+        : op.role === 'resume'
+          ? '▶ 中断续跑（用户确认 / 澄清作答）'
+          : '👤 用户输入';
 
-  let extraPills = '';
+  const pillItems = [];
   if (op.scene) {
-    extraPills += `<div class="scene-row">
-      ${op.scene.tool ? `<span class="pill pill-indigo">场景：${escapeHtml(op.scene.tool)}</span>` : ''}
-      ${op.scene.drawMode ? `<span class="pill pill-purple">模式：${escapeHtml(op.scene.drawMode.toUpperCase())}</span>` : ''}
-      ${op.scene.entry ? `<span class="pill pill-gray">入口：${escapeHtml(op.scene.entry)}</span>` : ''}
-      ${op.uploadedImages.map((im) => `<span class="pill pill-teal">🖼 图${im.index}: ${escapeHtml(im.name)}</span>`).join('')}
-    </div>`;
-  } else if (op.verifierFeedback) {
-    const vf = op.verifierFeedback;
-    extraPills += `<div class="scene-row">
-      ${vf.decision ? `<span class="pill pill-red">决策：${escapeHtml(vf.decision)}</span>` : ''}
-      ${vf.grade ? `<span class="pill pill-amber">档位：${escapeHtml(vf.grade)}</span>` : ''}
-      ${vf.score != null ? `<span class="pill pill-blue">分数：${vf.score}</span>` : ''}
-    </div>`;
+    if (op.scene.tool) pillItems.push(`<span class="pill pill-indigo">场景：${escapeHtml(op.scene.tool)}</span>`);
+    if (op.scene.drawMode) pillItems.push(`<span class="pill pill-purple">模式：${escapeHtml(op.scene.drawMode.toUpperCase())}</span>`);
+    if (op.scene.entry) pillItems.push(`<span class="pill pill-gray">入口：${escapeHtml(op.scene.entry)}</span>`);
   }
+  if (op.verifierFeedback) {
+    const vf = op.verifierFeedback;
+    if (vf.decision) pillItems.push(`<span class="pill pill-red">决策：${escapeHtml(vf.decision)}</span>`);
+    if (vf.grade) pillItems.push(`<span class="pill pill-amber">档位：${escapeHtml(vf.grade)}</span>`);
+    if (vf.score != null) pillItems.push(`<span class="pill pill-blue">分数：${vf.score}</span>`);
+  }
+  if (op.uploadedImages?.length) {
+    for (const im of op.uploadedImages) {
+      pillItems.push(`<span class="pill pill-teal" title="${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)}</span>`);
+    }
+  }
+  if (op.attachedFiles?.length) {
+    for (const f of op.attachedFiles) {
+      const ico = f.isImage ? '🖼' : '📄';
+      pillItems.push(`<span class="pill pill-blue" title="${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)}</span>`);
+    }
+  }
+  if (op.dateText) {
+    pillItems.push(`<span class="pill pill-gray">📅 ${escapeHtml(op.dateText)}</span>`);
+  }
+  const extraPills = pillItems.length ? `<div class="scene-row">${pillItems.join('')}</div>` : '';
+
+  const ctxBlocksHtml = (op.contextBlocks || [])
+    .map(
+      (blk) => `
+      <details class="opening-ctx-box">
+        <summary>${escapeHtml(blk.title)} (${blk.content.length} 字符)</summary>
+        <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(blk.content)}</pre>
+      </details>`,
+    )
+    .join('');
 
   parts.push(`
     <section class="user-card ${cardCls}">
@@ -1042,7 +1216,8 @@ function renderSingleConversation(conv, idx, total) {
       <div class="user-text">${escapeHtml(op.displayText)}</div>
       ${extraPills}
       ${op.media?.length ? renderMediaStrip(op.media) : ''}
-      ${op.systemNotes ? `<details style="margin-top:10px;font-size:12px;color:var(--muted)"><summary style="cursor:pointer">查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
+      ${ctxBlocksHtml}
+      ${op.systemNotes ? `<details class="opening-ctx-box"><summary>查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
     </section>`);
 
   // ReAct Steps (strict chronological order matching the Agent's execution flow)
@@ -1371,6 +1546,7 @@ function renderRawTreeNode(node, conv, depth = 0) {
         <span class="raw-type raw-type-${escapeHtml(node.type)}">${escapeHtml(node.type)}</span>
         <strong style="font-size:12.5px">${escapeHtml(node.name)}</strong>
         ${node.model ? `<span class="pill pill-indigo">${escapeHtml(node.model)}</span>` : ''}
+        ${node.omittedMessages > 0 ? `<span class="pill pill-gray" title="上报瘦身已省略前置历史消息条数">✂ 略过 ${node.omittedMessages} 条</span>` : ''}
         <span class="lat-badge ${node.latency >= 15 ? 'slow' : ''}">${formatDuration(node.latency)}</span>
         ${node.usage?.total ? `<span class="step-meta">Σ ${formatNumber(node.usage.total)}</span>` : ''}
         <a class="mini-link" style="margin-left:auto" href="${escapeHtml(langfuseObsDeepLink(conv, node.id))}" target="_blank" rel="noopener">↗</a>
@@ -1390,7 +1566,7 @@ function renderRawTreeView() {
         <strong>原始 LangGraph Span 树 (${convs.reduce((a, c) => a + c.totalObservationCount, 0)} 个节点)</strong>
         <label class="chip-toggle">
           <input id="chk-raw-noise" type="checkbox" ${state.showRawNoise ? 'checked' : ''} />
-          显示 0ms 中间件噪音节点 (before_model / model / tools 壳)
+          显示 0ms 中间件噪音节点 (before_model / model / model_request / tools / RunnableLambda)
         </label>
       </div>
       ${convs
