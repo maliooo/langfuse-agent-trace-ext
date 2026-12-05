@@ -107,17 +107,32 @@ export function parseLangfuseUrl(urlStr) {
     const pathId = m[3] ? decodeURIComponent(m[3]) : null;
     const baseUrl = `${u.protocol}//${u.host}`;
 
+    const peek = u.searchParams.get('peek') || null;
+    const obsParam = u.searchParams.get('observation') || null;
+    const traceIdParam = u.searchParams.get('traceId') || null;
+
     let traceId = null;
     let sessionId = null;
-    let observationId = u.searchParams.get('observation') || u.searchParams.get('peek') || null;
+    let observationId = obsParam || null;
     let timestamp = u.searchParams.get('timestamp') || null;
 
-    if (section === 'sessions' && pathId) {
-      sessionId = pathId;
+    if (section === 'sessions') {
+      if (pathId) sessionId = pathId;
+      // In Langfuse v4 Session view, peeking a trace puts the traceId in ?peek=
+      traceId = traceIdParam || peek || null;
     } else if (section === 'traces') {
-      traceId = pathId || u.searchParams.get('traceId') || null;
+      if (pathId) {
+        traceId = pathId;
+      } else if (traceIdParam) {
+        traceId = traceIdParam;
+        observationId = obsParam || peek || null;
+      } else if (peek && obsParam !== peek) {
+        // Classic Traces table Peek puts traceId in ?peek= without traceId=
+        traceId = peek;
+      }
     } else if (section === 'observations') {
-      traceId = u.searchParams.get('traceId') || null;
+      traceId = traceIdParam || null;
+      observationId = obsParam || peek || null;
     }
 
     return {

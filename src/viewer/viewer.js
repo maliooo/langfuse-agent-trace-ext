@@ -26,9 +26,11 @@ import {
 } from '../core/media_meta.js';
 
 const COST_MODE_STORAGE_KEY = 'lf_ext_cost_display_mode';
+const THEME_STORAGE_KEY = 'lf_ext_viewer_theme';
 
 const state = {
   mode: 'tab', // 'tab' | 'sidepanel' | 'drawer'
+  loadSeq: 0,
   baseUrl: '',
   projectId: '',
   project: null,
@@ -213,7 +215,262 @@ function collectOpeningDisplayMedia(conv) {
   return list;
 }
 
+function bindCopyButton(btn) {
+  if (!btn || btn.dataset.copyBound === '1') return;
+  btn.dataset.copyBound = '1';
+  btn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(btn.dataset.copyText || '');
+      showToast('已复制到剪贴板');
+    } catch {
+      showToast('复制失败');
+    }
+  });
+}
+
+function bindLightboxTrigger(el) {
+  if (!el || el.dataset.lbBound === '1') return;
+  el.dataset.lbBound = '1';
+  el.addEventListener('click', (e) => {
+    if (e.target.closest('button[data-copy-text], a, [data-img-retry]')) return;
+    if (!el.dataset.lightboxUrl) return;
+    e.stopPropagation();
+    const group = el.dataset.lightboxGroup || 'all';
+    const pos = el.dataset.lightboxPos != null ? Number(el.dataset.lightboxPos) : -1;
+    openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap, { group, pos });
+  });
+}
+
+function bindRetryMediaTrigger(el) {
+  if (!el || el.dataset.retryBound === '1') return;
+  el.dataset.retryBound = '1';
+  el.addEventListener('click', async (e) => {
+    const mediaId = el.dataset.retryMedia;
+    if (!mediaId) return;
+    e.stopPropagation();
+    delete state.mediaMap[mediaId];
+    el.removeAttribute('data-retry-media');
+    const ph = el.querySelector('.media-placeholder');
+    if (ph) {
+      ph.textContent = '🖼 重新加载中…';
+    } else if (el.hasAttribute('data-media-pill')) {
+      el.textContent = `${el.dataset.pillLabel || '图片'} ⏳`;
+    }
+    await resolveMediaForActive([mediaId]);
+  });
+}
+
+function attachImgErrorFallback(imgEl) {
+  if (!imgEl || imgEl.dataset.errBound === '1') return;
+  imgEl.dataset.errBound = '1';
+  imgEl.addEventListener('error', () => {
+    const src = imgEl.getAttribute('src') || '';
+    const mediaId = imgEl.dataset.mediaId || '';
+    const container = imgEl.closest('.media-thumb, .compare-pane');
+    if (!container || container.querySelector('.media-img-err-box')) return;
+    imgEl.style.display = 'none';
+    if (container.classList.contains('media-thumb')) {
+      delete container.dataset.lightboxUrl;
+    }
+    const errBox = document.createElement('div');
+    errBox.className = 'media-placeholder media-img-err-box';
+    errBox.innerHTML = `
+      <div>❌ 图片加载失败</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+        <button type="button" class="mini-link" data-img-retry="1">↻ 重试</button>
+        ${src ? `<a class="mini-link" href="${escapeHtml(src)}" target="_blank" rel="noopener">↗ 原图</a>` : ''}
+      </div>`;
+    errBox.querySelector('[data-img-retry]')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (mediaId) {
+        errBox.textContent = '🖼 重新获取签名地址…';
+        delete state.mediaMap[mediaId];
+        if (container.classList.contains('media-thumb')) {
+          container.dataset.mediaSlot = mediaId;
+          container.dataset.mediaCap = imgEl.alt || mediaId;
+        } else if (container.classList.contains('compare-pane')) {
+          container.dataset.compareSlot = mediaId;
+          container.dataset.compareCap = imgEl.dataset.lightboxCap || mediaId;
+          container.dataset.comparePos = imgEl.dataset.lightboxPos || '0';
+        }
+        imgEl.remove();
+        await resolveMediaForActive([mediaId]);
+      } else if (src) {
+        errBox.remove();
+        imgEl.style.display = '';
+        if (container.classList.contains('media-thumb')) {
+          container.dataset.lightboxUrl = src;
+        }
+        try {
+          const u = new URL(src);
+          u.searchParams.set('_zlf_r', String(Date.now()));
+          imgEl.src = u.toString();
+        } catch {
+          imgEl.src = src;
+        }
+      }
+    });
+    imgEl.insertAdjacentElement('afterend', errBox);
+  });
+}
+
+function renderMediaMetaBadgeIntoContainer(container, url) {
+  if (!container || !url) return;
+  const html = renderMediaMetaBadge(url);
+  if (!html) return;
+  const existing = container.querySelector('.media-meta-row');
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html.trim();
+  const nextRow = tmp.firstElementChild;
+  if (!nextRow) return;
+  nextRow.querySelectorAll('[data-copy-text]').forEach(bindCopyButton);
+  if (existing) existing.replaceWith(nextRow);
+  else container.appendChild(nextRow);
+}
+
+function patchMediaMetaInDom(resolvedMetaMap) {
+  if (!resolvedMetaMap || Object.keys(resolvedMetaMap).length === 0) return;
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const stripQuery = state.mediaMetaConfig?.stripQueryParams !== false;
+
+  stage.querySelectorAll('.media-thumb[data-lightbox-url]').forEach((el) => {
+    const url = el.dataset.lightboxUrl;
+    const clean = cleanMediaMetaUrl(url, stripQuery);
+    if (clean && resolvedMetaMap[clean]?.hasData) {
+      renderMediaMetaBadgeIntoContainer(el, url);
+    }
+  });
+  stage.querySelectorAll('.compare-pane').forEach((pane) => {
+    const img = pane.querySelector('img[data-lightbox-url]');
+    if (!img) return;
+    const url = img.dataset.lightboxUrl;
+    const clean = cleanMediaMetaUrl(url, stripQuery);
+    if (clean && resolvedMetaMap[clean]?.hasData) {
+      renderMediaMetaBadgeIntoContainer(pane, url);
+    }
+  });
+}
+
+function patchMediaInDom(resolvedMap) {
+  if (!resolvedMap || Object.keys(resolvedMap).length === 0) return;
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+
+  // 1. Patch unresolved .media-thumb placeholders in-place (Conversation + Gallery)
+  stage.querySelectorAll('.media-thumb[data-media-slot]').forEach((el) => {
+    const mid = el.dataset.mediaSlot;
+    if (!mid || !(mid in resolvedMap)) return;
+    const res = resolvedMap[mid];
+    const cap = el.dataset.mediaCap || mid;
+    const ph = el.querySelector('.media-placeholder');
+    if (res?.url) {
+      el.removeAttribute('data-media-slot');
+      el.removeAttribute('data-retry-media');
+      el.removeAttribute('title');
+      el.dataset.lightboxUrl = res.url;
+      el.dataset.lightboxCap = cap;
+      const img = document.createElement('img');
+      img.src = res.url;
+      img.alt = cap;
+      img.loading = 'lazy';
+      img.dataset.mediaId = mid;
+      attachImgErrorFallback(img);
+      if (ph) ph.replaceWith(img);
+      else el.insertBefore(img, el.querySelector('.media-thumb-cap') || null);
+      bindLightboxTrigger(el);
+      renderMediaMetaBadgeIntoContainer(el, res.url);
+    } else if (res?.error) {
+      el.dataset.retryMedia = mid;
+      el.title = '点击重新加载图片';
+      if (ph) {
+        ph.innerHTML = `❌ ${escapeHtml(res.error)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>`;
+      }
+      bindRetryMediaTrigger(el);
+    }
+  });
+
+  // 2. Patch unresolved .compare-pane placeholders in-place (Gallery Compare)
+  stage.querySelectorAll('.compare-pane[data-compare-slot]').forEach((pane) => {
+    const mid = pane.dataset.compareSlot;
+    if (!mid || !(mid in resolvedMap)) return;
+    const res = resolvedMap[mid];
+    const cap = pane.dataset.compareCap || mid;
+    const pos = pane.dataset.comparePos || '0';
+    const ph = pane.querySelector('.media-placeholder');
+    if (res?.url) {
+      pane.removeAttribute('data-compare-slot');
+      pane.removeAttribute('data-retry-media');
+      pane.removeAttribute('title');
+      const img = document.createElement('img');
+      img.src = res.url;
+      img.dataset.lightboxUrl = res.url;
+      img.dataset.lightboxCap = cap;
+      img.dataset.lightboxGroup = 'compare';
+      img.dataset.lightboxPos = pos;
+      img.dataset.mediaId = mid;
+      attachImgErrorFallback(img);
+      bindLightboxTrigger(img);
+      if (ph) ph.replaceWith(img);
+      else pane.insertBefore(img, pane.firstChild);
+      renderMediaMetaBadgeIntoContainer(pane, res.url);
+    } else if (res?.error) {
+      pane.dataset.retryMedia = mid;
+      pane.title = '点击重新加载图片';
+      if (ph) {
+        ph.innerHTML = `❌ ${escapeHtml(res.error)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>`;
+      }
+      bindRetryMediaTrigger(pane);
+    }
+  });
+
+  // 3. Patch opening input image pills in-place
+  stage.querySelectorAll('[data-media-pill]').forEach((pillEl) => {
+    const mid = pillEl.dataset.mediaPill;
+    if (!mid || !(mid in resolvedMap)) return;
+    const res = resolvedMap[mid];
+    const label = pillEl.dataset.pillLabel || mid;
+    const tone = pillEl.dataset.pillTone || 'teal';
+    const cap = pillEl.dataset.pillCap || label;
+    const pathTip = pillEl.dataset.pillPath || '';
+    if (res?.url) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `pill pill-${tone} pill-clickable`;
+      btn.dataset.lightboxUrl = res.url;
+      btn.dataset.lightboxCap = cap;
+      btn.title = `点击放大查看输入原图${pathTip ? ` · ${pathTip}` : ''}`;
+      btn.textContent = `${label} 🔍`;
+      bindLightboxTrigger(btn);
+      pillEl.replaceWith(btn);
+    } else if (res?.error) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill pill-red pill-clickable';
+      btn.dataset.retryMedia = mid;
+      btn.dataset.mediaPill = mid;
+      btn.dataset.pillLabel = label;
+      btn.dataset.pillTone = tone;
+      btn.dataset.pillCap = cap;
+      btn.dataset.pillPath = pathTip;
+      btn.title = `${res.error} — 点击重试加载${pathTip ? ` · ${pathTip}` : ''}`;
+      btn.textContent = `${label} ↻`;
+      bindRetryMediaTrigger(btn);
+      pillEl.replaceWith(btn);
+    }
+  });
+
+  // 4. Keep open Lightbox synced if new images resolved
+  const lb = document.getElementById('lightbox');
+  if (lb && !lb.hidden) {
+    state.lightbox.allItems = buildResolvedAllLightboxItems();
+    renderLightboxCurrent();
+  }
+}
+
 async function resolveMediaForActive(explicitIds = null) {
+  const seq = state.loadSeq;
   const missingSet = new Set();
   if (Array.isArray(explicitIds) && explicitIds.length > 0) {
     for (const id of explicitIds) {
@@ -234,17 +491,30 @@ async function resolveMediaForActive(explicitIds = null) {
   }
   const missing = Array.from(missingSet);
   if (missing.length === 0 || !state.projectId) return;
-  try {
-    const res = await sendMsg({
-      type: 'RESOLVE_MEDIA',
-      baseUrl: state.baseUrl,
-      projectId: state.projectId,
-      mediaIds: missing,
-    });
-    Object.assign(state.mediaMap, res || {});
-    renderActiveView();
-  } catch {
-    // non-fatal
+
+  // Chunk into batches of 8 so long traces show images progressively instead of blocking until all finish,
+  // and patch resolved items in-place without wiping #stage.innerHTML / scroll / expanded panels!
+  const chunkSize = 8;
+  for (let i = 0; i < missing.length; i += chunkSize) {
+    if (seq !== state.loadSeq) return;
+    const chunk = missing.slice(i, i + chunkSize);
+    try {
+      const res = await sendMsg({
+        type: 'RESOLVE_MEDIA',
+        baseUrl: state.baseUrl,
+        projectId: state.projectId,
+        mediaIds: chunk,
+      });
+      if (seq !== state.loadSeq) return;
+      const chunkMap = res || {};
+      Object.assign(state.mediaMap, chunkMap);
+      patchMediaInDom(chunkMap);
+      if (Object.values(chunkMap).some((v) => v?.url)) {
+        void resolveMediaMetaForActive();
+      }
+    } catch {
+      // non-fatal
+    }
   }
 }
 
@@ -293,6 +563,7 @@ function extractTaskIdHintFromTool(tool) {
 async function resolveMediaMetaForActive() {
   const cfg = state.mediaMetaConfig;
   if (!isMediaMetaEnabled(cfg)) return;
+  const seq = state.loadSeq;
 
   const candidates = new Map();
   for (const conv of activeConversations()) {
@@ -332,20 +603,22 @@ async function resolveMediaMetaForActive() {
   const chunkSize = Math.max(2, Number(cfg.concurrency) || 2);
   try {
     for (let i = 0; i < items.length; i += chunkSize) {
+      if (seq !== state.loadSeq) return;
       const chunk = items.slice(i, i + chunkSize);
       const res = await sendMsg({
         type: 'RESOLVE_MEDIA_META',
         items: chunk,
       });
-      let anyData = false;
+      if (seq !== state.loadSeq) return;
+      const hits = {};
       for (const [cleanUrl, data] of Object.entries(res || {})) {
         if (!data?.error) {
           state.mediaMetaMap[cleanUrl] = data;
         }
-        if (data?.hasData) anyData = true;
+        if (data?.hasData) hits[cleanUrl] = data;
       }
-      if (anyData) {
-        renderActiveView();
+      if (Object.keys(hits).length > 0) {
+        patchMediaMetaInDom(hits);
         const lb = document.getElementById('lightbox');
         if (lb && !lb.hidden) {
           renderLightboxCurrent();
@@ -394,6 +667,8 @@ async function loadTracesBatched(traceIds, forceRefresh = false, { onProgress = 
 }
 
 async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, observationId, forceRefresh = false, silent = false }) {
+  const reqTarget = { baseUrl, projectId, sessionId, traceId, turnId, observationId };
+  const seq = ++state.loadSeq;
   const stage = document.getElementById('stage');
   const prevScrollTop = stage.scrollTop;
   if (!silent) {
@@ -408,6 +683,7 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
     // 1. If we have traceId without sessionId, load trace first to discover its sessionId!
     if (traceId && !state.sessionId) {
       const trRes = await ensureTraceLoaded(traceId, forceRefresh);
+      if (seq !== state.loadSeq) return;
       if (trRes?.conversation?.sessionId) {
         state.sessionId = trRes.conversation.sessionId;
       }
@@ -423,6 +699,7 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
         sessionId: state.sessionId,
         forceRefresh,
       });
+      if (seq !== state.loadSeq) return;
       state.baseUrl = sessRes.baseUrl || state.baseUrl;
       state.project = sessRes.project || state.project;
       state.projectId = sessRes.project?.id || state.projectId;
@@ -476,6 +753,7 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
     } else if (state.selectedTraceId) {
       await ensureTraceLoaded(state.selectedTraceId, forceRefresh);
     }
+    if (seq !== state.loadSeq) return;
 
     renderSidebar();
     renderCompactNav();
@@ -490,11 +768,13 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
     // Scroll to specific observationId if requested
     if (observationId) {
       setTimeout(() => {
+        if (seq !== state.loadSeq) return;
         const el = document.querySelector(`[data-obs-id="${CSS.escape(observationId)}"]`);
         if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }, 150);
     }
   } catch (err) {
+    if (seq !== state.loadSeq) return;
     stage.innerHTML = `
       <div class="state-box error">
         <strong>加载失败</strong>
@@ -505,7 +785,7 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
         </div>
       </div>`;
     document.getElementById('btn-retry-load')?.addEventListener('click', () =>
-      loadTarget({ ...state, forceRefresh: true }),
+      loadTarget({ ...reqTarget, forceRefresh: true }),
     );
     document.getElementById('btn-err-options')?.addEventListener('click', () =>
       sendMsg({ type: 'OPEN_OPTIONS' }),
@@ -712,6 +992,15 @@ function renderStepsOutline() {
 function renderCompactNav() {
   const sel = document.getElementById('compact-trace-select');
   sel.innerHTML = '';
+  if (state.turns.length === 0 && state.selectedTraceId) {
+    const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
+    const opt = document.createElement('option');
+    opt.value = `trace||${state.selectedTraceId}`;
+    opt.textContent = `单条 Trace · ${conv?.opening?.roleLabel || state.selectedTraceId.slice(0, 14)}`;
+    opt.selected = true;
+    sel.appendChild(opt);
+    return;
+  }
   if (state.turns.length > 1) {
     const totalTraces = state.turns.reduce((acc, t) => acc + t.traces.length, 0);
     const totalLat = state.turns.reduce((acc, t) => acc + (t.totalLatency || 0), 0);
@@ -741,6 +1030,7 @@ function renderCompactNav() {
 }
 
 async function selectAndRenderTraces(traceIds, { sessionWide = false } = {}) {
+  const seq = ++state.loadSeq;
   state.compareUserTouched = false;
   const stage = document.getElementById('stage');
   const missing = traceIds.filter((id) => !state.loadedTraces.has(id));
@@ -751,20 +1041,37 @@ async function selectAndRenderTraces(traceIds, { sessionWide = false } = {}) {
         : `正在加载 Trace…`
     }</div></div>`;
   }
-  await loadTracesBatched(traceIds, false, {
-    onProgress: sessionWide
-      ? (done, total) => {
-          const el = document.getElementById('loading-progress-text');
-          if (el) el.textContent = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
-        }
-      : null,
-  });
-  renderSidebar();
-  renderCompactNav();
-  renderHeaderAndMetrics();
-  renderActiveView();
-  void resolveMediaForActive();
-  void resolveMediaMetaForActive();
+  try {
+    await loadTracesBatched(traceIds, false, {
+      onProgress: sessionWide
+        ? (done, total) => {
+            if (seq !== state.loadSeq) return;
+            const el = document.getElementById('loading-progress-text');
+            if (el) el.textContent = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
+          }
+        : null,
+    });
+    if (seq !== state.loadSeq) return;
+    renderSidebar();
+    renderCompactNav();
+    renderHeaderAndMetrics();
+    renderActiveView();
+    void resolveMediaForActive();
+    void resolveMediaMetaForActive();
+  } catch (err) {
+    if (seq !== state.loadSeq) return;
+    stage.innerHTML = `
+      <div class="state-box error">
+        <strong>切换 Trace 失败</strong>
+        <div>${escapeHtml(err.message)}</div>
+        <div style="display:flex;gap:8px;margin-top:6px">
+          <button class="tool-btn" id="btn-retry-select">↻ 重试</button>
+        </div>
+      </div>`;
+    document.getElementById('btn-retry-select')?.addEventListener('click', () =>
+      selectAndRenderTraces(traceIds, { sessionWide }),
+    );
+  }
 }
 
 function renderHeaderAndMetrics() {
@@ -969,15 +1276,15 @@ function renderMediaStrip(mediaList) {
       return `
         <div class="media-thumb" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}">
           ${tagBadge}
-          <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" />
+          <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${m.mediaId && !m.url ? ` data-media-id="${escapeHtml(m.mediaId)}"` : ''} />
           <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
           ${renderMediaMetaBadge(url)}
         </div>`;
     }
     return `
-      <div class="media-thumb"${resolved?.error && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}>
+      <div class="media-thumb"${m.mediaId ? ` data-media-slot="${escapeHtml(m.mediaId)}" data-media-cap="${escapeHtml(cap)}"` : ''}${resolved?.error && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}>
         ${tagBadge}
-        <div class="media-placeholder">${resolved?.error ? `❌ ${escapeHtml(resolved.error)}<div style="margin-top:6px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载图片中…'}</div>
+        <div class="media-placeholder">${resolved?.error ? `❌ ${escapeHtml(resolved.error)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载图片中…'}</div>
         <div class="media-thumb-cap">${escapeHtml(cap)}</div>
       </div>`;
   });
@@ -1422,13 +1729,14 @@ function renderSingleConversation(conv, idx, total) {
       } else if (matched?.mediaId || im.mediaId) {
         const mid = matched?.mediaId || im.mediaId;
         const mErr = state.mediaMap[mid]?.error;
+        const pLabel = `🖼 图${im.index}: ${im.name}`;
         if (mErr) {
           pillItems.push(
-            `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} ↻</button>`,
+            `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="teal" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(im.path || '')}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(im.path)}">${escapeHtml(pLabel)} ↻</button>`,
           );
         } else {
           pillItems.push(
-            `<span class="pill pill-teal" title="正在加载输入原图… · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} ⏳</span>`,
+            `<span class="pill pill-teal" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="teal" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(im.path || '')}" title="正在加载输入原图… · ${escapeHtml(im.path)}">${escapeHtml(pLabel)} ⏳</span>`,
           );
         }
       } else {
@@ -1453,13 +1761,14 @@ function renderSingleConversation(conv, idx, total) {
         } else if (matched?.mediaId || f.mediaId) {
           const mid = matched?.mediaId || f.mediaId;
           const mErr = state.mediaMap[mid]?.error;
+          const pLabel = `${ico} ${f.name}`;
           if (mErr) {
             pillItems.push(
-              `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} ↻</button>`,
+              `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="blue" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(f.path || '')}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(f.path)}">${escapeHtml(pLabel)} ↻</button>`,
             );
           } else {
             pillItems.push(
-              `<span class="pill pill-blue" title="正在加载输入原图… · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} ⏳</span>`,
+              `<span class="pill pill-blue" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="blue" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(f.path || '')}" title="正在加载输入原图… · ${escapeHtml(f.path)}">${escapeHtml(pLabel)} ⏳</span>`,
             );
           }
           continue;
@@ -1848,6 +2157,7 @@ function renderConversationView() {
 }
 
 function renderRawTreeNode(node, conv, depth = 0) {
+  if (!node) return '';
   if (!state.showRawNoise && node.isNoise && node.children.length === 0) return '';
   const pad = depth * 18;
   const selfHtml =
@@ -1870,7 +2180,10 @@ function renderRawTreeNode(node, conv, depth = 0) {
 function renderRawTreeView() {
   const convs = activeConversations();
   const stage = document.getElementById('stage');
-  if (convs.length === 0) return;
+  if (convs.length === 0) {
+    stage.innerHTML = `<div class="state-box"><div>当前暂无 Span 树数据。</div></div>`;
+    return;
+  }
 
   stage.innerHTML = `
     <div class="raw-tree-wrap">
@@ -1928,6 +2241,11 @@ function renderGalleryView() {
       )
       .join('');
 
+  const leftErr = leftM?.mediaId ? state.mediaMap[leftM.mediaId]?.error : null;
+  const rightErr = rightM?.mediaId ? state.mediaMap[rightM.mediaId]?.error : null;
+  const leftCap = `左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${leftM.label || leftM.mediaId}`;
+  const rightCap = `右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${rightM.label || rightM.mediaId}`;
+
   stage.innerHTML = `
     <div class="gallery-wrap">
       ${media.length >= 2 ? `
@@ -1939,14 +2257,14 @@ function renderGalleryView() {
           <button type="button" id="btn-cmp-reset" class="mini-link" title="重置为首图与最终交付图">↺ 首图 / 交付图</button>
         </div>
         <div class="compare-grid">
-          <div class="compare-pane">
-            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}" data-lightbox-group="compare" data-lightbox-pos="0" />` : `<div class="media-placeholder">加载中…</div>`}
-            <div class="compare-pane-cap">左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${escapeHtml(leftM.label || leftM.mediaId)}</div>
+          <div class="compare-pane"${!leftUrl && leftM?.mediaId ? ` data-compare-slot="${escapeHtml(leftM.mediaId)}" data-compare-cap="${escapeHtml(leftCap)}" data-compare-pos="0"` : ''}${!leftUrl && leftErr && leftM?.mediaId ? ` data-retry-media="${escapeHtml(leftM.mediaId)}" title="点击重新加载图片"` : ''}>
+            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="${escapeHtml(leftCap)}" data-lightbox-group="compare" data-lightbox-pos="0"${leftM.mediaId && !leftM.url ? ` data-media-id="${escapeHtml(leftM.mediaId)}"` : ''} />` : `<div class="media-placeholder">${leftErr ? `❌ ${escapeHtml(leftErr)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载中…'}</div>`}
+            <div class="compare-pane-cap">${escapeHtml(leftCap)}</div>
             ${leftUrl ? renderMediaMetaBadge(leftUrl) : ''}
           </div>
-          <div class="compare-pane">
-            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}" data-lightbox-group="compare" data-lightbox-pos="1" />` : `<div class="media-placeholder">加载中…</div>`}
-            <div class="compare-pane-cap">右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${escapeHtml(rightM.label || rightM.mediaId)}</div>
+          <div class="compare-pane"${!rightUrl && rightM?.mediaId ? ` data-compare-slot="${escapeHtml(rightM.mediaId)}" data-compare-cap="${escapeHtml(rightCap)}" data-compare-pos="1"` : ''}${!rightUrl && rightErr && rightM?.mediaId ? ` data-retry-media="${escapeHtml(rightM.mediaId)}" title="点击重新加载图片"` : ''}>
+            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="${escapeHtml(rightCap)}" data-lightbox-group="compare" data-lightbox-pos="1"${rightM.mediaId && !rightM.url ? ` data-media-id="${escapeHtml(rightM.mediaId)}"` : ''} />` : `<div class="media-placeholder">${rightErr ? `❌ ${escapeHtml(rightErr)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载中…'}</div>`}
+            <div class="compare-pane-cap">${escapeHtml(rightCap)}</div>
             ${rightUrl ? renderMediaMetaBadge(rightUrl) : ''}
           </div>
         </div>
@@ -1964,9 +2282,9 @@ function renderGalleryView() {
                 ? `<span class="media-tag media-tag-${escapeHtml(m.tagKind || 'artifact')}">${escapeHtml(m.tag)}</span>`
                 : '';
               return `
-                <div class="media-thumb" ${url ? `data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}"` : ''}>
+                <div class="media-thumb" ${url ? `data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}"` : `${m.mediaId ? `data-media-slot="${escapeHtml(m.mediaId)}" data-media-cap="${escapeHtml(cap)}"` : ''}${res?.error && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}`}>
                   ${tagBadge}
-                  ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" />` : `<div class="media-placeholder">${res?.error || '加载中…'}</div>`}
+                  ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${m.mediaId && !m.url ? ` data-media-id="${escapeHtml(m.mediaId)}"` : ''} />` : `<div class="media-placeholder">${res?.error ? `❌ ${escapeHtml(res.error)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载中…'}</div>`}
                   <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
                   ${url ? renderMediaMetaBadge(url) : ''}
                 </div>`;
@@ -2453,39 +2771,16 @@ function bindStageEvents() {
   });
 
   // Copy buttons
-  stage.querySelectorAll('[data-copy-text]').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(btn.dataset.copyText || '');
-        showToast('已复制到剪贴板');
-      } catch {
-        showToast('复制失败');
-      }
-    });
-  });
+  stage.querySelectorAll('[data-copy-text]').forEach(bindCopyButton);
 
   // Image lightbox
-  stage.querySelectorAll('[data-lightbox-url]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const group = el.dataset.lightboxGroup || 'all';
-      const pos = el.dataset.lightboxPos != null ? Number(el.dataset.lightboxPos) : -1;
-      openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap, { group, pos });
-    });
-  });
+  stage.querySelectorAll('[data-lightbox-url]').forEach(bindLightboxTrigger);
+
+  // Broken <img> fallback & retry
+  stage.querySelectorAll('.media-thumb img, .compare-pane img').forEach(attachImgErrorFallback);
 
   // Retry failed media resolution on click
-  stage.querySelectorAll('[data-retry-media]').forEach((el) => {
-    el.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const mediaId = el.dataset.retryMedia;
-      if (!mediaId) return;
-      delete state.mediaMap[mediaId];
-      renderActiveView();
-      await resolveMediaForActive([mediaId]);
-    });
-  });
+  stage.querySelectorAll('[data-retry-media]').forEach(bindRetryMediaTrigger);
 
   // Raw observation JSON inspector
   stage.querySelectorAll('[data-inspect-obs]').forEach((el) => {
@@ -2642,7 +2937,10 @@ function bindGlobalUiEvents() {
         await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
       }
     } else if (val.startsWith('trace|')) {
-      const [, turnId, traceId] = val.split('|');
+      const rest = val.slice('trace|'.length);
+      const lastBar = rest.lastIndexOf('|');
+      const turnId = lastBar >= 0 ? rest.slice(0, lastBar) : '';
+      const traceId = lastBar >= 0 ? rest.slice(lastBar + 1) : rest;
       state.selectedTurnId = turnId;
       state.combineSessionMode = false;
       state.combineTurnMode = false;
@@ -2708,6 +3006,7 @@ function bindGlobalUiEvents() {
     const next = document.body.dataset.theme === 'dark' ? 'light' : 'dark';
     document.body.dataset.theme = next;
     document.getElementById('btn-theme').textContent = next === 'dark' ? '☀' : '🌙';
+    try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch {}
   });
 
   document.getElementById('btn-check-update')?.addEventListener('click', async () => {
@@ -2882,7 +3181,8 @@ async function init() {
       state.autoRefreshIntervalSec = cfg.preferences.autoRefreshIntervalSec || 5;
       const savedMode = (() => { try { return localStorage.getItem(COST_MODE_STORAGE_KEY); } catch { return null; } })();
       state.costDisplayMode = savedMode || cfg.preferences.costDisplayMode || 'points';
-      const theme = cfg.preferences.theme || 'light';
+      const savedTheme = (() => { try { return localStorage.getItem(THEME_STORAGE_KEY); } catch { return null; } })();
+      const theme = savedTheme || cfg.preferences.theme || 'light';
       document.body.dataset.theme = theme;
       document.getElementById('btn-theme').textContent = theme === 'dark' ? '☀' : '🌙';
     }

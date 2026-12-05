@@ -21,6 +21,7 @@ import {
   testProjectConnection,
   fetchSessionRootTraces,
   fetchTraceObservations,
+  probeTraceExists,
   fetchObservationById,
   fetchRecentRootTraces,
   resolveMediaBatch,
@@ -327,18 +328,80 @@ async function resolveProjectCredentials({ projectId, baseUrl }) {
   }
   if (projectId) {
     const hit = findProjectById(config, projectId, baseUrl);
-    if (hit) return { env: hit.env, project: hit.project, config };
+    if (!hit) {
+      throw new Error(
+        `项目 ${projectId} 尚未在插件配置中添加 API Key，请点击「⚙ 检查设置」为该项目添加 publicKey / secretKey 后重试`,
+      );
+    }
+    if (!hit.project.publicKey || !hit.project.secretKey) {
+      throw new Error(
+        `项目 ${hit.project.name || projectId} 缺少 publicKey / secretKey，请点击「⚙ 检查设置」补全后重试`,
+      );
+    }
+    return { env: hit.env, project: hit.project, config };
   }
   const env = getActiveEnv(config);
-  const project = env.projects.find((p) => p.enabled) || env.projects[0];
+  const project =
+    env.projects.find((p) => p.enabled && p.publicKey && p.secretKey) ||
+    env.projects.find((p) => p.publicKey && p.secretKey) ||
+    env.projects[0];
   if (!project) throw new Error('未找到匹配的 Langfuse 项目配置，请检查插件设置');
   return { env, project, config };
 }
 
+async function resolveTraceOwnerProject({ baseUrl, traceId }) {
+  const config = await loadConfig();
+  if (!isConfigPopulated(config)) {
+    throw new Error('尚未导入 Langfuse JSON 配置，请进入扩展设置页导入配置文件');
+  }
+  const normBase = baseUrl ? normalizeBaseUrl(baseUrl) : null;
+  const env =
+    (normBase && config.environments.find((e) => normalizeBaseUrl(e.baseUrl) === normBase)) ||
+    getActiveEnv(config);
+  const effectiveBase = normalizeBaseUrl(baseUrl || env.baseUrl);
+  const candidates = (env.projects || [])
+    .filter((p) => p.publicKey && p.secretKey && p.id)
+    .sort((a, b) => {
+      const enDiff = (a.enabled ? 0 : 1) - (b.enabled ? 0 : 1);
+      if (enDiff !== 0) return enDiff;
+      return (a.priority || 99) - (b.priority || 99);
+    });
+  if (candidates.length === 0) {
+    throw new Error('未找到任何已配置 API Key 的 Langfuse 项目，请检查插件设置');
+  }
+  if (candidates.length === 1) {
+    return { env, project: candidates[0], config, effectiveBase };
+  }
+
+  const probeResults = await Promise.all(
+    candidates.map(async (project) => {
+      try {
+        const exists = await probeTraceExists({
+          baseUrl: effectiveBase,
+          publicKey: project.publicKey,
+          secretKey: project.secretKey,
+          traceId,
+        });
+        return { project, exists };
+      } catch {
+        return { project, exists: false };
+      }
+    }),
+  );
+  const matched = probeResults.find((r) => r.exists);
+  if (!matched) {
+    throw new Error(`未在已配置的 ${candidates.length} 个 Langfuse 项目中找到 Trace (${traceId})`);
+  }
+  return { env, project: matched.project, config, effectiveBase };
+}
+
 async function loadTrace({ baseUrl, projectId, traceId }) {
   if (!traceId) throw new Error('缺少 traceId');
-  const { env, project } = await resolveProjectCredentials({ projectId, baseUrl });
-  const effectiveBase = normalizeBaseUrl(baseUrl || env.baseUrl);
+  const resolved = projectId
+    ? await resolveProjectCredentials({ projectId, baseUrl })
+    : await resolveTraceOwnerProject({ baseUrl, traceId });
+  const { env, project } = resolved;
+  const effectiveBase = resolved.effectiveBase || normalizeBaseUrl(baseUrl || env.baseUrl);
   const { observations, truncated } = await fetchTraceObservations({
     baseUrl: effectiveBase,
     publicKey: project.publicKey,
@@ -510,12 +573,16 @@ async function resolveMediaMeta({ items }) {
   const missing = [];
   const now = Date.now();
 
+  const taskIdByClean = new Map();
   for (const rawItem of items) {
     const rawUrl = typeof rawItem === 'string' ? rawItem : rawItem?.url;
+    const rawTaskId = typeof rawItem === 'object' && rawItem?.taskId ? String(rawItem.taskId).trim() : '';
     const clean = cleanMediaMetaUrl(rawUrl, metaCfg.stripQueryParams !== false);
     if (!clean) continue;
+    if (rawTaskId) taskIdByClean.set(clean, rawTaskId);
     const hit = mediaMetaCache.get(clean);
-    if (hit && now - hit.ts < hit.ttl) {
+    const bypassMissWithNewTask = Boolean(hit && !hit.data?.hasData && rawTaskId && rawTaskId !== hit.taskId);
+    if (hit && now - hit.ts < hit.ttl && !bypassMissWithNewTask) {
       results[clean] = hit.data;
     } else {
       missing.push(rawItem);
@@ -531,6 +598,7 @@ async function resolveMediaMeta({ items }) {
         mediaMetaCache.set(cleanUrl, {
           ts: now,
           ttl: data.hasData ? MEDIA_META_HIT_TTL_MS : MEDIA_META_MISS_TTL_MS,
+          taskId: data.taskId || taskIdByClean.get(cleanUrl) || '',
           data,
         });
         while (mediaMetaCache.size > MEDIA_META_CACHE_MAX) {
@@ -544,30 +612,43 @@ async function resolveMediaMeta({ items }) {
   return results;
 }
 
-async function fetchRecent({ projectId, limit = 15 }) {
+async function fetchRecent({ projectId, baseUrl, limit = 15 }) {
   const config = await loadConfig();
   if (!isConfigPopulated(config)) {
     return { configured: false, project: null, traces: [] };
   }
-  const env = getActiveEnv(config);
-  const project = projectId
-    ? env.projects.find((p) => p.id === projectId)
-    : env.projects.find((p) => p.enabled) || env.projects[0];
-  if (!project || !env.baseUrl) return { configured: false, project: null, traces: [] };
+  let env;
+  let project;
+  if (projectId) {
+    const hit = findProjectById(config, projectId, baseUrl);
+    if (!hit || !hit.project.publicKey || !hit.project.secretKey) {
+      return { configured: false, unconfiguredProjectId: projectId, project: null, traces: [] };
+    }
+    env = hit.env;
+    project = hit.project;
+  } else {
+    env = getActiveEnv(config);
+    project =
+      env.projects.find((p) => p.enabled && p.publicKey && p.secretKey) ||
+      env.projects.find((p) => p.publicKey && p.secretKey) ||
+      env.projects[0];
+  }
+  if (!project || !env?.baseUrl) return { configured: false, project: null, traces: [] };
 
+  const effectiveBase = normalizeBaseUrl(baseUrl || env.baseUrl);
   const rows = await fetchRecentRootTraces({
-    baseUrl: env.baseUrl,
+    baseUrl: effectiveBase,
     publicKey: project.publicKey,
     secretKey: project.secretKey,
     limit,
   });
   const traces = rows.map((r) => {
     const s = summarizeRootTrace(r);
-    s.langfusePeekUrl = buildLangfusePeekUrl(env.baseUrl, project.id, s.traceId, {
+    s.langfusePeekUrl = buildLangfusePeekUrl(effectiveBase, project.id, s.traceId, {
       rootObsId: s.rootObsId,
       timestamp: s.startTime,
     });
-    s.langfuseTraceUrl = buildLangfuseTraceUrl(env.baseUrl, project.id, s.traceId, {
+    s.langfuseTraceUrl = buildLangfuseTraceUrl(effectiveBase, project.id, s.traceId, {
       observationId: s.rootObsId,
       timestamp: s.startTime,
     });
@@ -575,7 +656,7 @@ async function fetchRecent({ projectId, limit = 15 }) {
   });
   return {
     configured: true,
-    baseUrl: env.baseUrl,
+    baseUrl: effectiveBase,
     project: { id: project.id, name: project.name, label: project.label },
     traces,
   };
@@ -626,6 +707,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sessionCache.clear();
         mediaCache.clear();
         mediaMetaCache.clear();
+        rawObsCache.clear();
         const saved = await saveConfig(message.config);
         await syncDynamicContentScripts(saved);
         return { ...saved, _configured: isConfigPopulated(saved) };
@@ -635,6 +717,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sessionCache.clear();
         mediaCache.clear();
         mediaMetaCache.clear();
+        rawObsCache.clear();
         const parsed = parseConfigJsonText(message.jsonText);
         const saved = await saveConfig(parsed);
         await syncDynamicContentScripts(saved);
@@ -649,6 +732,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sessionCache.clear();
         mediaCache.clear();
         mediaMetaCache.clear();
+        rawObsCache.clear();
         const saved = await saveConfig(localCfg);
         await syncDynamicContentScripts(saved);
         return { ...saved, _configured: isConfigPopulated(saved) };
@@ -658,6 +742,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sessionCache.clear();
         mediaCache.clear();
         mediaMetaCache.clear();
+        rawObsCache.clear();
         const reset = await saveConfig(cloneDefaultConfig());
         await syncDynamicContentScripts(reset);
         return { ...reset, _configured: false };

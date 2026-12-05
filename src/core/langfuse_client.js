@@ -164,6 +164,28 @@ export async function fetchSessionRootTraces({
 }
 
 /**
+ * Lightweight probe to check whether a traceId exists in a given Langfuse project
+ * (used when a user manually enters a traceId without specifying projectId).
+ */
+export async function probeTraceExists({ baseUrl, publicKey, secretKey, traceId, fetchImpl }) {
+  const params = new URLSearchParams({
+    traceId,
+    limit: '1',
+    fields: 'core',
+  });
+  const res = await langfuseFetchJson({
+    baseUrl,
+    publicKey,
+    secretKey,
+    path: `/api/public/v2/observations?${params.toString()}`,
+    timeoutMs: 12000,
+    networkRetries: 0,
+    fetchImpl,
+  });
+  return Array.isArray(res?.data) && res.data.length > 0;
+}
+
+/**
  * Fetch ALL observations for a single traceId via Langfuse v4 cursor pagination.
  */
 export async function fetchTraceObservations({

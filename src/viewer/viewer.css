@@ -1104,13 +1104,23 @@ body {
 }
 .media-placeholder {
   width: 100%;
-  height: 110px;
+  min-height: 110px;
+  padding: 10px 12px;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  text-align: center;
+  gap: 4px;
   font-size: 11.5px;
+  line-height: 1.4;
+  word-break: break-word;
   color: var(--muted);
   background: var(--surface-3);
+}
+.media-thumb[data-retry-media],
+.compare-pane[data-retry-media] {
+  cursor: pointer;
 }
 
 /* Subagent Nested Box */

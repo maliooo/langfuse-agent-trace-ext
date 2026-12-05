@@ -4,6 +4,7 @@
   const EXT_MARKER = 'data-lf-trace-ext';
   let currentUrl = '';
   let currentChatId = null;
+  let currentEntryHint = null;
   let currentSessionData = null;
   let prefs = {
     defaultOpenMode: 'tab',
@@ -127,9 +128,12 @@
     refBtn.className = 'zlf-mini-btn';
     refBtn.textContent = '↻ 刷新';
     refBtn.onclick = async () => {
+      const reqChatId = currentChatId;
       refBtn.textContent = '…';
-      await refreshSession(currentChatId, null, true);
-      openDropdown(anchorEl);
+      await refreshSession(reqChatId, currentEntryHint, true);
+      if (currentChatId === reqChatId && anchorEl?.isConnected) {
+        openDropdown(anchorEl);
+      }
     };
     head.appendChild(refBtn);
     dd.appendChild(head);
@@ -278,7 +282,12 @@
     btnJump.title = '一键跳转到 Langfuse 查看对应 Trace / Session';
     btnJump.onclick = (e) => {
       e.stopPropagation();
-      if (!data) return;
+      if (!data) {
+        refreshSession(currentChatId, currentEntryHint, true).then(() => {
+          if (currentSessionData?.sessionUrl) openLangfuseUrl(currentSessionData.sessionUrl);
+        });
+        return;
+      }
       const latestTurn = data.turns?.[data.turns.length - 1];
       const latestTrace = latestTurn?.traces?.[latestTurn.traces.length - 1];
       if (data.turns?.length === 1 && latestTurn.traces.length === 1 && latestTrace?.defaultLangfuseUrl) {
@@ -410,7 +419,7 @@
         } else if (data?.sessionUrl) {
           openLangfuseUrl(data.sessionUrl);
         } else {
-          refreshSession(currentChatId, null, true).then(() => {
+          refreshSession(currentChatId, currentEntryHint, true).then(() => {
             if (currentSessionData?.sessionUrl) openLangfuseUrl(currentSessionData.sessionUrl);
           });
         }
@@ -486,10 +495,11 @@
       const nextChatId = parsed && isRealChatId(parsed.chatId) ? parsed.chatId : null;
       if (nextChatId !== currentChatId) {
         currentChatId = nextChatId;
+        currentEntryHint = parsed?.entryHint || null;
         currentSessionData = null;
         if (currentChatId) {
           renderHeaderBar();
-          refreshSession(currentChatId, parsed.entryHint, false);
+          refreshSession(currentChatId, currentEntryHint, false);
         } else {
           removeHeaderBar();
         }
@@ -532,7 +542,7 @@
     setInterval(() => {
       if (!currentChatId || !currentSessionData) return;
       if (!currentSessionData.found) {
-        refreshSession(currentChatId, null, true);
+        refreshSession(currentChatId, currentEntryHint, true);
         return;
       }
       const domTurnIds = Array.from(document.querySelectorAll('[data-turn-id]'))
@@ -540,7 +550,7 @@
         .filter(Boolean);
       const knownTurnIds = new Set((currentSessionData.turns || []).map((t) => t.turnId));
       if (domTurnIds.some((tid) => !knownTurnIds.has(tid))) {
-        refreshSession(currentChatId, null, true);
+        refreshSession(currentChatId, currentEntryHint, true);
       }
     }, 6000);
   }

@@ -25,16 +25,21 @@ export function compareSemver(a, b) {
   return 0;
 }
 
-async function fetchJsonSafe(url, fetchImpl) {
+async function fetchJsonSafe(url, fetchImpl, timeoutMs = 10000) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const resp = await fetchImpl(url, {
       headers: { Accept: 'application/vnd.github+json' },
       cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
     });
     if (!resp.ok) return null;
     return await resp.json();
   } catch {
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -61,10 +66,12 @@ export async function checkGithubUpdate({
     throw new Error(`无法连接 GitHub (${repo})，请检查网络或确认仓库为 Public`);
   }
 
+  const releaseVer = releaseData?.tag_name ? String(releaseData.tag_name).replace(/^v/i, '') : null;
+  const manifestVer = remoteManifest?.version ? String(remoteManifest.version).replace(/^v/i, '') : null;
   const remoteVersion =
-    (releaseData?.tag_name ? String(releaseData.tag_name).replace(/^v/i, '') : null) ||
-    remoteManifest?.version ||
-    currentVersion;
+    releaseVer && manifestVer
+      ? (compareSemver(manifestVer, releaseVer) >= 0 ? manifestVer : releaseVer)
+      : (manifestVer || releaseVer || currentVersion);
 
   const latestCommit = commitData?.sha
     ? {

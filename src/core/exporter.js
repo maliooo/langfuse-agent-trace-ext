@@ -78,7 +78,9 @@ export function exportConversationToMarkdown(
 
     for (const step of conv.steps) {
       const g = step.generation;
-      const stepCost = g ? calculateGenerationCost(g, pricing) : null;
+      const stepCost = g
+        ? calculateGenerationCost(g, pricing, { defaultProvider: conv.traceMeta?.providerHint || '' })
+        : null;
       const costSuffix = stepCost?.hasCost ? ` · ${formatCostByMode(stepCost, costDisplayMode, { isTotal: false })}` : '';
       lines.push(
         `### Step ${step.stepIndex}` +

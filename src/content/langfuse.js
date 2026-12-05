@@ -117,11 +117,30 @@
       const pathId = m[3] ? decodeURIComponent(m[3]) : null;
       const baseUrl = `${u.protocol}//${u.host}`;
 
-      const traceId = section === 'traces'
-        ? (pathId || u.searchParams.get('traceId') || null)
-        : u.searchParams.get('traceId') || null;
-      const sessionId = section === 'sessions' ? pathId : null;
-      const observationId = u.searchParams.get('observation') || u.searchParams.get('peek') || null;
+      const peek = u.searchParams.get('peek') || null;
+      const obsParam = u.searchParams.get('observation') || null;
+      const traceIdParam = u.searchParams.get('traceId') || null;
+
+      let traceId = null;
+      let sessionId = null;
+      let observationId = obsParam || null;
+
+      if (section === 'sessions') {
+        if (pathId) sessionId = pathId;
+        traceId = traceIdParam || peek || null;
+      } else if (section === 'traces') {
+        if (pathId) {
+          traceId = pathId;
+        } else if (traceIdParam) {
+          traceId = traceIdParam;
+          observationId = obsParam || peek || null;
+        } else if (peek && obsParam !== peek) {
+          traceId = peek;
+        }
+      } else if (section === 'observations') {
+        traceId = traceIdParam || null;
+        observationId = obsParam || peek || null;
+      }
 
       if (!traceId && !sessionId) return null;
       return { baseUrl, projectId, section, traceId, sessionId, observationId };

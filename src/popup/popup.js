@@ -2,6 +2,9 @@ import { parseChatSiteUrl, parseLangfuseUrl, isRealChatId } from '../core/url_bu
 import { formatDuration } from '../core/trace_parser.js';
 import { escapeHtml } from '../core/markdown.js';
 
+let activeLangfuseCtx = null;
+let loadedConfig = null;
+
 function sendMsg(msg) {
   return new Promise((resolve, reject) => {
     chrome.runtime.sendMessage(msg, (resp) => {
@@ -197,12 +200,21 @@ async function renderLangfuseContext(lf) {
     });
   }
 
-  await renderRecentTraces(document.getElementById('recent-slot'), lf.projectId);
+  await renderRecentTraces(document.getElementById('recent-slot'), lf.projectId, lf.baseUrl);
 }
 
-async function renderRecentTraces(targetEl, projectId = null) {
+async function renderRecentTraces(targetEl, projectId = null, baseUrl = null) {
   try {
-    const res = await sendMsg({ type: 'FETCH_RECENT_TRACES', projectId, limit: 10 });
+    const res = await sendMsg({ type: 'FETCH_RECENT_TRACES', projectId, baseUrl, limit: 10 });
+    if (res.unconfiguredProjectId) {
+      targetEl.innerHTML = `
+        <div class="err-box" style="display:flex;flex-direction:column;gap:8px">
+          <div>当前 Langfuse 项目 (<code>${escapeHtml(res.unconfiguredProjectId)}</code>) 尚未在插件配置中添加 API Key。</div>
+          <div><button type="button" class="btn-mini accent" id="btn-pop-open-opt-unconf">⚙ 前往设置添加项目密钥</button></div>
+        </div>`;
+      document.getElementById('btn-pop-open-opt-unconf')?.addEventListener('click', () => sendMsg({ type: 'OPEN_OPTIONS' }));
+      return;
+    }
     if (!res.traces?.length) {
       targetEl.innerHTML = `<div class="empty">暂无最近 Trace</div>`;
       return;
@@ -246,7 +258,9 @@ async function renderRecentTraces(targetEl, projectId = null) {
 
 async function init() {
   const cfg = await sendMsg({ type: 'GET_CONFIG' });
-  const env = cfg.environments.find((e) => e.id === cfg.activeEnvId) || cfg.environments[0];
+  loadedConfig = cfg;
+  activeLangfuseCtx = null;
+  const env = cfg.environments?.find((e) => e.id === cfg.activeEnvId) || cfg.environments?.[0] || { name: '', baseUrl: '', projects: [] };
   document.getElementById('env-badge').textContent = cfg._configured
     ? `${env.name} · ${env.baseUrl}`
     : '未导入 JSON 配置';
@@ -267,7 +281,12 @@ async function init() {
         </div>
         <input id="pop-file-input" type="file" accept="application/json" hidden />
       </div>
+      <div id="pop-err-slot"></div>
     `;
+    const errSlot = document.getElementById('pop-err-slot');
+    const showImportErr = (msg) => {
+      errSlot.innerHTML = `<div class="err-box" style="margin-top:8px">${escapeHtml(msg)}</div>`;
+    };
     const fileInput = document.getElementById('pop-file-input');
     document.getElementById('btn-pop-import')?.addEventListener('click', () => fileInput.click());
     fileInput?.addEventListener('change', async () => {
@@ -277,7 +296,9 @@ async function init() {
         await sendMsg({ type: 'IMPORT_CONFIG_JSON', jsonText: await f.text() });
         init();
       } catch (err) {
-        content.innerHTML += `<div class="err-box" style="margin-top:8px">${escapeHtml(err.message)}</div>`;
+        showImportErr(err.message);
+      } finally {
+        fileInput.value = '';
       }
     });
     document.getElementById('btn-pop-local')?.addEventListener('click', async () => {
@@ -285,7 +306,7 @@ async function init() {
         await sendMsg({ type: 'LOAD_LOCAL_JSON' });
         init();
       } catch (err) {
-        content.innerHTML += `<div class="err-box" style="margin-top:8px">${escapeHtml(err.message)}</div>`;
+        showImportErr(err.message);
       }
     });
     return;
@@ -295,6 +316,7 @@ async function init() {
   const url = tab?.url || '';
   const chatCtx = parseChatSiteUrl(url, cfg.chatSites || []);
   const lf = parseLangfuseUrl(url);
+  if (lf) activeLangfuseCtx = lf;
 
   try {
     if (chatCtx?.kind === 'chat' && isRealChatId(chatCtx.chatId)) {
@@ -320,14 +342,29 @@ async function init() {
 document.getElementById('btn-update').addEventListener('click', handleCheckUpdate);
 document.getElementById('btn-options').addEventListener('click', () => sendMsg({ type: 'OPEN_OPTIONS' }));
 document.getElementById('btn-refresh').addEventListener('click', () => init());
-document.getElementById('btn-manual-go').addEventListener('click', () => {
+function submitManualLookup() {
   const val = document.getElementById('manual-id').value.trim();
   if (!val) return;
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
-  sendMsg({
-    type: 'OPEN_VIEWER',
-    payload: isUuid ? { sessionId: val, mode: 'tab' } : { traceId: val, mode: 'tab' },
-  });
+  const payload = isUuid ? { sessionId: val, mode: 'tab' } : { traceId: val, mode: 'tab' };
+  if (activeLangfuseCtx?.projectId && loadedConfig?.environments) {
+    const isKnown = loadedConfig.environments.some((e) =>
+      (e.projects || []).some((p) => p.id === activeLangfuseCtx.projectId && p.publicKey && p.secretKey),
+    );
+    if (isKnown) {
+      payload.projectId = activeLangfuseCtx.projectId;
+      if (activeLangfuseCtx.baseUrl) payload.baseUrl = activeLangfuseCtx.baseUrl;
+    }
+  }
+  sendMsg({ type: 'OPEN_VIEWER', payload });
+}
+
+document.getElementById('btn-manual-go').addEventListener('click', submitManualLookup);
+document.getElementById('manual-id').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    submitManualLookup();
+  }
 });
 
 init();

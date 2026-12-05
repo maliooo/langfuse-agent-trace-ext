@@ -45,7 +45,8 @@ function escapeAttr(v) {
   return String(v ?? '')
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;');
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 function renderAll() {
@@ -111,9 +112,11 @@ function renderChatSites() {
       </div>
     `;
     item.querySelectorAll('input').forEach((inp) => {
-      inp.addEventListener('change', () => {
+      const syncSite = () => {
         site[inp.dataset.field] = inp.value.trim();
-      });
+      };
+      inp.addEventListener('input', syncSite);
+      inp.addEventListener('change', syncSite);
     });
     item.querySelector('[data-action="remove-site"]').addEventListener('click', () => {
       config.chatSites.splice(idx, 1);
@@ -196,7 +199,7 @@ function renderProjects() {
     `;
 
     item.querySelectorAll('input').forEach((input) => {
-      input.addEventListener('change', () => {
+      const syncProj = () => {
         const field = input.dataset.field;
         if (field === 'enabled') {
           proj.enabled = input.checked;
@@ -206,7 +209,9 @@ function renderProjects() {
         } else {
           proj[field] = input.value.trim();
         }
-      });
+      };
+      input.addEventListener(input.type === 'checkbox' ? 'change' : 'input', syncProj);
+      if (input.type !== 'checkbox') input.addEventListener('change', syncProj);
     });
 
     item.querySelector('[data-action="remove"]').addEventListener('click', () => {

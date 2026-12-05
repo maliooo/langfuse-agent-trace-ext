@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   resolveMediaBatch,
+  probeTraceExists,
 } from '../src/core/langfuse_client.js';
 import {
   normalizeMediaMetaConfig,
@@ -1930,4 +1931,120 @@ test('mediaMeta: generic config normalization, host/tag filtering, exact URL wor
   });
   assert.equal(normalizedRoot.mediaMeta?.enabled, true);
   assert.equal(normalizedRoot.mediaMeta?.baseUrl, 'https://inspector.example.com/api');
+});
+
+test('parseLangfuseUrl supports Session trace peek, classic traces peek, and v4 observations peek', () => {
+  // Langfuse v4 Session detail + trace peek (?peek=<traceId>, no traceId= param)
+  const sPeek = parseLangfuseUrl(
+    'http://lf.example.com/project/proj_1/sessions/sess_abc?viewId=__langfuse_with_io__&peek=trace_peek_123&timestamp=2026-12-04T09%3A32%3A52Z',
+  );
+  assert.equal(sPeek.projectId, 'proj_1');
+  assert.equal(sPeek.section, 'sessions');
+  assert.equal(sPeek.sessionId, 'sess_abc');
+  assert.equal(sPeek.traceId, 'trace_peek_123');
+  assert.equal(sPeek.observationId, null);
+
+  // Classic Traces table peek (?peek=<traceId> without traceId= param)
+  const cPeek = parseLangfuseUrl(
+    'http://lf.example.com/project/proj_1/traces?peek=trace_classic_456&timestamp=2026-12-04T09%3A00%3A00Z',
+  );
+  assert.equal(cPeek.traceId, 'trace_classic_456');
+  assert.equal(cPeek.observationId, null);
+
+  // Langfuse v4 Events/Observations table peek (?peek=obs&observation=obs&traceId=trace)
+  const oPeek = parseLangfuseUrl(
+    'http://lf.example.com/project/proj_1/observations?peek=obs_1&observation=obs_1&traceId=trace_v4_789',
+  );
+  assert.equal(oPeek.section, 'observations');
+  assert.equal(oPeek.traceId, 'trace_v4_789');
+  assert.equal(oPeek.observationId, 'obs_1');
+});
+
+test('probeTraceExists returns true only when observations exist for traceId', async () => {
+  const seenUrls = [];
+  const fakeFetch = async (url) => {
+    seenUrls.push(String(url));
+    const hasHit = String(url).includes('traceId=t-found');
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: hasHit ? [{ id: 'obs-1', traceId: 't-found' }] : [] }),
+    };
+  };
+  assert.equal(
+    await probeTraceExists({ baseUrl: 'http://lf.example.com', publicKey: 'pk', secretKey: 'sk', traceId: 't-found', fetchImpl: fakeFetch }),
+    true,
+  );
+  assert.equal(
+    await probeTraceExists({ baseUrl: 'http://lf.example.com', publicKey: 'pk', secretKey: 'sk', traceId: 't-miss', fetchImpl: fakeFetch }),
+    false,
+  );
+  assert.ok(seenUrls[0].includes('limit=1') && seenUrls[0].includes('fields=core'));
+});
+
+test('checkGithubUpdate picks newer manifest version over older GitHub Release tag', async () => {
+  const fakeFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('manifest.json')) {
+      return { ok: true, json: async () => ({ version: '1.9.4' }) };
+    }
+    if (s.includes('/releases/latest')) {
+      return { ok: true, json: async () => ({ tag_name: 'v1.5.0', html_url: 'https://github.com/u/r/releases/v1.5.0' }) };
+    }
+    if (s.includes('/commits/')) {
+      return { ok: true, json: async () => ({ sha: 'abcdef1234567890', commit: { message: 'fix: v1.9.4' } }) };
+    }
+    return { ok: false };
+  };
+  const res = await checkGithubUpdate({
+    githubRepo: 'u/r',
+    currentVersion: '1.9.3',
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(res.remoteVersion, '1.9.4');
+  assert.equal(res.hasUpdate, true);
+});
+
+test('exportConversationToMarkdown passes traceMeta.providerHint to per-step cost calculation', () => {
+  const pricing = normalizePricingConfig({
+    currency: 'CNY',
+    usdToCny: 7,
+    points: { label: '点数', unitPriceCny: 0.05, defaultMultiplier: 2 },
+    models: [
+      { provider: 'provider-a', model: 'shared-model', inputPer1k: 0.01, outputPer1k: 0.02 },
+      { provider: 'provider-b', model: 'shared-model', inputPer1k: 0.1, outputPer1k: 0.2 },
+    ],
+  });
+  const conv = {
+    traceId: 'tr-exp-1',
+    turnId: 'sess#1',
+    traceMeta: { providerHint: 'provider-b' },
+    opening: { roleLabel: 'Main', displayText: 'hello' },
+    metrics: {
+      totalLatency: 2,
+      llmLatency: 2,
+      toolLatency: 0,
+      generationCount: 1,
+      toolCount: 0,
+      noiseCount: 0,
+      tokens: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 2000, cacheHitRate: 0 },
+    },
+    steps: [
+      {
+        stepIndex: 1,
+        generation: {
+          id: 'g1',
+          model: 'shared-model',
+          latency: 2,
+          usage: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 2000 },
+          text: 'hi',
+          thinking: [],
+        },
+        tools: [],
+      },
+    ],
+  };
+  const md = exportConversationToMarkdown([conv], { pricing, costDisplayMode: 'cny' });
+  // provider-b cost = 0.1 + 0.2 = ¥0.30 (provider-a would be ¥0.03)
+  assert.ok(md.includes('¥0.30'), `expected provider-b step cost ¥0.30 in export, got:\n${md}`);
 });
