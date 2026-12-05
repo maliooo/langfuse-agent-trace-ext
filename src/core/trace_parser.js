@@ -38,6 +38,7 @@ import {
   parseVerifierResponseJson,
   extractVerifierVerdict,
 } from './plugins/index.js';
+import { parseStrictNonNegNumber } from './pricing.js';
 
 export {
   safeJsonParse,
@@ -101,6 +102,37 @@ export function splitGenerationInput(rawInput) {
   return { systemMessages, conversationMessages, toolSchemas };
 }
 
+function parseExplicitToolCallArgs(rawArgs, partialJson = null) {
+  let args = null;
+  let hasArgs = false;
+  if (rawArgs !== undefined && rawArgs !== null) {
+    if (typeof rawArgs === 'string') {
+      if (rawArgs.trim()) {
+        const parsed = safeJsonParse(rawArgs);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          args = parsed;
+          hasArgs = true;
+        }
+      }
+    } else if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      args = rawArgs;
+      hasArgs = true;
+    }
+  }
+  if (
+    (!hasArgs || Object.keys(args).length === 0) &&
+    typeof partialJson === 'string' &&
+    partialJson.trim()
+  ) {
+    const parsedPartial = safeJsonParse(partialJson);
+    if (parsedPartial && typeof parsedPartial === 'object' && !Array.isArray(parsedPartial)) {
+      args = parsedPartial;
+      hasArgs = true;
+    }
+  }
+  return { hasArgs, args: hasArgs ? args : {} };
+}
+
 /**
  * Normalize GENERATION output across Gemini, Anthropic, DeepSeek, Qwen, Kimi,
  * OpenAI, and LangChain.js constructor formats.
@@ -152,21 +184,16 @@ export function parseGenerationOutput(rawOutput) {
         if (typeof block.text === 'string' && block.text.trim()) {
           textParts.push(block.text);
         }
-      } else if (block.type === 'tool_use') {
+      } else if (block.type === 'tool_use' || block.type === 'tool_call') {
         const id = block.id || null;
-        let args = block.input;
-        if (
-          (!args || (typeof args === 'object' && Object.keys(args).length === 0)) &&
-          typeof block.partial_json === 'string' &&
-          block.partial_json.trim()
-        ) {
-          args = safeJsonParse(block.partial_json);
-        }
+        const rawBlockArgs = block.input !== undefined ? block.input : (block.args !== undefined ? block.args : block.arguments);
+        const parsedArgs = parseExplicitToolCallArgs(rawBlockArgs, block.partial_json);
         if (id) seenToolCallIds.add(id);
         toolCalls.push({
           id,
           name: block.name || 'tool',
-          args: args && typeof args === 'object' ? args : {},
+          args: parsedArgs.args,
+          hasArgs: parsedArgs.hasArgs,
         });
       }
     }
@@ -176,11 +203,13 @@ export function parseGenerationOutput(rawOutput) {
     for (const tc of msg.tool_calls) {
       if (!tc || typeof tc !== 'object') continue;
       const id = tc.id || null;
-      const args = typeof tc.args === 'string' ? safeJsonParse(tc.args) : tc.args || {};
+      const rawArgs = tc.args !== undefined ? tc.args : tc.function?.arguments;
+      const parsedArgs = parseExplicitToolCallArgs(rawArgs);
       if (id && seenToolCallIds.has(id)) {
         const existing = toolCalls.find((x) => x.id === id);
-        if (existing && args && typeof args === 'object' && Object.keys(args).length > 0) {
-          existing.args = args;
+        if (existing && parsedArgs.hasArgs && (!existing.hasArgs || Object.keys(parsedArgs.args).length > 0)) {
+          existing.args = parsedArgs.args;
+          existing.hasArgs = true;
         }
         continue;
       }
@@ -188,7 +217,8 @@ export function parseGenerationOutput(rawOutput) {
       toolCalls.push({
         id,
         name: tc.name || tc.function?.name || 'tool',
-        args: args && typeof args === 'object' ? args : {},
+        args: parsedArgs.args,
+        hasArgs: parsedArgs.hasArgs,
       });
     }
   }
@@ -224,44 +254,189 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     outputText = unwrappedOut;
   }
 
-  // Parse this observation's own authoritative `toolObs.input`
-  let ownArgs = null;
-  const parsedIn = parseAndUnwrap(toolObs.input);
-  if (parsedIn && typeof parsedIn === 'object' && !Array.isArray(parsedIn) && Object.keys(parsedIn).length > 0) {
-    ownArgs = parsedIn;
-  } else if (typeof toolObs.input === 'string' && toolObs.input.trim()) {
-    const py = parsePythonDictFallback(toolObs.input);
-    if (py && Object.keys(py).length > 0) ownArgs = py;
-  }
+  // Parse this observation's own authoritative `toolObs.input` (distinguishing explicit `{}` from absent input)
+  const ownInput = inspectOwnToolInput(toolObs);
 
   // Arg precedence:
-  // 1. Exact tool_call_id match from parent LLM tool_calls (`options.exactCallArgs`)
-  // 2. This observation's own authoritative `toolObs.input` (critical for parallel same-name tools!)
+  // 1. Exact tool_call_id match from parent LLM tool_calls (`options.exactCallArgs`, including explicit `{}` when `options.hasExactCallArgs` is true!)
+  // 2. This observation's own authoritative `toolObs.input` (including explicit `{}`!)
   // 3. Fallback heuristic `matchedCallArgs` (only when own input is absent/unparseable)
-  const exactCallArgs = options?.exactCallArgs && typeof options.exactCallArgs === 'object' && Object.keys(options.exactCallArgs).length > 0
+  const hasExactCallArgs = Boolean(
+    options?.hasExactCallArgs &&
+    options?.exactCallArgs &&
+    typeof options.exactCallArgs === 'object' &&
+    !Array.isArray(options.exactCallArgs),
+  );
+  const exactCallArgs = hasExactCallArgs
     ? options.exactCallArgs
-    : null;
-  const fallbackCallArgs = matchedCallArgs && typeof matchedCallArgs === 'object' && Object.keys(matchedCallArgs).length > 0
+    : (options?.exactCallArgs && typeof options.exactCallArgs === 'object' && !Array.isArray(options.exactCallArgs) && Object.keys(options.exactCallArgs).length > 0
+        ? options.exactCallArgs
+        : null);
+  const fallbackCallArgs = matchedCallArgs && typeof matchedCallArgs === 'object' && !Array.isArray(matchedCallArgs) && Object.keys(matchedCallArgs).length > 0
     ? matchedCallArgs
     : null;
-  const args = exactCallArgs || ownArgs || fallbackCallArgs || (typeof toolObs.input === 'string' && toolObs.input.trim() ? { raw: toolObs.input } : {});
+  const args = exactCallArgs
+    || (ownInput.hasInput ? ownInput.args : null)
+    || fallbackCallArgs
+    || (typeof toolObs.input === 'string' && toolObs.input.trim() ? { raw: toolObs.input } : {});
 
-  // Collect media from toolObs.output; only pull from parent CHAIN/SPAN:tools when the tool itself
+  // Collect media from toolObs.output; only pull from parent / ancestor CHAIN/SPAN:tools when the tool itself
   // had no media (e.g. Python VisualEvidence injecting image after binary preview error), avoiding
   // duplicate PNG+JPEG copies in JS SDK where SPAN:tools wraps a resized copy of the same image.
+  const siblingToolCount = Math.max(1, Number(options?.siblingToolCount || 1));
   const mediaFromTool = extractMediaTokens(toolObs.output);
   const artifactFromTool = extractArtifactImages(unwrappedOut, { toolCallId, toolName: name, extraPrefixes });
+  const hasOwnMedia = mediaFromTool.length > 0 || artifactFromTool.length > 0;
   let mediaFromChain = [];
   let artifactFromChain = [];
-  if (parentChainObs && mediaFromTool.length === 0 && artifactFromTool.length === 0) {
-    const chainParsed = parseAndUnwrap(parentChainObs.output);
-    if (toolCallId && Array.isArray(chainParsed?.messages)) {
-      const matchedMsgs = chainParsed.messages.filter((m) => m && m.tool_call_id === toolCallId);
-      mediaFromChain = extractMediaTokens(matchedMsgs.length > 0 ? matchedMsgs : chainParsed.messages);
-    } else {
-      mediaFromChain = extractMediaTokens(parentChainObs.output);
+  let matchedChainMsgs = null;
+  let matchedChainMsgIndices = null;
+  let matchedParentObs = null;
+  const parentCandidates = Array.isArray(options?.parentCandidates) && options.parentCandidates.length > 0
+    ? options.parentCandidates
+    : (parentChainObs ? [{ obs: parentChainObs, siblingToolCount }] : []);
+
+  if (parentCandidates.length > 0 && !hasOwnMedia) {
+    const isCompatibleToolMsg = (m, { requireToolRole = true } = {}) => {
+      if (!m || typeof m !== 'object') return false;
+      if (requireToolRole && !isWrapperToolResultMessage(m)) return false;
+      if (toolCallId && m.tool_call_id && m.tool_call_id !== toolCallId) return false;
+      if (m.name && m.name !== name) return false;
+      return true;
+    };
+
+      const parsedCandidates = parentCandidates
+        .filter((c) => c?.obs && c.obs.output)
+        .map((cand) => {
+          const candObs = cand.obs;
+          const candSibCount = Math.max(1, Number(cand.siblingToolCount || siblingToolCount || 1));
+          const sameCallToolCount = Math.max(1, Number(cand.sameCallToolCount || 1));
+          const sameCallTools = Array.isArray(cand.sameCallTools) ? cand.sameCallTools : [];
+          const chainParsed = parseAndUnwrap(candObs.output);
+          const chainMsgs = extractOutputMessages(chainParsed);
+          return { candObs, candSibCount, sameCallToolCount, sameCallTools, chainParsed, chainMsgs };
+        });
+
+      // Pass 1: exact tool_call_id match across ALL ancestor candidates (nearest-first) BEFORE any weak fallback!
+      // When multiple sibling TOOL observations under the SAME wrapper share an identical (toolCallId, name),
+      // even if only ONE matching message exists, only claim a message when path/filename evidence uniquely
+      // identifies THIS tool (and ZERO sibling tools share that match); otherwise leave unclaimed for wrapper salvage!
+      if (toolCallId) {
+        const ownPathHint = String(args?.file_path || args?.path || args?.image_path || args?.filePath || '').trim();
+        const ownNormPath = ownPathHint ? normalizeMediaMatchPath(ownPathHint, extraPrefixes) : '';
+        const ownBaseName = ownPathHint ? String(pathBasename(ownPathHint) || '').trim().toLowerCase() : '';
+        const msgMatchesHint = (msgTxt, normP, baseN) =>
+          Boolean((normP && msgTxt.includes(normP)) || (baseN && msgTxt.includes(baseN)));
+        for (const { candObs, sameCallToolCount, sameCallTools, chainMsgs } of parsedCandidates) {
+          if (!chainMsgs) continue;
+          const exactPairs = [];
+          for (let mi = 0; mi < chainMsgs.length; mi++) {
+            const m = chainMsgs[mi];
+            if (m && m.tool_call_id === toolCallId && isCompatibleToolMsg(m, { requireToolRole: true })) {
+              exactPairs.push({ idx: mi, msg: m });
+            }
+          }
+          if (exactPairs.length === 0) continue;
+          let chosenPairs = exactPairs;
+          if (sameCallToolCount > 1) {
+            if (!ownNormPath && !ownBaseName) {
+              continue;
+            }
+            const uniquePairs = exactPairs.filter(({ msg }) => {
+              const msgTxt = JSON.stringify(msg || '').replace(/\\/g, '/').toLowerCase();
+              if (!msgMatchesHint(msgTxt, ownNormPath, ownBaseName)) return false;
+              const otherMatches = sameCallTools.some(
+                (sib) => sib && sib.id !== toolObs.id && msgMatchesHint(msgTxt, sib.normPath, sib.baseName),
+              );
+              return !otherMatches;
+            });
+            if (uniquePairs.length === 1) {
+              chosenPairs = uniquePairs;
+            } else {
+              continue;
+            }
+          }
+          const exactMsgs = chosenPairs.map((p) => p.msg);
+          const candMedia = extractMediaTokens(exactMsgs);
+          const candArtifact = extractArtifactImages(exactMsgs, { toolCallId, toolName: name, extraPrefixes });
+          if (candMedia.length > 0 || candArtifact.length > 0) {
+            matchedParentObs = candObs;
+            matchedChainMsgs = exactMsgs;
+            matchedChainMsgIndices = chosenPairs.map((p) => p.idx);
+            mediaFromChain = candMedia;
+            artifactFromChain = candArtifact;
+            break;
+          }
+        }
+      }
+
+    // Pass 2: weak fallback (single message / tool-name match / raw wrapper output) ONLY if Pass 1 found no exact-ID media
+    if (mediaFromChain.length === 0 && artifactFromChain.length === 0) {
+      for (const { candObs, candSibCount, chainParsed, chainMsgs } of parsedCandidates) {
+        let candMatchedPairs = null;
+        let candMedia = [];
+        let candArtifact = [];
+
+        if (chainMsgs) {
+          if (toolCallId) {
+            if (
+              candSibCount === 1 &&
+              chainMsgs.length === 1 &&
+              !chainMsgs[0]?.tool_call_id &&
+              isCompatibleToolMsg(chainMsgs[0], { requireToolRole: true })
+            ) {
+              candMatchedPairs = [{ idx: 0, msg: chainMsgs[0] }];
+              candMedia = extractMediaTokens(chainMsgs);
+              candArtifact = extractArtifactImages(chainMsgs, { toolCallId, toolName: name, extraPrefixes });
+            }
+          } else if (candSibCount === 1) {
+            // Without a toolCallId, only attribute compatible tool messages (never user/assistant or another named tool)
+            const compatiblePairs = [];
+            for (let mi = 0; mi < chainMsgs.length; mi++) {
+              const m = chainMsgs[mi];
+              if (isCompatibleToolMsg(m, { requireToolRole: true }) && !m.tool_call_id) {
+                compatiblePairs.push({ idx: mi, msg: m });
+              }
+            }
+            if (chainMsgs.length === 1 && compatiblePairs.length === 1) {
+              candMatchedPairs = compatiblePairs;
+            } else {
+              const namedPairs = compatiblePairs.filter((p) => p.msg.name === name);
+              if (namedPairs.length === 1) candMatchedPairs = namedPairs;
+            }
+            if (candMatchedPairs) {
+              const candMatchedMsgs = candMatchedPairs.map((p) => p.msg);
+              candMedia = extractMediaTokens(candMatchedMsgs);
+              candArtifact = extractArtifactImages(candMatchedMsgs, { toolCallId, toolName: name, extraPrefixes });
+            }
+          }
+        } else if (
+          candSibCount === 1 &&
+          !toolCallId &&
+          !(chainParsed && typeof chainParsed === 'object' && !Array.isArray(chainParsed) && 'messages' in chainParsed)
+        ) {
+          candMedia = extractMediaTokens(candObs.output);
+          candArtifact = extractArtifactImages(candObs.output, { toolCallId, toolName: name, extraPrefixes });
+        }
+
+        if (candMedia.length > 0 || candArtifact.length > 0) {
+          matchedParentObs = candObs;
+          matchedChainMsgs = candMatchedPairs ? candMatchedPairs.map((p) => p.msg) : null;
+          matchedChainMsgIndices = candMatchedPairs ? candMatchedPairs.map((p) => p.idx) : null;
+          mediaFromChain = candMedia;
+          artifactFromChain = candArtifact;
+          break;
+        }
+      }
     }
-    artifactFromChain = extractArtifactImages(parentChainObs.output, { toolCallId, toolName: name, extraPrefixes });
+  }
+
+  if (typeof options?.onParentClaim === 'function') {
+    options.onParentClaim({
+      matchedParentObsId: matchedParentObs?.id || null,
+      matchedMsgIndices: matchedChainMsgIndices || [],
+      hasOwnMedia,
+    });
   }
 
   const mediaMap = new Map();
@@ -270,12 +445,13 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
   }
   let media = Array.from(mediaMap.values());
 
-  // Extract visual note if CHAIN/SPAN:tools wrapped image with descriptive text
+  // Extract visual note strictly from this tool's matched message(s) when available
   let visualNote = '';
-  if (parentChainObs && mediaFromChain.length > 0) {
-    const chainOut = parseAndUnwrap(parentChainObs.output);
-    const msgs = Array.isArray(chainOut?.messages) ? chainOut.messages : [];
+  if (matchedParentObs && mediaFromChain.length > 0) {
+    const chainOut = parseAndUnwrap(matchedParentObs.output);
+    const msgs = matchedChainMsgs || extractOutputMessages(chainOut) || [];
     for (const cm of msgs) {
+      if (toolCallId && cm?.tool_call_id && cm.tool_call_id !== toolCallId) continue;
       const t = extractTextFromContent(cm?.content);
       if (t) {
         visualNote = t;
@@ -391,30 +567,34 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
 
 function buildTree(observations) {
   const byId = new Map();
-  const childrenByParent = new Map();
-
+  const deduped = [];
   for (const obs of observations) {
+    if (!obs?.id || byId.has(obs.id)) continue;
     byId.set(obs.id, obs);
-    const pid = obs.parentObservationId || '__root__';
-    if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
-    childrenByParent.get(pid).push(obs);
+    deduped.push(obs);
   }
 
-  for (const list of childrenByParent.values()) {
+  // Build parent->children map while breaking self-loops and ancestor cycles
+  const rawChildrenByParent = new Map();
+  for (const obs of deduped) {
+    const pid = obs.parentObservationId && obs.parentObservationId !== obs.id ? obs.parentObservationId : '__root__';
+    if (!rawChildrenByParent.has(pid)) rawChildrenByParent.set(pid, []);
+    rawChildrenByParent.get(pid).push(obs);
+  }
+  for (const list of rawChildrenByParent.values()) {
     list.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
   }
 
   const explicitRoot =
-    observations.find((o) => o.isRootObservation) ||
-    observations.find((o) => !o.parentObservationId) ||
+    deduped.find((o) => o.isRootObservation) ||
+    deduped.find((o) => !o.parentObservationId) ||
     null;
 
-  // Detect orphan forest (e.g. live running trace or crashed/aborted trace whose root span was not exported yet)
-  const orphans = observations.filter((o) => !o.parentObservationId || !byId.has(o.parentObservationId));
+  // Detect orphan forest (e.g. live running trace or partially flushed trace)
+  const orphans = deduped.filter((o) => !o.parentObservationId || !byId.has(o.parentObservationId) || o.parentObservationId === o.id);
 
   let rootObs = explicitRoot;
-  if (!rootObs || (orphans.length > 1 && (childrenByParent.get(rootObs.id)?.length || 0) === 0)) {
-    // Pick the missing parent ID shared by the most orphans (or synthesize a stable virtual root)
+  if (!rootObs || (orphans.length > 1 && (rawChildrenByParent.get(rootObs.id)?.length || 0) === 0)) {
     const missingCounts = new Map();
     for (const o of orphans) {
       if (o.parentObservationId && !byId.has(o.parentObservationId)) {
@@ -430,11 +610,11 @@ function buildTree(observations) {
       }
     }
 
-    const sortedAll = [...observations].sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+    const sortedAll = [...deduped].sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
     const first = sortedAll[0];
     const startMs = first?.startTime ? Date.parse(first.startTime) : NaN;
     let maxEndMs = startMs;
-    for (const o of observations) {
+    for (const o of deduped) {
       const t = Date.parse(o.endTime || o.startTime || '');
       if (Number.isFinite(t) && (!Number.isFinite(maxEndMs) || t > maxEndMs)) maxEndMs = t;
     }
@@ -443,20 +623,26 @@ function buildTree(observations) {
         ? (maxEndMs - startMs) / 1000
         : 0;
 
-    // Recover metadata/session/user from whichever observation carries them
     const metaCarrier =
-      observations.find((o) => extractTurnIdFromMetadata(o.metadata)) ||
-      observations.find((o) => o.sessionId) ||
+      deduped.find((o) => extractTurnIdFromMetadata(o.metadata)) ||
+      deduped.find((o) => o.sessionId) ||
       first;
 
-    // Recover opening user message from the earliest GENERATION input if root input is absent
+    // Recover current turn's user message from the tail of the earliest GENERATION input
     let recoveredInput = null;
     const firstGen = sortedAll.find((o) => o.type === 'GENERATION' && o.input);
     if (firstGen) {
       const { conversationMessages } = splitGenerationInput(firstGen.input);
-      const firstUser = conversationMessages.find((m) => m && (m.role === 'user' || m.type === 'human'));
-      if (firstUser) {
-        recoveredInput = { messages: [firstUser] };
+      let latestUser = null;
+      for (let i = conversationMessages.length - 1; i >= 0; i--) {
+        const m = conversationMessages[i];
+        if (m && (m.role === 'user' || m.type === 'human')) {
+          latestUser = m;
+          break;
+        }
+      }
+      if (latestUser) {
+        recoveredInput = { messages: [latestUser] };
       }
     }
 
@@ -472,7 +658,9 @@ function buildTree(observations) {
       type: 'SPAN',
       name: 'LangGraph',
       startTime: first?.startTime || null,
-      endTime: sortedAll[sortedAll.length - 1]?.endTime || sortedAll[sortedAll.length - 1]?.startTime || null,
+      endTime: Number.isFinite(maxEndMs)
+        ? new Date(maxEndMs).toISOString()
+        : (sortedAll[sortedAll.length - 1]?.endTime || sortedAll[sortedAll.length - 1]?.startTime || null),
       latency: elapsedSec,
       metadata: metaCarrier?.metadata || {},
       tags: metaCarrier?.tags || [],
@@ -483,22 +671,166 @@ function buildTree(observations) {
 
     const sortedOrphans = [...orphans].sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
     byId.set(rootObs.id, rootObs);
-    childrenByParent.set(rootObs.id, sortedOrphans);
+    rawChildrenByParent.set(rootObs.id, sortedOrphans);
   }
 
-  return { byId, childrenByParent, rootObs };
+  // Produce a strictly acyclic tree rooted at rootObs and attach any unreachable orphan branches
+  const childrenByParent = new Map();
+  const visited = new Set([rootObs.id]);
+  const bfsQueue = [rootObs.id];
+  while (bfsQueue.length > 0) {
+    const pid = bfsQueue.shift();
+    const rawKids = rawChildrenByParent.get(pid) || [];
+    const cleanKids = [];
+    for (const kid of rawKids) {
+      if (!kid?.id || visited.has(kid.id)) continue;
+      visited.add(kid.id);
+      cleanKids.push(kid);
+      bfsQueue.push(kid.id);
+    }
+    if (cleanKids.length > 0) {
+      childrenByParent.set(pid, cleanKids);
+    }
+  }
+
+  // Attach ALL unreachable branches (including multiple disjoint parent-pointer cycles)
+  const rootKids = [...(childrenByParent.get(rootObs.id) || [])];
+  let attachedAny = false;
+  const attachFromSeed = (seed) => {
+    if (!seed?.id || visited.has(seed.id)) return;
+    visited.add(seed.id);
+    rootKids.push(seed);
+    attachedAny = true;
+    const q = [seed.id];
+    while (q.length > 0) {
+      const pid = q.shift();
+      const rawKids = rawChildrenByParent.get(pid) || [];
+      const cleanKids = [];
+      for (const kid of rawKids) {
+        if (!kid?.id || visited.has(kid.id)) continue;
+        visited.add(kid.id);
+        cleanKids.push(kid);
+        q.push(kid.id);
+      }
+      if (cleanKids.length > 0) childrenByParent.set(pid, cleanKids);
+    }
+  };
+
+  const sortedUnreachable = deduped
+    .filter((o) => !visited.has(o.id))
+    .sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+  if (sortedUnreachable.length > 0) {
+    const unreachableSet = new Set(sortedUnreachable.map((o) => o.id));
+    // 1. Attach acyclic orphan roots first
+    for (const o of sortedUnreachable) {
+      if (!visited.has(o.id) && (!o.parentObservationId || !unreachableSet.has(o.parentObservationId))) {
+        attachFromSeed(o);
+      }
+    }
+    // 2. Attach every remaining disconnected cycle component
+    for (const o of sortedUnreachable) {
+      if (!visited.has(o.id)) {
+        attachFromSeed(o);
+      }
+    }
+  }
+  if (attachedAny) {
+    rootKids.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
+    childrenByParent.set(rootObs.id, rootKids);
+  }
+
+  return { byId, childrenByParent, rootObs, realObservations: deduped };
 }
 
 function extractUsage(obs) {
   const u = obs?.usageDetails || {};
-  const input = Number(u.input ?? obs?.inputUsage ?? 0);
-  const output = Number(u.output ?? obs?.outputUsage ?? 0);
-  const cacheRead = Number(u.input_cache_read ?? u.cache_read_input_tokens ?? u.cached_tokens ?? 0);
-  const cacheWrite = Number(u.input_cache_creation ?? u.cache_creation_input_tokens ?? u.input_cache_write ?? 0);
-  const reasoning = Number(u.output_reasoning ?? u.reasoning_tokens ?? 0);
-  const total = Number(u.total ?? obs?.totalUsage ?? input + output + cacheRead + cacheWrite + reasoning);
-  const langfuseCost = Number(obs?.calculatedTotalCost ?? obs?.totalCost ?? obs?.costDetails?.total ?? 0) || 0;
-  return { input, output, cacheRead, cacheWrite, reasoning, total, langfuseCost };
+  const rawInputNum = parseStrictNonNegNumber(u.input ?? obs?.inputUsage);
+  const rawOutputNum = parseStrictNonNegNumber(u.output ?? obs?.outputUsage);
+  const rawCacheReadNum = parseStrictNonNegNumber(u.input_cache_read ?? u.cache_read_input_tokens ?? u.cached_tokens);
+  const rawCacheWriteNum = parseStrictNonNegNumber(u.input_cache_creation ?? u.cache_creation_input_tokens ?? u.input_cache_write);
+  const rawReasoningNum = parseStrictNonNegNumber(u.output_reasoning ?? u.reasoning_tokens);
+  const rawTotalNum = parseStrictNonNegNumber(u.total ?? obs?.totalUsage);
+  const hasUsageData =
+    rawInputNum !== null ||
+    rawOutputNum !== null ||
+    rawCacheReadNum !== null ||
+    rawCacheWriteNum !== null ||
+    rawReasoningNum !== null ||
+    rawTotalNum !== null;
+  const rawInput = rawInputNum ?? 0;
+  const rawOutput = rawOutputNum ?? 0;
+  let input = rawInput;
+  let output = rawOutput;
+  const cacheRead = rawCacheReadNum ?? 0;
+  const cacheWrite = rawCacheWriteNum ?? 0;
+  const reasoning = rawReasoningNum ?? 0;
+  const rawTotal = rawTotalNum;
+
+  // Normalize inclusive OpenAI-style buckets using consistent non-null alias checks (treats explicit null as absent)
+  const hasDedicatedCacheRead = u.input_cache_read != null || u.cache_read_input_tokens != null;
+  const hasDedicatedReasoning = u.output_reasoning != null;
+  const canSubIn = !hasDedicatedCacheRead && u.cached_tokens != null && cacheRead > 0 && rawInput >= cacheRead;
+  const canSubOut = !hasDedicatedReasoning && u.reasoning_tokens != null && reasoning > 0 && rawOutput >= reasoning;
+
+  let hasAmbiguousBuckets = false;
+  if (canSubIn || canSubOut) {
+    if (rawTotal !== null && Number.isFinite(rawTotal)) {
+      const combos = [
+        [canSubIn, canSubOut],
+        [canSubIn, false],
+        [false, canSubOut],
+        [false, false],
+      ];
+      // Collect & deduplicate ALL normalized bucket vectors that sum to rawTotal;
+      // if 2+ distinct vectors match (e.g. input:100, output:100, cached_tokens:20, reasoning_tokens:20, total:220),
+      // do NOT pick arbitrarily by loop order — mark inconsistent so pricing falls back to native cost / insufficient_usage!
+      const matchingVectors = new Map();
+      for (const [subIn, subOut] of combos) {
+        const candIn = subIn ? rawInput - cacheRead : rawInput;
+        const candOut = subOut ? rawOutput - reasoning : rawOutput;
+        if (candIn + cacheRead + cacheWrite + candOut + reasoning === rawTotal) {
+          const vecKey = `${candIn}|${candOut}`;
+          if (!matchingVectors.has(vecKey)) {
+            matchingVectors.set(vecKey, { input: candIn, output: candOut });
+          }
+        }
+      }
+      if (matchingVectors.size === 1) {
+        const [only] = matchingVectors.values();
+        input = only.input;
+        output = only.output;
+      } else if (matchingVectors.size > 1) {
+        hasAmbiguousBuckets = true;
+      }
+    } else {
+      if (canSubIn) input = rawInput - cacheRead;
+      if (canSubOut) output = rawOutput - reasoning;
+    }
+  }
+
+  const bucketSum = input + output + cacheRead + cacheWrite + reasoning;
+  const total = rawTotal !== null && Number.isFinite(rawTotal) ? rawTotal : bucketSum;
+  const hasInconsistentTotal = Boolean(
+    hasAmbiguousBuckets || (rawTotal !== null && Number.isFinite(rawTotal) && rawTotal !== bucketSum),
+  );
+  const rawNativeCost =
+    parseStrictNonNegNumber(obs?.calculatedTotalCost) ??
+    parseStrictNonNegNumber(obs?.totalCost) ??
+    parseStrictNonNegNumber(obs?.costDetails?.total);
+  const hasNativeCost = rawNativeCost !== null;
+  const langfuseCost = hasNativeCost ? rawNativeCost : 0;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    reasoning,
+    total,
+    hasUsageData,
+    hasInconsistentTotal,
+    langfuseCost,
+    hasNativeCost,
+  };
 }
 
 function normalizeMediaMatchPath(p, extraPrefixes = []) {
@@ -517,9 +849,9 @@ function normalizeMediaMatchPath(p, extraPrefixes = []) {
  */
 export function findMatchingMediaForRef(ref, mediaList, extraPrefixes = []) {
   if (!ref || !Array.isArray(mediaList) || mediaList.length === 0) return null;
+  // An explicit mediaId is a hard identity constraint: never fall back to path matching and overwrite it with a different ID
   if (ref.mediaId) {
-    const direct = mediaList.find((m) => m && m.mediaId === ref.mediaId);
-    if (direct) return direct;
+    return mediaList.find((m) => m && m.mediaId === ref.mediaId) || null;
   }
   if (ref.url && /^https?:\/\//i.test(ref.url)) {
     const byUrl = mediaList.find((m) => m && (m.url === ref.url || m.mediaId === `url:${ref.url}`));
@@ -534,32 +866,54 @@ export function findMatchingMediaForRef(ref, mediaList, extraPrefixes = []) {
   const candidates = mediaList.filter((m) => m && (m.pathHint || m.path || m.name || m.url));
   if (candidates.length === 0) return null;
 
-  // 1. Exact normalized path match
+  // 1. Exact normalized path match (require unique distinct mediaId to avoid cross-matching duplicate filenames)
   if (refPath) {
-    const exact = candidates.find((m) => {
+    const exactMatches = candidates.filter((m) => {
       const mp = normalizeMediaMatchPath(m.pathHint || m.path || '', extraPrefixes);
       return mp && mp === refPath;
     });
-    if (exact) return exact;
+    if (exactMatches.length > 0) {
+      const uniqById = [];
+      const seenMid = new Set();
+      for (const m of exactMatches) {
+        const k = m.mediaId || m.url || '';
+        if (k && seenMid.has(k)) continue;
+        if (k) seenMid.add(k);
+        uniqById.push(m);
+      }
+      if (uniqById.length === 1) return uniqById[0];
+      const inUploads = uniqById.filter((m) => /(?:^|\/)uploads\//i.test(String(m.pathHint || m.path || '').replace(/\\/g, '/')));
+      if (inUploads.length === 1) return inUploads[0];
+      return null;
+    }
 
-    // 2. Suffix path match (e.g. `uploads/foo.jpg` vs `/abs/workspace/uploads/foo.jpg`)
-    const suffix = candidates.find((m) => {
-      const mp = normalizeMediaMatchPath(m.pathHint || m.path || '', extraPrefixes);
-      return mp && (mp.endsWith(`/${refPath}`) || refPath.endsWith(`/${mp}`));
-    });
-    if (suffix) return suffix;
+    // 2. Suffix path match (only for multi-segment paths; bare filenames use strict uniqueness check in step 3)
+    if (refPath.includes('/')) {
+      const suffixMatches = candidates.filter((m) => {
+        const mp = normalizeMediaMatchPath(m.pathHint || m.path || '', extraPrefixes);
+        return mp && (mp.endsWith(`/${refPath}`) || refPath.endsWith(`/${mp}`));
+      });
+      if (suffixMatches.length === 1) return suffixMatches[0];
+      if (suffixMatches.length > 1) {
+        const inUploads = suffixMatches.filter((m) => /(?:^|\/)uploads\//i.test(String(m.pathHint || m.path || '').replace(/\\/g, '/')));
+        if (inUploads.length === 1) return inUploads[0];
+      }
+    }
   }
 
-  // 3. Exact basename match (requires explicit image extension to avoid false positives)
+  // 3. Exact basename match (only accept unambiguous unique candidate or unique uploads/ candidate)
   if (refBase && hasImgExt) {
     const matches = candidates.filter((m) => {
       const mb1 = String(pathBasename(m.pathHint || m.path || '') || '').trim().toLowerCase();
       const mb2 = String(pathBasename(m.name || '') || '').trim().toLowerCase();
       return (mb1 && mb1 === refBase) || (mb2 && mb2 === refBase);
     });
-    if (matches.length > 0) {
-      const inUploads = matches.find((m) => /(?:^|\/)uploads\//i.test(String(m.pathHint || m.path || '').replace(/\\/g, '/')));
-      return inUploads || matches[0];
+    if (matches.length === 1) {
+      return matches[0];
+    }
+    if (matches.length > 1) {
+      const inUploads = matches.filter((m) => /(?:^|\/)uploads\//i.test(String(m.pathHint || m.path || '').replace(/\\/g, '/')));
+      if (inUploads.length === 1) return inUploads[0];
     }
   }
 
@@ -588,18 +942,23 @@ function linkOpeningInputMedia(opening, allMedia, extraPrefixes = []) {
 
   const promotedInputIds = new Set();
   for (const { obj, label } of refs) {
-    if (obj.url && /^https?:\/\//i.test(obj.url)) {
-      const urlId = `url:${obj.url}`;
-      if (!obj.mediaId) obj.mediaId = urlId;
-      if (seenOpeningIds.has(urlId)) {
-        promotedInputIds.add(urlId);
-        continue;
-      }
-    }
+    // Look up matching media FIRST (before synthesizing a `url:` fallback ID) so URL-only refs
+    // can match real media entries collected with a real mediaId and the same URL.
     const matched = findMatchingMediaForRef(obj, allMedia, extraPrefixes);
-    if (!matched) continue;
+    if (!matched) {
+      if (obj.url && /^https?:\/\//i.test(obj.url)) {
+        const urlId = `url:${obj.url}`;
+        if (!obj.mediaId) obj.mediaId = urlId;
+        if (seenOpeningIds.has(urlId)) {
+          promotedInputIds.add(urlId);
+        }
+      }
+      continue;
+    }
+    if (obj.mediaId && matched.mediaId && obj.mediaId !== matched.mediaId) continue;
+    if (obj.url && matched.url && obj.url !== matched.url) continue;
 
-    obj.mediaId = matched.mediaId;
+    if (!obj.mediaId) obj.mediaId = matched.mediaId;
     if (matched.url && !obj.url) obj.url = matched.url;
     if (matched.mime && !obj.mime) obj.mime = matched.mime;
 
@@ -638,6 +997,83 @@ function linkOpeningInputMedia(opening, allMedia, extraPrefixes = []) {
   }
 }
 
+function canonicalJsonForMatch(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(canonicalJsonForMatch).join(',')}]`;
+  const keys = Object.keys(v).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonForMatch(v[k])}`).join(',')}}`;
+}
+
+const SEMANTIC_MESSAGE_ROLES = new Set([
+  'human',
+  'ai',
+  'user',
+  'assistant',
+  'tool',
+  'system',
+  'function',
+  'developer',
+]);
+
+function getMessageSemanticRole(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+  const rawRole = typeof obj.role === 'string' ? obj.role.trim().toLowerCase() : '';
+  if (rawRole) return rawRole;
+  const rawType = typeof obj.type === 'string' ? obj.type.trim().toLowerCase() : '';
+  return SEMANTIC_MESSAGE_ROLES.has(rawType) ? rawType : '';
+}
+
+function isWrapperToolResultMessage(m) {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return false;
+  const role = getMessageSemanticRole(m);
+  if (role) return role === 'tool';
+  return Boolean(m.tool_call_id || (typeof m.name === 'string' && m.name.trim() && 'content' in m));
+}
+
+function isMessageLikeObject(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  if (getMessageSemanticRole(obj)) return true;
+  if (obj.tool_call_id) return true;
+  if (Array.isArray(obj.tool_calls)) return true;
+  if (messageHasPendingToolCalls(obj)) return true;
+  if (typeof obj.name === 'string' && obj.name.trim() && 'content' in obj) return true;
+  return false;
+}
+
+function extractOutputMessages(parsed) {
+  if (!parsed) return null;
+  if (Array.isArray(parsed?.messages) && parsed.messages.length > 0) return parsed.messages;
+  if (Array.isArray(parsed) && parsed.some((m) => isMessageLikeObject(m))) return parsed;
+  if (isMessageLikeObject(parsed)) return [parsed];
+  return null;
+}
+
+function inspectOwnToolInput(toolObs) {
+  const raw = toolObs?.input;
+  if (raw === null || raw === undefined) return { hasInput: false, args: null };
+  if (typeof raw === 'string' && !raw.trim()) return { hasInput: false, args: null };
+  const parsedIn = parseAndUnwrap(raw);
+  if (parsedIn && typeof parsedIn === 'object' && !Array.isArray(parsedIn)) {
+    return { hasInput: true, args: parsedIn };
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const py = parsePythonDictFallback(raw);
+    if (py && typeof py === 'object' && !Array.isArray(py)) {
+      return { hasInput: true, args: py };
+    }
+  }
+  return { hasInput: false, args: null };
+}
+
+function messageHasPendingToolCalls(m) {
+  if (!m || typeof m !== 'object') return false;
+  if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) return true;
+  if (Array.isArray(m.content)) {
+    return m.content.some((b) => b && typeof b === 'object' && (b.type === 'tool_use' || b.type === 'tool_call'));
+  }
+  return false;
+}
+
 /**
  * Recursively convert a subtree rooted at `scopeRoot` into a structured Agent Conversation.
  * Handles top-level traces AND nested subagent (`task`) subgraphs across Python & JS SDKs.
@@ -648,40 +1084,157 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
   const extraPrefixes = ctx.extraPrefixes || [];
   const extraNoiseRegexes = ctx.extraNoiseRegexes || [];
   const traceMeta = ctx.traceMeta || extractTraceMetaSummary(scopeRoot);
+  const globalMediaEntries = ctx.globalMediaEntries || new Map();
+  const visitedSubScopes = ctx.visitedSubScopes || new Set();
+  const scopeErrorIdsMap = ctx.scopeErrorIdsMap || new WeakMap();
 
   const steps = [];
   const allMedia = [];
   let systemPrompt = '';
   let toolSchemaNames = [];
   let currentStep = null;
-  let prevMsgCount = 0;
+  let seenFirstGeneration = false;
+  const scopeToolCallMap = new Map();
+  const genStepByObsId = new Map();
+  const scopeToolsWrappersWithToolDesc = new Map();
+  const wrapperClaimState = new Map();
+  const wrapperStepsById = new Map();
+  const wrapperAnchorStepById = new Map();
   let noiseCount = 0;
+
+  function getWrapperClaim(wid) {
+    if (!wid) return null;
+    let st = wrapperClaimState.get(wid);
+    if (!st) {
+      st = {
+        claimedMsgIndices: new Set(),
+        claimedMsgOwnInfo: new Map(),
+        keylessOwnTools: [],
+        keylessOwnMediaCountByName: new Map(),
+        keylessOwnMediaTotal: 0,
+      };
+      wrapperClaimState.set(wid, st);
+    }
+    return st;
+  }
+
+  function registerAuthoritativeWrapperMedia(m, { obsId = '', stepIndex = 0, stepRef = null, label = '' } = {}) {
+    if (!m?.mediaId) return;
+    const item = {
+      ...m,
+      obsId: m.obsId || obsId || '',
+      stepIndex,
+      label: m.label || label || 'tools 输出图片',
+      pathHint: m.path || null,
+    };
+    if (!stepIndex && stepRef && Array.isArray(stepRef._deferredMedia)) {
+      stepRef._deferredMedia.push(item);
+    }
+    if (!globalSeenMedia.has(m.mediaId)) {
+      globalSeenMedia.add(m.mediaId);
+      allMedia.push(item);
+      globalMediaEntries.set(m.mediaId, { item, authoritative: true });
+    } else {
+      const prevRec = globalMediaEntries.get(m.mediaId);
+      if (prevRec && !prevRec.authoritative) {
+        delete prevRec.item.source;
+        delete prevRec.item.tag;
+        delete prevRec.item.tagKind;
+        Object.assign(prevRec.item, item);
+        if (!stepIndex && stepRef && Array.isArray(stepRef._deferredMedia)) {
+          stepRef._deferredMedia.push(prevRec.item);
+        }
+        prevRec.authoritative = true;
+        if (!allMedia.some((x) => x.mediaId === m.mediaId)) {
+          allMedia.push(prevRec.item);
+        }
+      }
+    }
+  }
+
+  function recordWrapperStep(wid, step) {
+    if (!wid || !step) return;
+    let set = wrapperStepsById.get(wid);
+    if (!set) {
+      set = new Set();
+      wrapperStepsById.set(wid, set);
+    }
+    set.add(step);
+  }
   let signalCount = 0;
-  let errorCount = 0;
+  const localErrorObsIds = new Set();
+  const allErrorObsIds = new Set();
   let llmLatency = 0;
+  let hasKnownLlmLatency = false;
   let toolLatency = 0;
   let executeLatency = 0;
   const tokenTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 };
+  const subTokenTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 };
+  let subGenerationCount = 0;
+  let subToolCount = 0;
+  let subNoiseCount = 0;
+  let subSignalCount = 0;
+
+  function registerScopeToolCall(callId, entry) {
+    if (!callId) return;
+    let list = scopeToolCallMap.get(callId);
+    if (!list) {
+      list = [];
+      scopeToolCallMap.set(callId, list);
+    }
+    const existingIdx = list.findIndex((x) => x.step === entry.step);
+    if (existingIdx >= 0) {
+      list[existingIdx] = entry;
+    } else {
+      list.push(entry);
+    }
+  }
 
   const opening = parseOpeningMessage(scopeRoot.input, { extraPrefixes });
   for (const m of opening.media) {
     if (!globalSeenMedia.has(m.mediaId)) {
       globalSeenMedia.add(m.mediaId);
-      allMedia.push({
+      const isTopLevelInput = depth === 0;
+      const galleryItem = {
         ...m,
         stepIndex: 0,
-        tag: m.tag || '输入原图',
+        source: isTopLevelInput ? 'opening_input' : 'subagent_input',
+        tag: m.tag || (isTopLevelInput ? '输入原图' : '子代理输入'),
         tagKind: m.tagKind || 'input',
-        label: m.label || '用户输入图片',
+        label: m.label || (isTopLevelInput ? '用户输入图片' : '子代理输入图片'),
         pathHint: m.path || null,
-      });
+      };
+      allMedia.push(galleryItem);
+      globalMediaEntries.set(m.mediaId, { item: galleryItem, authoritative: isTopLevelInput });
     }
   }
 
-  function handleGeneration(genObs, wrapperChain) {
+  const genCountByParent = new Map();
+
+  function handleGeneration(genObs, wrapperChain, preStep = null, preOut = null) {
     signalCount++;
-    const lat = Number(genObs.latency || wrapperChain?.latency || 0);
-    llmLatency += lat;
+    // Preserve explicit 0 latency; compute from timestamps if missing; only fall back to wrapperChain.latency
+    // when wrapperChain is a verified 1-to-1 model wrapper (never a parent GENERATION, TOOL, or shared multi-gen SPAN!).
+    let lat = parseStrictNonNegNumber(genObs.latency);
+    if (lat === null && genObs.startTime && genObs.endTime) {
+      const sMs = Date.parse(genObs.startTime);
+      const eMs = Date.parse(genObs.endTime);
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+        lat = (eMs - sMs) / 1000;
+      }
+    }
+    if (
+      lat === null &&
+      wrapperChain &&
+      isModelWrapperObservation(wrapperChain) &&
+      (genCountByParent.get(wrapperChain.id) || 0) === 1
+    ) {
+      lat = parseStrictNonNegNumber(wrapperChain.latency);
+    }
+    if (lat !== null) {
+      llmLatency += lat;
+      hasKnownLlmLatency = true;
+    }
 
     const usage = extractUsage(genObs);
     tokenTotals.input += usage.input;
@@ -699,15 +1252,72 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
       toolSchemaNames = toolSchemas.map((t) => t.name).filter(Boolean);
     }
 
-    const newMessages =
-      conversationMessages.length >= prevMsgCount
-        ? conversationMessages.slice(prevMsgCount)
-        : conversationMessages.slice(-2);
-    prevMsgCount = conversationMessages.length;
+    const step = preStep || {
+      stepIndex: 0,
+      generation: null,
+      _callArgsById: new Map(),
+      _consumedToolCallIdx: new Set(),
+      _preReservedOwnIdx: new Set(),
+      _reservedCallIds: new Set(),
+      _deferredMedia: [],
+      tools: [],
+    };
+    step._isPreIndexedGen = false;
+    if (!step.stepIndex) {
+      step.stepIndex = steps.length + 1;
+      steps.push(step);
+    }
+    if (Array.isArray(step._deferredMedia) && step._deferredMedia.length > 0) {
+      for (const mi of step._deferredMedia) {
+        if (!mi.stepIndex) mi.stepIndex = step.stepIndex;
+      }
+      step._deferredMedia = [];
+    }
 
+    const isFirstGenInScope = !seenFirstGeneration;
+    seenFirstGeneration = true;
     const newMedia = [];
-    // If the root span stripped binary images but Step 1's current user message carries them inline, attach to opening.media
-    if (steps.length === 0 && opening.media.length === 0 && conversationMessages.length > 0) {
+    // Record the last user prompt (text, message ID, cumulative user-turn count, and normalized turn history
+    // up through the last user message) so root.output.messages cross-turn checks accurately recognize full
+    // histories and unambiguous sliding windows even when messages lack explicit IDs!
+    let genLastUserText = '';
+    let genLastUserId = '';
+    let genUserMsgCount = 0;
+    let genLastUserIdx = -1;
+    for (let i = 0; i < conversationMessages.length; i++) {
+      const cm = conversationMessages[i];
+      const cmRole = getMessageSemanticRole(cm);
+      if (cmRole === 'user' || cmRole === 'human') {
+        genUserMsgCount++;
+        genLastUserIdx = i;
+        genLastUserText = extractTextFromContent(cm.content);
+        genLastUserId = String(cm.id || cm.message_id || cm.msg_id || '').trim();
+      }
+    }
+    const normalizeTurnHistory = (msgsSlice) => {
+      const seq = [];
+      for (const m of msgsSlice || []) {
+        if (!m || typeof m !== 'object') continue;
+        const r = getMessageSemanticRole(m);
+        if (r === 'system' || r === 'developer') continue;
+        let normRole = '';
+        if (r === 'user' || r === 'human') normRole = 'user';
+        else if (r === 'assistant' || r === 'ai') normRole = 'assistant';
+        else if (r === 'tool' || r === 'function' || m.tool_call_id || isWrapperToolResultMessage(m)) normRole = 'tool';
+        else continue;
+        seq.push({ role: normRole, text: extractTextFromContent(m.content) });
+      }
+      return seq;
+    };
+    step._lastUserText = genLastUserText;
+    step._lastUserId = genLastUserId;
+    step._userMsgCount = genUserMsgCount;
+    step._historyUpToLastUser = genLastUserIdx >= 0 ? normalizeTurnHistory(conversationMessages.slice(0, genLastUserIdx + 1)) : [];
+    // If the root span stripped binary images but the scope's first generation carries them inline, attach to opening.media
+    // (even when a standalone TOOL preceded G1 and shifted G1 to Step 2!).
+    // Keep opening/newMedia records decoupled from shared gallery entries so subagent inputs (depth > 0)
+    // can be upgraded in `allMedia` by an outer producer tool without losing their own step record!
+    if (isFirstGenInScope && opening.media.length === 0 && conversationMessages.length > 0) {
       let lastUserMsg = null;
       for (let i = conversationMessages.length - 1; i >= 0; i--) {
         const cm = conversationMessages[i];
@@ -717,310 +1327,1263 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
         }
       }
       if (lastUserMsg) {
+        const isTopLevelInput = depth === 0;
         const inlineUserToks = extractMediaTokens(lastUserMsg);
         for (const m of inlineUserToks) {
-          if (!globalSeenMedia.has(m.mediaId)) {
-            globalSeenMedia.add(m.mediaId);
-            const item = {
+          if (!opening.media.some((x) => x.mediaId === m.mediaId)) {
+            opening.media.push({
               ...m,
               stepIndex: 0,
-              tag: '输入原图',
+              tag: isTopLevelInput ? '输入原图' : '子代理输入',
               tagKind: 'input',
-              label: '[输入原图] 用户输入图片',
+              label: isTopLevelInput ? '[输入原图] 用户输入图片' : '[子代理输入] 委派输入图片',
+              pathHint: null,
+            });
+          }
+          if (!globalSeenMedia.has(m.mediaId)) {
+            globalSeenMedia.add(m.mediaId);
+            const galleryItem = {
+              ...m,
+              stepIndex: 0,
+              source: isTopLevelInput ? 'opening_input' : 'subagent_input',
+              tag: isTopLevelInput ? '输入原图' : '子代理输入',
+              tagKind: 'input',
+              label: isTopLevelInput ? '[输入原图] 用户输入图片' : '[子代理输入] 委派输入图片',
               pathHint: null,
             };
-            opening.media.push(item);
-            allMedia.push(item);
+            allMedia.push(galleryItem);
+            globalMediaEntries.set(m.mediaId, { item: galleryItem, authoritative: isTopLevelInput });
           }
         }
       }
     }
-    for (const m of extractMediaTokens(newMessages)) {
+    // Scan all conversationMessages and deduplicate against globalSeenMedia so equal-length
+    // sliding-window contexts never drop newly arriving images.
+    for (const m of extractMediaTokens(conversationMessages)) {
       if (!globalSeenMedia.has(m.mediaId)) {
         globalSeenMedia.add(m.mediaId);
-        const item = {
+        const stepRecord = {
           ...m,
-          stepIndex: steps.length + 1,
-          label: `Step ${steps.length + 1} 视觉输入`,
+          stepIndex: step.stepIndex,
+          source: 'generation_input',
+          label: `Step ${step.stepIndex} 视觉输入`,
           pathHint: null,
         };
-        newMedia.push(item);
-        allMedia.push(item);
+        const galleryItem = { ...stepRecord };
+        newMedia.push(stepRecord);
+        allMedia.push(galleryItem);
+        globalMediaEntries.set(m.mediaId, { item: galleryItem, authoritative: false });
       }
     }
 
-    const out = parseGenerationOutput(genObs.output);
-    const callArgsById = new Map();
+    const out = preOut || parseGenerationOutput(genObs.output);
     for (const tc of out.toolCalls) {
-      if (tc.id) callArgsById.set(tc.id, tc.args);
+      if (tc.id) {
+        const entry = { name: tc.name || '', args: tc.args, hasArgs: Boolean(tc.hasArgs) };
+        step._callArgsById.set(tc.id, entry);
+        registerScopeToolCall(tc.id, { step, name: tc.name || '', args: tc.args, hasArgs: Boolean(tc.hasArgs) });
+      }
     }
 
     const genMeta = normalizeMetadata(genObs.metadata);
     const stepProvider = extractProviderFromMetadata(genMeta) || traceMeta.providerHint || '';
     const langfuseCostCurrency = String(genMeta.currency || traceMeta.currencyHint || '').trim().toUpperCase();
 
-    const step = {
-      stepIndex: steps.length + 1,
-      generation: {
-        id: genObs.id,
-        wrapperId: wrapperChain?.id || null,
-        name: genObs.name || 'LLM',
-        model: genObs.model || genObs.providedModelName || genMeta.ls_model_name || '',
-        provider: stepProvider,
-        startTime: genObs.startTime,
-        endTime: genObs.endTime,
-        latency: lat,
-        ttft: genObs.timeToFirstToken ?? null,
-        usage,
-        langfuseCost: usage.langfuseCost || 0,
-        langfuseCostCurrency,
-        langfuseCostDetails: genObs.costDetails || null,
-        thinking: out.thinking,
-        text: out.text,
-        toolCalls: out.toolCalls,
-        totalInputMessages: conversationMessages.length,
-        newMedia,
-        level: genObs.level,
-        statusMessage: genObs.statusMessage || '',
-      },
-      _callArgsById: callArgsById,
-      tools: [],
+    step.generation = {
+      id: genObs.id,
+      wrapperId: wrapperChain?.id || null,
+      name: genObs.name || 'LLM',
+      model: genObs.model || genObs.providedModelName || genMeta.ls_model_name || '',
+      provider: stepProvider,
+      startTime: genObs.startTime,
+      endTime: genObs.endTime,
+      latency: lat,
+      ttft: genObs.timeToFirstToken ?? null,
+      usage,
+      hasNativeCost: Boolean(usage.hasNativeCost),
+      langfuseCost: usage.langfuseCost || 0,
+      langfuseCostCurrency,
+      langfuseCostDetails: genObs.costDetails || null,
+      thinking: out.thinking,
+      text: out.text,
+      toolCalls: out.toolCalls,
+      totalInputMessages: conversationMessages.length,
+      newMedia,
+      level: genObs.level,
+      statusMessage: genObs.statusMessage || '',
     };
 
-    if (genObs.level === 'ERROR') errorCount++;
-    steps.push(step);
+    if (genObs.level === 'ERROR') {
+      const errId = genObs.id || `gen:${step.stepIndex}`;
+      localErrorObsIds.add(errId);
+      allErrorObsIds.add(errId);
+    }
     currentStep = step;
+    return step;
   }
 
-  function handleTool(toolObs, parentChain) {
-    signalCount++;
-    const toolMeta = normalizeMetadata(toolObs.metadata);
-    let exactCallId = toolMeta.tool_call_id || null;
-    if (!exactCallId && toolObs.output) {
+  function extractToolCallIdFromObs(toolObs) {
+    const toolMeta = normalizeMetadata(toolObs?.metadata);
+    let id = toolMeta.tool_call_id || null;
+    if (!id && toolObs?.output) {
       const unwrappedForId = parseAndUnwrap(toolObs.output);
       if (unwrappedForId && typeof unwrappedForId === 'object' && unwrappedForId.tool_call_id) {
-        exactCallId = unwrappedForId.tool_call_id;
+        id = unwrappedForId.tool_call_id;
       }
     }
-    const exactCallArgs = (exactCallId && currentStep?._callArgsById?.get(exactCallId)) || null;
-    const fallbackArgs = !exactCallArgs
-      ? currentStep?.generation?.toolCalls?.find(
-          (tc) =>
-            tc.name === toolObs.name &&
-            !currentStep.tools.some((done) => done.toolCallId && done.toolCallId === tc.id),
-        )?.args || null
-      : null;
+    return id;
+  }
 
-    const tool = parseToolObservation(toolObs, parentChain, fallbackArgs, { extraPrefixes, exactCallArgs });
+  function findOwningGenStep(toolObs) {
+    let cur = toolObs?.parentObservationId ? tree.byId.get(toolObs.parentObservationId) : null;
+    const seen = new Set();
+    while (cur?.id && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      if (cur.type === 'TOOL') return null;
+      if (genStepByObsId.has(cur.id)) return genStepByObsId.get(cur.id);
+      if (cur.id === scopeRoot.id) break;
+      cur = cur.parentObservationId ? tree.byId.get(cur.parentObservationId) : null;
+    }
+    return null;
+  }
+
+  function isCallEntryCompatibleWithTool(entry, toolName, ownIn, ownSig) {
+    if (!entry) return false;
+    if (toolName && entry.name && entry.name !== toolName) return false;
+    if (ownIn.hasInput && entry.hasArgs && canonicalJsonForMatch(entry.args || {}) !== ownSig) {
+      return false;
+    }
+    return true;
+  }
+
+  function resolveToolTargetStep(toolObs, chronologicalFallback) {
+    const exactCallId = extractToolCallIdFromObs(toolObs);
+    const owningGenStep = findOwningGenStep(toolObs);
+    const ownIn = inspectOwnToolInput(toolObs);
+    const ownSig = ownIn.hasInput ? canonicalJsonForMatch(ownIn.args || {}) : null;
+
+    // 1. Explicit ancestor GENERATION always keeps structural ownership of its child TOOL!
+    //    Only supply exactCallArgs when that ancestor declared a call compatible with BOTH name AND own input;
+    //    NEVER overwrite conflicting own input or jump to a sibling generation!
+    if (owningGenStep) {
+      if (exactCallId && owningGenStep._callArgsById?.has(exactCallId)) {
+        const rec = owningGenStep._callArgsById.get(exactCallId);
+        if (isCallEntryCompatibleWithTool(rec, toolObs?.name, ownIn, ownSig)) {
+          return {
+            exactCallId,
+            indexedMatch: { step: owningGenStep, args: rec.args, hasArgs: Boolean(rec.hasArgs) },
+            targetStep: owningGenStep,
+            ambiguousCallId: false,
+          };
+        }
+        return { exactCallId, indexedMatch: null, targetStep: owningGenStep, ambiguousCallId: true };
+      }
+      return { exactCallId, indexedMatch: null, targetStep: owningGenStep, ambiguousCallId: Boolean(exactCallId) };
+    }
+
+    // 2. Scope-wide call ID lookup (when tool has no explicit ancestor GENERATION):
+    //    Verify BOTH tool name AND own-input compatibility on EVERY candidate (including singletons!)
+    //    so a conflicting declaration never overwrites the tool observation's own recorded input!
+    if (exactCallId) {
+      const entries = scopeToolCallMap.get(exactCallId) || [];
+      if (entries.length > 0) {
+        const compatible = entries.filter(
+          (e) => e?.step && isCallEntryCompatibleWithTool(e, toolObs?.name, ownIn, ownSig),
+        );
+        if (compatible.length === 0) {
+          return { exactCallId, indexedMatch: null, targetStep: null, ambiguousCallId: true };
+        }
+        if (compatible.length === 1) {
+          return { exactCallId, indexedMatch: compatible[0], targetStep: compatible[0].step, ambiguousCallId: false };
+        }
+        let narrowed = compatible;
+        if (ownIn.hasInput) {
+          const byArgs = narrowed.filter(
+            (e) => e.hasArgs && canonicalJsonForMatch(e.args || {}) === ownSig,
+          );
+          if (byArgs.length === 1) {
+            return { exactCallId, indexedMatch: byArgs[0], targetStep: byArgs[0].step, ambiguousCallId: false };
+          }
+          if (byArgs.length > 1) {
+            narrowed = byArgs;
+          }
+        }
+        if (chronologicalFallback) {
+          const fbMatch = narrowed.find((e) => e.step === chronologicalFallback);
+          if (fbMatch) {
+            return { exactCallId, indexedMatch: fbMatch, targetStep: fbMatch.step, ambiguousCallId: false };
+          }
+        }
+        return { exactCallId, indexedMatch: null, targetStep: null, ambiguousCallId: true };
+      }
+    }
+    return { exactCallId, indexedMatch: null, targetStep: chronologicalFallback || null, ambiguousCallId: false };
+  }
+
+  function countScopeDescendantTools(wrapperObs, matchCallId = '', matchName = '') {
+    let total = 0;
+    let sameCall = 0;
+    const sameCallTools = [];
+    const q = [...(childrenByParent.get(wrapperObs.id) || [])];
+    const seenQ = new Set();
+    while (q.length > 0) {
+      const n = q.shift();
+      if (!n?.id || seenQ.has(n.id)) continue;
+      seenQ.add(n.id);
+      if (n.type === 'TOOL') {
+        total++;
+        if (matchCallId) {
+          const nCid = extractToolCallIdFromObs(n);
+          if (nCid === matchCallId && (!matchName || !n.name || n.name === matchName)) {
+            sameCall++;
+            const nIn = inspectOwnToolInput(n);
+            const nArgs = nIn.args && typeof nIn.args === 'object' ? nIn.args : {};
+            const rawP = String(nArgs.file_path || nArgs.path || nArgs.image_path || nArgs.filePath || '').trim();
+            sameCallTools.push({
+              id: n.id,
+              normPath: rawP ? normalizeMediaMatchPath(rawP, extraPrefixes) : '',
+              baseName: rawP ? String(pathBasename(rawP) || '').trim().toLowerCase() : '',
+            });
+          }
+        }
+        continue;
+      }
+      q.push(...(childrenByParent.get(n.id) || []));
+    }
+    return { total: Math.max(1, total), sameCall: Math.max(1, sameCall), sameCallTools };
+  }
+
+  function buildParentCandidatesForTool(toolObs, immediateParent, immediateSibCount) {
+    const candidates = [];
+    const seenIds = new Set();
+    const myCallId = extractToolCallIdFromObs(toolObs);
+    const myName = toolObs?.name || '';
+    if (immediateParent?.id) {
+      seenIds.add(immediateParent.id);
+      const cnt = countScopeDescendantTools(immediateParent, myCallId, myName);
+      candidates.push({
+        obs: immediateParent,
+        siblingToolCount: Math.max(1, immediateSibCount || cnt.total || 1),
+        sameCallToolCount: cnt.sameCall,
+        sameCallTools: cnt.sameCallTools,
+      });
+    }
+    let cur = toolObs?.parentObservationId ? tree.byId.get(toolObs.parentObservationId) : null;
+    const walkSeen = new Set();
+    while (cur?.id && !walkSeen.has(cur.id)) {
+      walkSeen.add(cur.id);
+      if (cur.type === 'TOOL') break;
+      if (isToolsWrapperObservation(cur) && !seenIds.has(cur.id)) {
+        seenIds.add(cur.id);
+        const cnt = countScopeDescendantTools(cur, myCallId, myName);
+        candidates.push({
+          obs: cur,
+          siblingToolCount: cnt.total,
+          sameCallToolCount: cnt.sameCall,
+          sameCallTools: cnt.sameCallTools,
+        });
+      }
+      if (cur.id === scopeRoot.id) break;
+      cur = cur.parentObservationId ? tree.byId.get(cur.parentObservationId) : null;
+    }
+    return candidates;
+  }
+
+  function handleTool(
+    toolObs,
+    parentChain,
+    { fallbackStep = null, siblingToolCount = 1, preOwnMatchedIdx = null } = {},
+  ) {
+    signalCount++;
+    const { exactCallId, indexedMatch, targetStep: resolvedStep, ambiguousCallId } = resolveToolTargetStep(toolObs, fallbackStep);
+    const callRec = indexedMatch || (!ambiguousCallId && exactCallId ? resolvedStep?._callArgsById?.get(exactCallId) : null);
+    const exactCallArgs = callRec ? callRec.args : null;
+    const hasExactCallArgs = Boolean(callRec?.hasArgs);
+    let targetStep = resolvedStep;
+    // Only number/insert non-pre-indexed steps immediately; pre-indexed generation stubs keep chronological step numbering
+    // when their actual generation event runs in the chronological loop!
+    if (targetStep && !targetStep.stepIndex && !targetStep._isPreIndexedGen) {
+      targetStep.stepIndex = steps.length + 1;
+      steps.push(targetStep);
+    }
+    let fallbackArgs = null;
+    // Only fall back to same-name matching when the tool observation has NO explicit tool_call_id;
+    // distinguish explicit `{}` own input from absent input, synchronize with per-step reservation,
+    // and leave args unknown when multiple remaining same-name candidates have distinct arguments.
+    const tcs = targetStep?.generation?.toolCalls || targetStep?._preToolCalls || null;
+    if (!exactCallId && !hasExactCallArgs && Array.isArray(tcs) && tcs.length > 0) {
+      const ownInput = inspectOwnToolInput(toolObs);
+      if (ownInput.hasInput) {
+        if (preOwnMatchedIdx != null && preOwnMatchedIdx >= 0 && preOwnMatchedIdx < tcs.length) {
+          targetStep._consumedToolCallIdx?.add(preOwnMatchedIdx);
+        } else {
+          const ownSig = canonicalJsonForMatch(ownInput.args || {});
+          const ownMatches = [];
+          for (let idx = 0; idx < tcs.length; idx++) {
+            const tc = tcs[idx];
+            if (
+              tc.name === toolObs.name &&
+              !targetStep._consumedToolCallIdx?.has(idx) &&
+              !(tc.id && targetStep._reservedCallIds?.has(tc.id)) &&
+              !(tc.id && targetStep.tools.some((done) => done.toolCallId && done.toolCallId === tc.id)) &&
+              canonicalJsonForMatch(tc.args || {}) === ownSig
+            ) {
+              ownMatches.push(idx);
+            }
+          }
+          if (ownMatches.length === 1) {
+            targetStep._consumedToolCallIdx?.add(ownMatches[0]);
+          }
+        }
+      } else {
+        const remIndices = [];
+        for (let idx = 0; idx < tcs.length; idx++) {
+          const tc = tcs[idx];
+          if (
+            tc.name === toolObs.name &&
+            !targetStep._consumedToolCallIdx?.has(idx) &&
+            !targetStep._preReservedOwnIdx?.has(idx) &&
+            !(tc.id && targetStep._reservedCallIds?.has(tc.id)) &&
+            !(tc.id && targetStep.tools.some((done) => done.toolCallId && done.toolCallId === tc.id))
+          ) {
+            remIndices.push(idx);
+          }
+        }
+        if (remIndices.length === 1) {
+          targetStep._consumedToolCallIdx?.add(remIndices[0]);
+          fallbackArgs = tcs[remIndices[0]].args || null;
+        } else if (remIndices.length > 1) {
+          const firstSig = canonicalJsonForMatch(tcs[remIndices[0]].args || {});
+          const allIdentical = remIndices.every((ri) => canonicalJsonForMatch(tcs[ri].args || {}) === firstSig);
+          if (allIdentical) {
+            targetStep._consumedToolCallIdx?.add(remIndices[0]);
+            fallbackArgs = tcs[remIndices[0]].args || null;
+          }
+        }
+      }
+    }
+
+    if (!targetStep) {
+      targetStep = {
+        stepIndex: steps.length + 1,
+        generation: null,
+        _callArgsById: new Map(),
+        _consumedToolCallIdx: new Set(),
+        _preReservedOwnIdx: new Set(),
+        _reservedCallIds: new Set(),
+        _deferredMedia: [],
+        tools: [],
+      };
+      steps.push(targetStep);
+    }
+
+    const parentCandidates = buildParentCandidatesForTool(toolObs, parentChain, siblingToolCount);
+    let parentClaimInfo = { matchedParentObsId: null, matchedMsgIndices: [], hasOwnMedia: false };
+    const tool = parseToolObservation(toolObs, parentChain, fallbackArgs, {
+      extraPrefixes,
+      exactCallArgs,
+      hasExactCallArgs,
+      siblingToolCount,
+      parentCandidates,
+      onParentClaim: (info) => {
+        parentClaimInfo = info;
+      },
+    });
     toolLatency += tool.latency;
     if (tool.name === 'execute' || tool.semanticKind === 'image_gen' || tool.semanticKind === 'mcp') {
       executeLatency += tool.latency;
     }
-    if (tool.status === 'error') errorCount++;
+    if (toolObs.level === 'ERROR' || tool.status === 'error') {
+      const errId = toolObs.id || `tool:${signalCount}`;
+      localErrorObsIds.add(errId);
+      allErrorObsIds.add(errId);
+    }
+    for (const pc of parentCandidates) {
+      if (pc?.obs?.id) recordWrapperStep(pc.obs.id, targetStep);
+    }
+    if (parentClaimInfo.matchedParentObsId && parentClaimInfo.matchedMsgIndices.length > 0) {
+      const claim = getWrapperClaim(parentClaimInfo.matchedParentObsId);
+      for (const mi of parentClaimInfo.matchedMsgIndices) {
+        claim.claimedMsgIndices.add(mi);
+      }
+    } else if (tool.toolCallId) {
+      // Narrow callId claim strictly to the NEAREST ancestor wrapper containing a compatible (callId + name) message,
+      // and record own media IDs/count so extra non-duplicate media in the same wrapper message is still salvaged!
+      const ownMids = new Set((tool.media || []).map((x) => x.mediaId).filter(Boolean));
+      for (const pc of parentCandidates) {
+        const wObs = pc?.obs;
+        if (!wObs?.id || !wObs.output) continue;
+        const wMsgs = extractOutputMessages(parseAndUnwrap(wObs.output));
+        if (!wMsgs) continue;
+        const matchedIdx = [];
+        for (let mi = 0; mi < wMsgs.length; mi++) {
+          const wm = wMsgs[mi];
+          if (!isWrapperToolResultMessage(wm)) continue;
+          if (wm.tool_call_id !== tool.toolCallId) continue;
+          if (wm.name && tool.name && wm.name !== tool.name) continue;
+          matchedIdx.push(mi);
+        }
+        if (matchedIdx.length === 1) {
+          // If multiple sibling TOOLs share this (callId, name) and THIS tool had no own media & did not claim it,
+          // do NOT mark the message claimed (so wrapper salvage still preserves its media with stepIndex omitted!).
+          if (pc.sameCallToolCount > 1 && !parentClaimInfo.hasOwnMedia) {
+            break;
+          }
+          const claim = getWrapperClaim(wObs.id);
+          claim.claimedMsgIndices.add(matchedIdx[0]);
+          if (parentClaimInfo.hasOwnMedia) {
+            claim.claimedMsgOwnInfo.set(matchedIdx[0], { ownCount: ownMids.size || tool.media.length, ownIds: ownMids });
+          }
+          break;
+        }
+        if (matchedIdx.length > 1) {
+          if (ownMids.size > 0) {
+            const byMid = matchedIdx.filter((mi) => {
+              const toks = extractMediaTokens(wMsgs[mi]);
+              return toks.some((tk) => ownMids.has(tk.mediaId));
+            });
+            if (byMid.length > 0) {
+              const claim = getWrapperClaim(wObs.id);
+              for (const mi of byMid) {
+                claim.claimedMsgIndices.add(mi);
+                claim.claimedMsgOwnInfo.set(mi, { ownCount: ownMids.size || tool.media.length, ownIds: ownMids });
+              }
+            }
+          }
+          break;
+        }
+      }
+    } else if (parentClaimInfo.hasOwnMedia) {
+      // Keyless own-media tool: record per-tool own media IDs & count on the nearest ancestor wrapper that carries messages
+      // so 1-to-1 resized duplicates dedupe while any extra image in the same message or sibling messages stays salvaged!
+      const ownMids = new Set((tool.media || []).map((x) => x.mediaId).filter(Boolean));
+      for (const pc of parentCandidates) {
+        const wObs = pc?.obs;
+        if (!wObs?.id || !wObs.output) continue;
+        const wMsgs = extractOutputMessages(parseAndUnwrap(wObs.output));
+        if (!wMsgs) continue;
+        const claim = getWrapperClaim(wObs.id);
+        const kName = tool.name || '';
+        claim.keylessOwnTools.push({ name: kName, ownCount: ownMids.size || tool.media.length, ownIds: ownMids });
+        claim.keylessOwnMediaCountByName.set(kName, (claim.keylessOwnMediaCountByName.get(kName) || 0) + 1);
+        claim.keylessOwnMediaTotal += 1;
+        break;
+      }
+    }
 
     for (const m of tool.media) {
+      if (!m.obsId && tool.id) m.obsId = tool.id;
+      const producerEntry = {
+        ...m,
+        obsId: m.obsId || tool.id || '',
+        stepIndex: targetStep.stepIndex,
+        label: m.label || (tool.pathHint ? shortenWorkspacePath(tool.pathHint, extraPrefixes) : tool.summary),
+        pathHint: m.path || tool.pathHint,
+      };
+      if (!targetStep.stepIndex && Array.isArray(targetStep._deferredMedia)) {
+        targetStep._deferredMedia.push(producerEntry);
+      }
       if (!globalSeenMedia.has(m.mediaId)) {
         globalSeenMedia.add(m.mediaId);
-        allMedia.push({
-          ...m,
-          stepIndex: currentStep ? currentStep.stepIndex : 0,
-          label: m.label || (tool.pathHint ? shortenWorkspacePath(tool.pathHint, extraPrefixes) : tool.summary),
-          pathHint: m.path || tool.pathHint,
-        });
+        allMedia.push(producerEntry);
+        globalMediaEntries.set(m.mediaId, { item: producerEntry, authoritative: true });
+      } else {
+        // If a nested/later generation_input or subagent_input speculatively claimed this mediaId first,
+        // upgrade that gallery entry in place with this authoritative producer tool's metadata & path!
+        const prevRec = globalMediaEntries.get(m.mediaId);
+        if (prevRec && !prevRec.authoritative) {
+          delete prevRec.item.source;
+          delete prevRec.item.tag;
+          delete prevRec.item.tagKind;
+          Object.assign(prevRec.item, producerEntry);
+          if (!targetStep.stepIndex && Array.isArray(targetStep._deferredMedia)) {
+            targetStep._deferredMedia.push(prevRec.item);
+          }
+          prevRec.authoritative = true;
+          if (!allMedia.some((x) => x.mediaId === m.mediaId)) {
+            allMedia.push(prevRec.item);
+          }
+        }
       }
     }
 
     const toolChildren = childrenByParent.get(toolObs.id) || [];
-    if (toolChildren.length > 0 && depth < 4) {
-      // Pick the child CHAIN/SPAN/AGENT with the most descendants (handles `CHAIN:general-purpose`,
-      // `SPAN:general-purpose`, `CHAIN:LangGraph`, or custom subagent names cleanly!)
-      let subRoot = null;
-      let bestScore = -1;
-      for (const c of toolChildren) {
-        if (c.type !== 'CHAIN' && c.type !== 'SPAN' && c.type !== 'AGENT') continue;
-        const directCnt = (childrenByParent.get(c.id) || []).length;
-        if (directCnt > bestScore) {
-          bestScore = directCnt;
-          subRoot = c;
-        }
-      }
-      if (!subRoot || bestScore <= 0) subRoot = toolObs;
-      const subConv = buildConversationForScope(subRoot, tree, globalSeenMedia, depth + 1, ctx);
-      if (subConv.steps.length > 0) {
-        tool.subagentConversation = subConv;
+    if (toolChildren.length > 0) {
+      // Only drill into a child container when it is the SOLE direct child of toolObs (and has descendants or output);
+      // otherwise delegate from toolObs itself so sibling direct GENERATION/TOOL nodes are never dropped.
+      // Traverse full acyclic tree with visitedSubScopes cycle protection (no arbitrary depth truncation).
+      const sole = toolChildren.length === 1 ? toolChildren[0] : null;
+      const soleIsContainer = Boolean(
+        sole &&
+        (sole.type === 'CHAIN' || sole.type === 'SPAN' || sole.type === 'AGENT') &&
+        ((childrenByParent.get(sole.id) || []).length > 0 || Boolean(sole.output)),
+      );
+      const subRoot = soleIsContainer ? sole : toolObs;
+      if (subRoot?.id && !visitedSubScopes.has(subRoot.id)) {
+        visitedSubScopes.add(subRoot.id);
+        const subConv = buildConversationForScope(subRoot, tree, globalSeenMedia, depth + 1, {
+          ...ctx,
+          visitedSubScopes,
+          scopeErrorIdsMap,
+        });
+        // Always merge sub-scope media into parent allMedia even if sub-scope had 0 steps & no finalAnswer (e.g. media-only tools wrapper!)
         for (const sm of subConv.allMedia) {
           if (!allMedia.some((x) => x.mediaId === sm.mediaId)) {
             allMedia.push(sm);
           }
         }
-      }
-    }
-
-    if (!currentStep) {
-      currentStep = {
-        stepIndex: steps.length + 1,
-        generation: null,
-        _callArgsById: new Map(),
-        tools: [],
-      };
-      steps.push(currentStep);
-    }
-    currentStep.tools.push(tool);
-  }
-
-  // Standalone single-LLM trace whose root observation IS a GENERATION itself
-  if (scopeRoot.type === 'GENERATION') {
-    handleGeneration(scopeRoot, null);
-  }
-
-  // Walk direct children of scopeRoot (both Python CHAIN and JS SPAN structures)
-  for (const child of directChildren) {
-    if (child.type === 'GENERATION') {
-      handleGeneration(child, null);
-      continue;
-    }
-    if (child.type === 'TOOL') {
-      handleTool(child, null);
-      continue;
-    }
-
-    // Wrapper CHAIN:model or SPAN:model_request -> contains GENERATION
-    if (isModelWrapperObservation(child)) {
-      noiseCount++;
-      const grandChildren = childrenByParent.get(child.id) || [];
-      const gens = grandChildren.filter((g) => g.type === 'GENERATION');
-      if (gens.length > 0) {
-        for (const g of gens) handleGeneration(g, child);
-      } else {
-        const stack = [...grandChildren];
-        while (stack.length > 0) {
-          const cur = stack.shift();
-          if (cur.type === 'GENERATION') {
-            handleGeneration(cur, child);
-          } else {
-            noiseCount++;
-            stack.push(...(childrenByParent.get(cur.id) || []));
-          }
+        // Roll up subagent tokens & call counts into trace-level totals (keeping wall-clock totalLatency un-inflated
+        // and deduplicating error observation IDs so a shared ERROR toolObs/subRoot is never double-counted!)
+        if (subConv.metrics) {
+          subTokenTotals.input += subConv.metrics.tokens.input || 0;
+          subTokenTotals.output += subConv.metrics.tokens.output || 0;
+          subTokenTotals.cacheRead += subConv.metrics.tokens.cacheRead || 0;
+          subTokenTotals.cacheWrite += subConv.metrics.tokens.cacheWrite || 0;
+          subTokenTotals.reasoning += subConv.metrics.tokens.reasoning || 0;
+          subTokenTotals.total += subConv.metrics.tokens.total || 0;
+          subGenerationCount += subConv.metrics.generationCount || 0;
+          subToolCount += subConv.metrics.toolCount || 0;
+          subNoiseCount += subConv.metrics.noiseCount || 0;
+          subSignalCount += subConv.metrics.signalCount || 0;
+        }
+        const subErrIds = scopeErrorIdsMap.get(subConv);
+        if (subErrIds) {
+          for (const eid of subErrIds) allErrorObsIds.add(eid);
+        }
+        if (subConv.steps.length > 0 || subConv.finalAnswer) {
+          tool.subagentConversation = subConv;
         }
       }
-      continue;
     }
 
-    // Wrapper CHAIN:tools or SPAN:tools -> contains TOOL(s) + VisualEvidence images
-    if (isToolsWrapperObservation(child)) {
-      noiseCount++;
-      const grandChildren = childrenByParent.get(child.id) || [];
-      const tools = grandChildren.filter((g) => g.type === 'TOOL');
-      if (tools.length > 0) {
-        for (const t of tools) handleTool(t, child);
+    targetStep.tools.push(tool);
+    return targetStep;
+  }
+
+  // Standalone single-LLM or root-TOOL trace
+  let rootInitialStep = null;
+  let rootAlreadyHandledChildren = false;
+  if (scopeRoot.type === 'GENERATION') {
+    rootInitialStep = handleGeneration(scopeRoot, null);
+    genStepByObsId.set(scopeRoot.id, rootInitialStep);
+  } else if (depth === 0 && scopeRoot.type === 'TOOL') {
+    rootInitialStep = handleTool(scopeRoot, null);
+    // handleTool already traversed scopeRoot's children into tool.subagentConversation
+    rootAlreadyHandledChildren = true;
+  }
+
+  // Collect all scope-level GENERATION & TOOL events (continuing below GENERATION so nested TOOLs aren't lost;
+  // stopping at TOOL so each TOOL owns its subagent conversation subtree).
+  const scopeEvents = [];
+  const handledObsIds = new Set();
+
+  function hasDescendantTool(startNode) {
+    const q = [...(childrenByParent.get(startNode.id) || [])];
+    const seenQ = new Set();
+    while (q.length > 0) {
+      const n = q.shift();
+      if (!n?.id || seenQ.has(n.id)) continue;
+      seenQ.add(n.id);
+      if (n.type === 'TOOL') return true;
+      q.push(...(childrenByParent.get(n.id) || []));
+    }
+    return false;
+  }
+
+  function registerToolsWrapperWithToolDesc(wrapObs) {
+    if (!wrapObs?.id || !wrapObs.output) return;
+    scopeToolsWrappersWithToolDesc.set(wrapObs.id, wrapObs);
+    const waKey = `wa:${wrapObs.id}`;
+    if (!handledObsIds.has(waKey)) {
+      handledObsIds.add(waKey);
+      scopeEvents.push({ kind: 'wrapper_anchor', obs: wrapObs, parent: null, siblingToolCount: 1 });
+    }
+  }
+
+  function collectScopeSignals(wrapperNode, { defaultParent = null } = {}) {
+    const found = [];
+    const stack = [...(childrenByParent.get(wrapperNode.id) || [])];
+    const seen = new Set();
+    while (stack.length > 0) {
+      const cur = stack.shift();
+      if (!cur?.id || seen.has(cur.id)) continue;
+      seen.add(cur.id);
+      // Always prefer the observation's ACTUAL immediate parent wrapper over an outer wrapper!
+      const actualParent = tree.byId.get(cur.parentObservationId) || defaultParent || null;
+      if (cur.type === 'GENERATION') {
+        found.push({ kind: 'generation', obs: cur, parent: actualParent });
+        // Still inspect children of GENERATION in case a TOOL is nested under it
+        stack.push(...(childrenByParent.get(cur.id) || []));
+      } else if (cur.type === 'TOOL') {
+        found.push({ kind: 'tool', obs: cur, parent: actualParent });
       } else {
-        const extraMedia = [
-          ...extractMediaTokens(child.output),
-          ...extractArtifactImages(child.output, { extraPrefixes }),
-        ];
-        for (const m of extraMedia) {
-          if (!globalSeenMedia.has(m.mediaId)) {
-            globalSeenMedia.add(m.mediaId);
-            allMedia.push({
-              ...m,
-              stepIndex: currentStep ? currentStep.stepIndex : 0,
-              label: m.label || '工具输出图片',
-              pathHint: m.path || null,
+        noiseCount++;
+        if (isToolsWrapperObservation(cur)) {
+          if (!hasDescendantTool(cur)) {
+            found.push({ kind: 'media_wrapper', obs: cur, parent: null });
+          } else if (cur.output) {
+            registerToolsWrapperWithToolDesc(cur);
+          }
+        }
+        stack.push(...(childrenByParent.get(cur.id) || []));
+      }
+    }
+    return found;
+  }
+
+  function pushCollectedEvents(found) {
+    const toolCountByParent = new Map();
+    for (const it of found) {
+      if (it.kind === 'tool' || it.obs.type === 'TOOL') {
+        const pk = it.parent?.id || '__none__';
+        toolCountByParent.set(pk, (toolCountByParent.get(pk) || 0) + 1);
+      }
+    }
+    for (const it of found) {
+      if (it.kind === 'media_wrapper') {
+        const mwKey = `mw:${it.obs.id}`;
+        if (handledObsIds.has(mwKey)) continue;
+        handledObsIds.add(mwKey);
+        scopeEvents.push({ kind: 'media_wrapper', obs: it.obs, parent: null, siblingToolCount: 1 });
+        continue;
+      }
+      if (handledObsIds.has(it.obs.id)) continue;
+      handledObsIds.add(it.obs.id);
+      const pk = it.parent?.id || '__none__';
+      scopeEvents.push({
+        kind: it.obs.type === 'GENERATION' ? 'generation' : 'tool',
+        obs: it.obs,
+        parent: it.parent,
+        siblingToolCount: it.obs.type === 'TOOL' ? Math.max(1, toolCountByParent.get(pk) || 1) : 1,
+      });
+    }
+  }
+
+  if (!rootAlreadyHandledChildren) {
+    const directToolCount = directChildren.filter((c) => c?.type === 'TOOL').length;
+    const scopeRootAsToolsParent = isToolsWrapperObservation(scopeRoot) ? scopeRoot : null;
+    const scopeRootAsModelParent = isModelWrapperObservation(scopeRoot) ? scopeRoot : null;
+    if (scopeRootAsToolsParent && scopeRoot.output) {
+      if (!hasDescendantTool(scopeRoot)) {
+        const mwKey = `mw:${scopeRoot.id}`;
+        handledObsIds.add(mwKey);
+        scopeEvents.push({ kind: 'media_wrapper', obs: scopeRoot, parent: null, siblingToolCount: 1 });
+      } else {
+        registerToolsWrapperWithToolDesc(scopeRoot);
+      }
+    }
+    for (const child of directChildren) {
+      if (!child?.id || handledObsIds.has(child.id)) continue;
+      if (child.type === 'GENERATION') {
+        handledObsIds.add(child.id);
+        scopeEvents.push({ kind: 'generation', obs: child, parent: scopeRootAsModelParent, siblingToolCount: 1 });
+        pushCollectedEvents(collectScopeSignals(child));
+        continue;
+      }
+      if (child.type === 'TOOL') {
+        handledObsIds.add(child.id);
+        scopeEvents.push({
+          kind: 'tool',
+          obs: child,
+          parent: scopeRootAsToolsParent,
+          siblingToolCount: Math.max(1, directToolCount),
+        });
+        continue;
+      }
+
+      if (isModelWrapperObservation(child)) {
+        noiseCount++;
+        pushCollectedEvents(collectScopeSignals(child, { defaultParent: child }));
+        continue;
+      }
+
+      if (isToolsWrapperObservation(child)) {
+        noiseCount++;
+        const found = collectScopeSignals(child, { defaultParent: child });
+        const hasToolChild = found.some((x) => x.kind === 'tool' || x.obs.type === 'TOOL');
+        if (found.length > 0) {
+          pushCollectedEvents(found);
+        }
+        // If tools wrapper has NO TOOL child (even if it contains a GENERATION), preserve its wrapper media output;
+        // if it DOES have TOOL children, record it so any unowned tool-role result messages (e.g. missing TOOL span)
+        // can still be salvaged into allMedia after TOOL attribution completes!
+        if (!hasToolChild) {
+          const mwKey = `mw:${child.id}`;
+          if (!handledObsIds.has(mwKey)) {
+            handledObsIds.add(mwKey);
+            scopeEvents.push({ kind: 'media_wrapper', obs: child, parent: null, siblingToolCount: 1 });
+          }
+        } else if (child.output) {
+          registerToolsWrapperWithToolDesc(child);
+        }
+        continue;
+      }
+
+      if (isNoiseObservation(child, extraNoiseRegexes)) {
+        noiseCount++;
+        // Even when a wrapper matches noise patterns (e.g. extraNoisePatterns), keep collecting valid GENERATION/TOOL descendants!
+        pushCollectedEvents(collectScopeSignals(child));
+        continue;
+      }
+
+      noiseCount++;
+      pushCollectedEvents(collectScopeSignals(child));
+    }
+  }
+
+  // Sort ALL scope events chronologically.
+  // Pre-pass (read-only):
+  // 1) Pre-index generation call IDs & obsId->step map;
+  // 2) Reserve explicit tool_call_ids ONLY on their resolved target step (so duplicate IDs across generations never collide);
+  // 3) Pre-reserve uniquely matching own-input args (including explicit `{}`) for keyless sibling tools.
+  scopeEvents.sort((a, b) => String(a.obs.startTime || '').localeCompare(String(b.obs.startTime || '')));
+  const preGenStepByIdx = new Map();
+  const preGenOutByIdx = new Map();
+
+  scopeEvents.forEach((ev, idx) => {
+    if (ev.kind === 'generation') {
+      const seenAnc = new Set();
+      let curAnc = ev.parent;
+      while (curAnc?.id && !seenAnc.has(curAnc.id)) {
+        if (curAnc.id === scopeRoot?.id && !isModelWrapperObservation(scopeRoot)) break;
+        seenAnc.add(curAnc.id);
+        genCountByParent.set(curAnc.id, (genCountByParent.get(curAnc.id) || 0) + 1);
+        if (curAnc.id === scopeRoot?.id) break;
+        curAnc = curAnc.parentObservationId ? tree.byId.get(curAnc.parentObservationId) : null;
+      }
+      const out = parseGenerationOutput(ev.obs.output);
+      const stubStep = {
+        stepIndex: 0,
+        generation: null,
+        _isPreIndexedGen: true,
+        _callArgsById: new Map(),
+        _consumedToolCallIdx: new Set(),
+        _preReservedOwnIdx: new Set(),
+        _reservedCallIds: new Set(),
+        _deferredMedia: [],
+        _preToolCalls: out.toolCalls,
+        tools: [],
+      };
+      for (const tc of out.toolCalls) {
+        if (tc.id) {
+          const entry = { name: tc.name || '', args: tc.args, hasArgs: Boolean(tc.hasArgs) };
+          stubStep._callArgsById.set(tc.id, entry);
+          registerScopeToolCall(tc.id, { step: stubStep, name: tc.name || '', args: tc.args, hasArgs: Boolean(tc.hasArgs) });
+        }
+      }
+      preGenStepByIdx.set(idx, stubStep);
+      preGenOutByIdx.set(idx, out);
+      if (ev.obs?.id) genStepByObsId.set(ev.obs.id, stubStep);
+    }
+  });
+
+  // Pass 2: reserve explicit tool_call_ids scoped to each resolved target step
+  let preResGenStep = rootInitialStep?.generation ? rootInitialStep : null;
+  scopeEvents.forEach((ev, idx) => {
+    if (ev.kind === 'generation') {
+      preResGenStep = preGenStepByIdx.get(idx) || null;
+      return;
+    }
+    if (ev.kind === 'tool') {
+      const cid = extractToolCallIdFromObs(ev.obs);
+      if (!cid) return;
+      const { targetStep: resolvedStep } = resolveToolTargetStep(ev.obs, preResGenStep);
+      if (resolvedStep && resolvedStep._callArgsById?.has(cid)) {
+        resolvedStep._reservedCallIds?.add(cid);
+      }
+    }
+  });
+
+  // Pass 3: pre-reserve unique own-input matches for keyless tools using the exact same step-resolution order as handleTool
+  const preOwnMatchedIdxByEv = new Map();
+  let preCurGenStep = rootInitialStep?.generation ? rootInitialStep : null;
+  scopeEvents.forEach((ev, idx) => {
+    if (ev.kind === 'generation') {
+      preCurGenStep = preGenStepByIdx.get(idx) || null;
+      return;
+    }
+    if (ev.kind === 'tool') {
+      if (extractToolCallIdFromObs(ev.obs)) return;
+      const ownInput = inspectOwnToolInput(ev.obs);
+      if (!ownInput.hasInput) return;
+      const { targetStep: preTargetStep } = resolveToolTargetStep(ev.obs, preCurGenStep);
+      if (!preTargetStep) return;
+      const tcs = preTargetStep._preToolCalls || preTargetStep.generation?.toolCalls || [];
+      const ownSig = canonicalJsonForMatch(ownInput.args || {});
+      const matches = [];
+      for (let ti = 0; ti < tcs.length; ti++) {
+        const tc = tcs[ti];
+        if (
+          tc.name === ev.obs.name &&
+          !(tc.id && preTargetStep._reservedCallIds?.has(tc.id)) &&
+          !preTargetStep._preReservedOwnIdx?.has(ti) &&
+          canonicalJsonForMatch(tc.args || {}) === ownSig
+        ) {
+          matches.push(ti);
+        }
+      }
+      if (matches.length === 1) {
+        preTargetStep._preReservedOwnIdx?.add(matches[0]);
+        preOwnMatchedIdxByEv.set(idx, matches[0]);
+      }
+    }
+  });
+
+  // Single chronological pass: tools register produced media at their true step BEFORE subsequent generations scan inputs,
+  // and consecutive keyless tools before G1 (or in tool-only traces) group into their own standalone step instead of attaching to future generations.
+  let lastActiveStep = rootInitialStep;
+  let lastProcessedGenStep = rootInitialStep?.generation ? rootInitialStep : null;
+  scopeEvents.forEach((ev, idx) => {
+    if (ev.kind === 'generation') {
+      lastActiveStep = handleGeneration(ev.obs, ev.parent, preGenStepByIdx.get(idx), preGenOutByIdx.get(idx));
+      lastProcessedGenStep = lastActiveStep;
+    } else if (ev.kind === 'tool') {
+      const usedStep = handleTool(ev.obs, ev.parent, {
+        fallbackStep: lastActiveStep,
+        siblingToolCount: ev.siblingToolCount,
+        preOwnMatchedIdx: preOwnMatchedIdxByEv.has(idx) ? preOwnMatchedIdxByEv.get(idx) : null,
+      });
+      // Only a true standalone tool step (NOT an early pre-indexed future generation stub!) may become lastActiveStep
+      if (!lastActiveStep && usedStep && !usedStep.generation && !usedStep._isPreIndexedGen) {
+        lastActiveStep = usedStep;
+      }
+    } else if (ev.kind === 'wrapper_anchor') {
+      if (ev.obs?.id && !wrapperAnchorStepById.has(ev.obs.id)) {
+        wrapperAnchorStepById.set(ev.obs.id, lastActiveStep || null);
+      }
+    } else if (ev.kind === 'media_wrapper') {
+      const parsedWrap = parseAndUnwrap(ev.obs.output);
+      const wrapMsgs = extractOutputMessages(parsedWrap);
+      // Prefer explicit ancestor GENERATION first over chronological lastActiveStep (parallel G2 protection)
+      const fallbackWrapStep = findOwningGenStep(ev.obs) || lastActiveStep || null;
+      if (wrapMsgs) {
+        const toolRoleMsgs = wrapMsgs.filter((m) => isWrapperToolResultMessage(m));
+        for (const tm of toolRoleMsgs) {
+          let msgStep = null;
+          let hasAmbiguousStepCands = false;
+          if (tm.tool_call_id) {
+            const cands = (scopeToolCallMap.get(tm.tool_call_id) || []).filter(
+              (e) => e?.step && (!tm.name || !e.name || e.name === tm.name),
+            );
+            const uniqSteps = [...new Set(cands.map((e) => e.step))];
+            if (uniqSteps.length === 1) msgStep = uniqSteps[0];
+            else if (uniqSteps.length > 1) hasAmbiguousStepCands = true;
+          }
+          const stepRef = msgStep || (hasAmbiguousStepCands ? null : fallbackWrapStep);
+          const stepIdx = stepRef?.stepIndex > 0 ? stepRef.stepIndex : 0;
+          const extraMedia = [
+            ...extractMediaTokens(tm),
+            ...extractArtifactImages(tm, { toolCallId: tm.tool_call_id || '', toolName: tm.name || '', extraPrefixes }),
+          ];
+          for (const m of extraMedia) {
+            registerAuthoritativeWrapperMedia(m, {
+              obsId: ev.obs.id || '',
+              stepIndex: stepIdx,
+              stepRef,
+              label: `${ev.obs.name || 'tools'} 输出图片`,
             });
           }
         }
-      }
-      continue;
-    }
-
-    // Known middleware noise
-    if (isNoiseObservation(child, extraNoiseRegexes)) {
-      noiseCount++;
-      continue;
-    }
-
-    // Any other nested chain/span/agent: recursively pull GENERATION/TOOL in chronological order
-    const subNodes = [];
-    const stack = [child];
-    while (stack.length > 0) {
-      const cur = stack.shift();
-      if (cur.type === 'GENERATION' || cur.type === 'TOOL') {
-        subNodes.push({ obs: cur, parent: tree.byId.get(cur.parentObservationId) || null });
-      } else {
-        noiseCount++;
-        const ch = childrenByParent.get(cur.id) || [];
-        stack.push(...ch);
+      } else if (!(parsedWrap && typeof parsedWrap === 'object' && !Array.isArray(parsedWrap) && 'messages' in parsedWrap)) {
+        const extraMedia = [
+          ...extractMediaTokens(ev.obs.output),
+          ...extractArtifactImages(ev.obs.output, { extraPrefixes }),
+        ];
+        const wrapStepIdx = fallbackWrapStep?.stepIndex > 0 ? fallbackWrapStep.stepIndex : 0;
+        for (const m of extraMedia) {
+          registerAuthoritativeWrapperMedia(m, {
+            obsId: ev.obs.id || '',
+            stepIndex: wrapStepIdx,
+            stepRef: fallbackWrapStep,
+            label: `${ev.obs.name || 'tools'} 输出图片`,
+          });
+        }
       }
     }
-    subNodes.sort((a, b) => String(a.obs.startTime || '').localeCompare(String(b.obs.startTime || '')));
-    for (const item of subNodes) {
-      if (item.obs.type === 'GENERATION') handleGeneration(item.obs, item.parent);
-      else handleTool(item.obs, item.parent);
+  });
+
+  // Defensive: ensure any pre-indexed stub that somehow received tools without hitting handleGeneration is still numbered
+  // BEFORE wrapper salvage resolves finalized stepIndex values.
+  for (const stub of preGenStepByIdx.values()) {
+    if (!stub.stepIndex && stub.tools.length > 0) {
+      stub.stepIndex = steps.length + 1;
+      steps.push(stub);
+      for (const mi of stub._deferredMedia || []) {
+        if (!mi.stepIndex) mi.stepIndex = stub.stepIndex;
+      }
     }
   }
 
-  for (const s of steps) delete s._callArgsById;
+  // Salvage unowned or extra tool-result media from tools wrappers that ALSO had TOOL descendants:
+  // - Uses shared `isWrapperToolResultMessage` (also covering roleless, keyless `{ name, content }` tool results).
+  // - Reconciles strictly per media item (deduped by mediaId via globalSeenMedia / explicit thumbnail link;
+  //   NEVER suppresses a distinct mediaId solely because image counts match!).
+  // - Resolves stepIndex PER MESSAGE (by message tool_call_id + name first); when a wrapper spans multiple
+  //   distinct steps (`attachedSteps.size > 1`) and a message is ambiguous, omits stepIndex (0) rather than guessing!
+  for (const wrapObs of scopeToolsWrappersWithToolDesc.values()) {
+    const parsedWrap = parseAndUnwrap(wrapObs.output);
+    const wrapMsgs = extractOutputMessages(parsedWrap);
+    const claim = wrapperClaimState.get(wrapObs.id) || null;
+
+    let fallbackWrapStep = null;
+    const attachedSteps = wrapperStepsById.get(wrapObs.id);
+    const spansMultipleSteps = Boolean(attachedSteps && attachedSteps.size > 1);
+    if (attachedSteps && attachedSteps.size === 1) {
+      fallbackWrapStep = [...attachedSteps][0];
+    }
+    if (!fallbackWrapStep && !spansMultipleSteps) {
+      fallbackWrapStep = findOwningGenStep(wrapObs);
+    }
+    if (!fallbackWrapStep && !spansMultipleSteps) {
+      fallbackWrapStep = wrapperAnchorStepById.get(wrapObs.id) || null;
+    }
+
+    // Non-message direct media output on a tools wrapper that ALSO had TOOL descendants:
+    // salvage directly (deduped by mediaId / explicit thumbnail link) using the unique step or omitting stepIndex!
+    if (!wrapMsgs) {
+      if (!(parsedWrap && typeof parsedWrap === 'object' && !Array.isArray(parsedWrap) && 'messages' in parsedWrap)) {
+        const directMedia = [
+          ...extractMediaTokens(wrapObs.output),
+          ...extractArtifactImages(wrapObs.output, { extraPrefixes }),
+        ].filter((item) => {
+          const origRef = item?.originalMediaId || item?.sourceMediaId || item?.thumbnailOf || '';
+          return !(origRef && globalSeenMedia.has(origRef));
+        });
+        const stepIdx = fallbackWrapStep?.stepIndex > 0 ? fallbackWrapStep.stepIndex : 0;
+        for (const item of directMedia) {
+          registerAuthoritativeWrapperMedia(item, {
+            obsId: wrapObs.id || '',
+            stepIndex: stepIdx,
+            stepRef: fallbackWrapStep,
+            label: `${wrapObs.name || 'tools'} 输出图片`,
+          });
+        }
+      }
+      continue;
+    }
+
+    for (let msgIdx = 0; msgIdx < wrapMsgs.length; msgIdx++) {
+      const m = wrapMsgs[msgIdx];
+      if (!isWrapperToolResultMessage(m)) continue;
+      if (claim?.claimedMsgIndices.has(msgIdx) && !claim.claimedMsgOwnInfo?.has(msgIdx)) {
+        // Claimed by a TOOL that had NO own media and already extracted ALL media from this exact message.
+        continue;
+      }
+
+      const msgTokens = extractMediaTokens(m);
+      const msgArtifacts = extractArtifactImages(m, {
+        toolCallId: m.tool_call_id || '',
+        toolName: m.name || '',
+        extraPrefixes,
+      });
+      if (msgTokens.length === 0 && msgArtifacts.length === 0) continue;
+
+      const itemsToRegister = [...msgTokens, ...msgArtifacts].filter((item) => {
+        const origRef = item?.originalMediaId || item?.sourceMediaId || item?.thumbnailOf || '';
+        return !(origRef && globalSeenMedia.has(origRef));
+      });
+      if (itemsToRegister.length === 0) continue;
+
+      // Resolve step PER MESSAGE first (by tool_call_id + name in scopeToolCallMap); distinguish no-match vs ambiguous multi-step!
+      let msgStep = null;
+      let hasAmbiguousStepCands = false;
+      if (m.tool_call_id) {
+        const cands = (scopeToolCallMap.get(m.tool_call_id) || []).filter(
+          (e) => e?.step && (!m.name || !e.name || e.name === m.name),
+        );
+        const uniqSteps = [...new Set(cands.map((e) => e.step))];
+        if (uniqSteps.length === 1) {
+          msgStep = uniqSteps[0];
+        } else if (uniqSteps.length > 1) {
+          hasAmbiguousStepCands = true;
+        }
+      }
+      const stepRef = msgStep || (hasAmbiguousStepCands ? null : fallbackWrapStep);
+      const stepIdx = stepRef?.stepIndex > 0 ? stepRef.stepIndex : 0;
+
+      for (const item of itemsToRegister) {
+        registerAuthoritativeWrapperMedia(item, {
+          obsId: wrapObs.id || '',
+          stepIndex: stepIdx,
+          stepRef,
+          label: `${wrapObs.name || 'tools'} 输出图片`,
+        });
+      }
+    }
+  }
+
+  const lastGenUserText = lastProcessedGenStep?._lastUserText || '';
+  const lastGenUserId = lastProcessedGenStep?._lastUserId || '';
+  const lastGenUserCount = Number(lastProcessedGenStep?._userMsgCount || 0);
+  const lastGenHistoryUpToLastUser = Array.isArray(lastProcessedGenStep?._historyUpToLastUser)
+    ? lastProcessedGenStep._historyUpToLastUser
+    : [];
+  for (const s of steps) {
+    delete s._callArgsById;
+    delete s._consumedToolCallIdx;
+    delete s._preReservedOwnIdx;
+    delete s._reservedCallIds;
+    delete s._preToolCalls;
+    delete s._isPreIndexedGen;
+    delete s._deferredMedia;
+    delete s._lastUserText;
+    delete s._lastUserId;
+    delete s._userMsgCount;
+    delete s._historyUpToLastUser;
+  }
   linkOpeningInputMedia(opening, allMedia, extraPrefixes);
 
-  // Detect trace-level / root / wrapper errors (e.g. user_stopped, upstream crash before Step 1)
+  // Detect trace-level / root / wrapper errors (prefer level === 'ERROR'; text fallback strips English & Chinese negations).
+  // Pick a single representative `traceError` for display, while deduplicating EVERY distinct error observation ID via Set.add!
   let traceError = null;
-  if (scopeRoot.level === 'ERROR' || scopeRoot.statusMessage) {
+  const rootStatusTxt = String(scopeRoot.statusMessage || '').trim();
+  const rootStatusStripped = rootStatusTxt
+    .replace(/\b(?:without|no|zero|0)\s+(?:any\s+)?(?:errors?|exceptions?|failures?|issues?)\b/gi, '')
+    .replace(/(?:无|没有|未(?:出现|发生|检测到|发现|见|报)|零|0\s*个?)\s*(?:任何)?(?:异常|报错|错误|失败)/g, '');
+  const rootStatusLooksError = Boolean(
+    rootStatusStripped &&
+    /(?:\b(?:error|fail(?:ed|ure)?|exception|abort(?:ed)?|user_stopped|timed?\s*out|cancel(?:led|ed)?|crash(?:ed)?|traceback)\b|异常|失败|已停止)/i.test(rootStatusStripped),
+  );
+  if (scopeRoot.level === 'ERROR' || rootStatusLooksError) {
+    const errId = scopeRoot.id || `traceErr:${scopeRoot.id}`;
     traceError = {
       level: scopeRoot.level || 'ERROR',
-      statusMessage: String(scopeRoot.statusMessage || 'Trace 执行异常终止'),
+      statusMessage: rootStatusTxt || 'Trace 执行异常终止',
       obsId: scopeRoot.id,
       obsName: scopeRoot.name || 'LangGraph',
       obsType: scopeRoot.type || 'SPAN',
     };
-  } else {
+    localErrorObsIds.add(errId);
+    allErrorObsIds.add(errId);
+  }
+  if (!rootAlreadyHandledChildren) {
     const stackErr = [...directChildren];
-    while (stackErr.length > 0 && !traceError) {
+    const seenErr = new Set();
+    while (stackErr.length > 0) {
       const cur = stackErr.shift();
-      if (!cur) continue;
+      if (!cur?.id || seenErr.has(cur.id)) continue;
+      seenErr.add(cur.id);
       if (cur.type !== 'GENERATION' && cur.type !== 'TOOL' && cur.level === 'ERROR') {
-        traceError = {
-          level: 'ERROR',
-          statusMessage: String(cur.statusMessage || `${cur.name || cur.type} 执行报错`),
-          obsId: cur.id,
-          obsName: cur.name || cur.type,
-          obsType: cur.type || 'SPAN',
-        };
-        break;
+        if (!traceError) {
+          traceError = {
+            level: 'ERROR',
+            statusMessage: String(cur.statusMessage || `${cur.name || cur.type} 执行报错`),
+            obsId: cur.id,
+            obsName: cur.name || cur.type,
+            obsType: cur.type || 'SPAN',
+          };
+        }
+        localErrorObsIds.add(cur.id);
+        allErrorObsIds.add(cur.id);
       }
       if (cur.type !== 'TOOL') {
         stackErr.push(...(childrenByParent.get(cur.id) || []));
       }
     }
   }
-  if (traceError && errorCount === 0) {
-    errorCount = 1;
-  }
 
-  // Determine final answer text
+  // Determine final answer strictly from the LATEST decisive state of this turn:
+  // 1. If root output is a message / messages sequence, inspect messages after the last user message FIRST:
+  //    a trailing tool message, trailing new user turn (after prior assistant/tool history or mismatching lastGen's user prompt),
+  //    or assistant/role-less model message with pending tool calls is decisive empty (`''`).
+  //    (When scopeRoot itself is a TOOL or tools wrapper acting as a subagent container, ignore its own raw return value
+  //     and let its child GENERATION or explicit assistant message decide finalAnswer.)
+  // 2. For conversation containers (`!isToolScopeRoot`), an explicit non-empty plain text/object root.output
+  //    wins even when an earlier generation emitted tool calls.
+  // 3. Otherwise fall back to the chronologically LAST processed generation (`lastProcessedGenStep`) when it has no pending tool calls.
   let finalAnswer = '';
-  const lastStep = steps[steps.length - 1];
-  if (lastStep?.generation?.text && lastStep.tools.length === 0) {
-    finalAnswer = lastStep.generation.text;
-  } else if (scopeRoot.output) {
-    const parsedOut = parseAndUnwrap(scopeRoot.output);
-    const msgs = Array.isArray(parsedOut?.messages) ? parsedOut.messages : null;
-    if (msgs && msgs.length > 0) {
-      finalAnswer = extractTextFromContent(msgs[msgs.length - 1]?.content);
-    } else {
-      finalAnswer = extractTextFromContent(parsedOut);
+  const isToolScopeRoot = scopeRoot.type === 'TOOL' || isToolsWrapperObservation(scopeRoot);
+  const parsedOut = scopeRoot.output ? parseAndUnwrap(scopeRoot.output) : null;
+  const rootMsgs = extractOutputMessages(parsedOut);
+  const lastGenHasPendingCalls = Boolean(lastProcessedGenStep?.generation?.toolCalls && lastProcessedGenStep.generation.toolCalls.length > 0);
+  const lastGenCleanText = Boolean(
+    lastProcessedGenStep?.generation?.text &&
+    lastProcessedGenStep.tools.length === 0 &&
+    !lastGenHasPendingCalls,
+  ) ? lastProcessedGenStep.generation.text : '';
+
+  let rootDecidedEmpty = false;
+  if (rootMsgs) {
+    let lastUserIdx = -1;
+    for (let i = rootMsgs.length - 1; i >= 0; i--) {
+      const r = getMessageSemanticRole(rootMsgs[i]);
+      if (r === 'user' || r === 'human') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    for (let i = rootMsgs.length - 1; i > lastUserIdx; i--) {
+      const m = rootMsgs[i];
+      if (!m || typeof m !== 'object') continue;
+      const role = getMessageSemanticRole(m);
+      if (role === 'system' || role === 'developer') continue;
+      if (role === 'tool' || role === 'function' || m.tool_call_id || isWrapperToolResultMessage(m)) {
+        if (isToolScopeRoot) {
+          // Stop at trailing tool-result boundary inside a tool/tools container so older assistant
+          // tool-calling messages do NOT override the child scope's final GENERATION answer!
+          break;
+        }
+        rootDecidedEmpty = true;
+        break;
+      }
+      if (role === 'user' || role === 'human') break;
+      const isExplicitAssistant = role === 'assistant' || role === 'ai';
+      const isRolelessModelMsg =
+        !isToolScopeRoot && !role && (Array.isArray(m.tool_calls) || messageHasPendingToolCalls(m));
+      if (!isExplicitAssistant && !isRolelessModelMsg) continue;
+      if (messageHasPendingToolCalls(m)) {
+        rootDecidedEmpty = true;
+        break;
+      }
+      const txt = extractTextFromContent(m.content);
+      if (txt) {
+        finalAnswer = txt;
+        break;
+      }
+    }
+    // User-turn boundary guard: whenever rootMsgs did NOT produce a decisive final answer after lastUserIdx
+    // (including trailing system/developer messages OR trailing empty assistant `""` messages!), verify that
+    // the fallback generation actually belonged to this user turn. Explicit matching message IDs (`idExactMatch`)
+    // take precedence over text-repetition heuristics so legitimate repeated answers ("收到") are preserved!
+    if (!finalAnswer && !rootDecidedEmpty && lastUserIdx >= 0) {
+      let rootUserCount = 0;
+      for (let i = 0; i <= lastUserIdx; i++) {
+        const pr = getMessageSemanticRole(rootMsgs[i]);
+        if (pr === 'user' || pr === 'human') rootUserCount++;
+      }
+      const lastRootUserMsg = rootMsgs[lastUserIdx];
+      const lastRootUserText = extractTextFromContent(lastRootUserMsg?.content);
+      const lastRootUserId = String(lastRootUserMsg?.id || lastRootUserMsg?.message_id || lastRootUserMsg?.msg_id || '').trim();
+      const hasPriorTurnActivity = rootMsgs.slice(0, lastUserIdx).some((pm) => {
+        const pr = getMessageSemanticRole(pm);
+        return pr === 'assistant' || pr === 'ai' || pr === 'tool' || pr === 'function' || Boolean(pm?.tool_call_id);
+      });
+      const idExactMatch = Boolean(lastRootUserId && lastGenUserId && lastRootUserId === lastGenUserId);
+      const idMismatch = Boolean(lastRootUserId && lastGenUserId && lastRootUserId !== lastGenUserId);
+      const textMismatch = Boolean(lastRootUserText && lastGenUserText && lastRootUserText !== lastGenUserText);
+      const genAnswerAlreadyInPriorHistory = Boolean(
+        lastGenCleanText &&
+        rootMsgs.slice(0, lastUserIdx).some((pm) => {
+          const pr = getMessageSemanticRole(pm);
+          return (pr === 'assistant' || pr === 'ai') && extractTextFromContent(pm?.content) === lastGenCleanText;
+        }),
+      );
+      const genSawPriorPrefixOnly = Boolean(
+        hasPriorTurnActivity && rootUserCount > 1 && lastGenUserCount > 0 && lastGenUserCount < rootUserCount,
+      );
+      if (idExactMatch) {
+        // Authoritative message ID match proves the generation answered this exact user turn (even if answer text repeats).
+      } else if (idMismatch) {
+        rootDecidedEmpty = true;
+      } else {
+        // Without explicit IDs, compare normalized conversation history up through lastUserIdx FIRST:
+        // - Full-history exact match OR an unambiguous suffix match (sliding window matching ONLY the current user turn
+        //   and NO earlier user turn in rootMsgs) authoritatively proves this generation answered the current turn!
+        // - Only fall back to repeated-answer / user-count heuristics when history alignment is ambiguous or absent.
+        const rootHistSeq = [];
+        for (let i = 0; i <= lastUserIdx; i++) {
+          const pm = rootMsgs[i];
+          if (!pm || typeof pm !== 'object') continue;
+          const pr = getMessageSemanticRole(pm);
+          if (pr === 'system' || pr === 'developer') continue;
+          let normRole = '';
+          if (pr === 'user' || pr === 'human') normRole = 'user';
+          else if (pr === 'assistant' || pr === 'ai') normRole = 'assistant';
+          else if (pr === 'tool' || pr === 'function' || pm.tool_call_id || isWrapperToolResultMessage(pm)) normRole = 'tool';
+          else continue;
+          rootHistSeq.push({ role: normRole, text: extractTextFromContent(pm.content) });
+        }
+        const seqMatchesAt = (rootSeq, genSeq, endPos) => {
+          if (!genSeq.length || endPos + 1 < genSeq.length) return false;
+          const offset = endPos - genSeq.length + 1;
+          for (let k = 0; k < genSeq.length; k++) {
+            if (rootSeq[offset + k].role !== genSeq[k].role || rootSeq[offset + k].text !== genSeq[k].text) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const curEndPos = rootHistSeq.length - 1;
+        const genHist = lastGenHistoryUpToLastUser;
+        const matchesCurrentEnd = Boolean(
+          curEndPos >= 0 &&
+          rootHistSeq[curEndPos].role === 'user' &&
+          genHist.length > 0 &&
+          seqMatchesAt(rootHistSeq, genHist, curEndPos),
+        );
+        const fullHistoryExactMatch = Boolean(matchesCurrentEnd && genHist.length === rootHistSeq.length);
+        let earlierUserMatch = false;
+        if (matchesCurrentEnd && !fullHistoryExactMatch) {
+          for (let p = 0; p < curEndPos; p++) {
+            if (rootHistSeq[p].role === 'user' && seqMatchesAt(rootHistSeq, genHist, p)) {
+              earlierUserMatch = true;
+              break;
+            }
+          }
+        }
+        const unambiguousCurrentHistoryMatch = Boolean(fullHistoryExactMatch || (matchesCurrentEnd && !earlierUserMatch));
+        if (!unambiguousCurrentHistoryMatch) {
+          const alignedWithCurrentTurn =
+            !textMismatch &&
+            !genAnswerAlreadyInPriorHistory &&
+            !genSawPriorPrefixOnly &&
+            Boolean(
+              lastRootUserText &&
+              lastGenUserText &&
+              lastRootUserText === lastGenUserText &&
+              (lastGenUserCount >= rootUserCount || !hasPriorTurnActivity),
+            );
+          if (textMismatch || genAnswerAlreadyInPriorHistory || (hasPriorTurnActivity && !alignedWithCurrentTurn)) {
+            rootDecidedEmpty = true;
+          }
+        }
+      }
+    }
+  }
+  if (!finalAnswer && !rootDecidedEmpty) {
+    if (!isToolScopeRoot && parsedOut && !rootMsgs) {
+      const rootDirectText = extractTextFromContent(parsedOut);
+      if (rootDirectText) {
+        finalAnswer = rootDirectText;
+      }
+    }
+    if (!finalAnswer && lastGenCleanText) {
+      finalAnswer = lastGenCleanText;
+    }
+    if (!finalAnswer && scopeRoot.type === 'TOOL' && rootAlreadyHandledChildren) {
+      const rootSubConvs = (rootInitialStep?.tools || [])
+        .map((t) => t.subagentConversation)
+        .filter(Boolean);
+      if (rootSubConvs.length === 1 && rootSubConvs[0].finalAnswer) {
+        finalAnswer = rootSubConvs[0].finalAnswer;
+      }
     }
   }
 
   const verdict = opening.role === 'verifier' ? extractVerifierVerdict(steps, finalAnswer) : null;
   const totalLatency = Number(scopeRoot.latency || 0) || llmLatency + toolLatency;
   const overheadLatency = Math.max(0, totalLatency - llmLatency - toolLatency);
-  const promptWithCache = tokenTotals.input + tokenTotals.cacheRead;
-  const cacheHitRate = promptWithCache > 0 ? tokenTotals.cacheRead / promptWithCache : 0;
+  const localPromptWithCache = tokenTotals.input + tokenTotals.cacheRead;
+  const localCacheHitRate = localPromptWithCache > 0 ? tokenTotals.cacheRead / localPromptWithCache : 0;
+  const localGenerationCount = steps.filter((s) => s.generation).length;
+  const localToolCount = steps.reduce((acc, s) => acc + s.tools.length, 0);
+  const llmLatencyKnown = localGenerationCount === 0 || hasKnownLlmLatency;
+
+  const combinedTokens = {
+    input: tokenTotals.input + subTokenTotals.input,
+    output: tokenTotals.output + subTokenTotals.output,
+    cacheRead: tokenTotals.cacheRead + subTokenTotals.cacheRead,
+    cacheWrite: tokenTotals.cacheWrite + subTokenTotals.cacheWrite,
+    reasoning: tokenTotals.reasoning + subTokenTotals.reasoning,
+    total: tokenTotals.total + subTokenTotals.total,
+  };
+  const combinedPromptWithCache = combinedTokens.input + combinedTokens.cacheRead;
+  const combinedCacheHitRate = combinedPromptWithCache > 0 ? combinedTokens.cacheRead / combinedPromptWithCache : 0;
 
   const rootMeta = normalizeMetadata(scopeRoot.metadata);
   const turnId = extractTurnIdFromMetadata(rootMeta);
 
-  return {
+  const convResult = {
     rootObsId: scopeRoot.id,
     isSyntheticRoot: Boolean(scopeRoot.isSyntheticRoot),
     orphanCount: Number(scopeRoot.orphanCount || 0),
@@ -1041,21 +2604,32 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     verdict,
     traceError,
     allMedia,
+    localMetrics: {
+      tokens: { ...tokenTotals, cacheHitRate: localCacheHitRate },
+      generationCount: localGenerationCount,
+      toolCount: localToolCount,
+      noiseCount,
+      signalCount,
+      errorCount: localErrorObsIds.size,
+    },
     metrics: {
       totalLatency,
       llmLatency,
+      llmLatencyKnown,
       toolLatency,
       executeLatency,
       otherToolLatency: Math.max(0, toolLatency - executeLatency),
       overheadLatency,
-      tokens: { ...tokenTotals, cacheHitRate },
-      generationCount: steps.filter((s) => s.generation).length,
-      toolCount: steps.reduce((acc, s) => acc + s.tools.length, 0),
-      noiseCount,
-      signalCount,
-      errorCount,
+      tokens: { ...combinedTokens, cacheHitRate: combinedCacheHitRate },
+      generationCount: localGenerationCount + subGenerationCount,
+      toolCount: localToolCount + subToolCount,
+      noiseCount: noiseCount + subNoiseCount,
+      signalCount: signalCount + subSignalCount,
+      errorCount: allErrorObsIds.size,
     },
   };
+  scopeErrorIdsMap.set(convResult, allErrorObsIds);
+  return convResult;
 }
 
 /**
@@ -1075,10 +2649,14 @@ export function parseTraceToConversation(observations, options = {}) {
   const traceMeta = extractTraceMetaSummary(tree.rootObs);
 
   const globalSeenMedia = new Set();
+  const globalMediaEntries = new Map();
+  const visitedSubScopes = new Set();
   const conv = buildConversationForScope(tree.rootObs, tree, globalSeenMedia, 0, {
     extraPrefixes,
     extraNoiseRegexes,
     traceMeta,
+    globalMediaEntries,
+    visitedSubScopes,
   });
 
   function buildRawNode(obs) {
@@ -1101,11 +2679,12 @@ export function parseTraceToConversation(observations, options = {}) {
     };
   }
 
+  const realObs = tree.realObservations || [];
   return {
     ...conv,
-    totalObservationCount: observations.length,
+    totalObservationCount: realObs.length,
     rawTree: buildRawNode(tree.rootObs),
-    observationsById: Object.fromEntries(observations.map((o) => [o.id, o])),
+    observationsById: Object.fromEntries(realObs.map((o) => [o.id, o])),
   };
 }
 
@@ -1194,10 +2773,11 @@ export function groupSessionTracesByTurn(rootObservations) {
 export function formatDuration(seconds) {
   const s = Number(seconds || 0);
   if (!Number.isFinite(s) || s <= 0) return '0.00s';
-  if (s < 1) return `${Math.round(s * 1000)}ms`;
-  if (s < 60) return `${s.toFixed(s < 10 ? 2 : 1)}s`;
-  const m = Math.floor(s / 60);
-  const rem = Math.round(s % 60);
+  if (s < 0.9995) return `${Math.round(s * 1000)}ms`;
+  if (s < 59.95) return `${s.toFixed(s < 10 ? 2 : 1)}s`;
+  const totalSec = Math.round(s);
+  const m = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
   return `${m}m ${rem}s`;
 }
 

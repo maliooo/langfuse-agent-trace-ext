@@ -30,22 +30,56 @@ const THEME_STORAGE_KEY = 'lf_ext_viewer_theme';
 
 const state = {
   mode: 'tab', // 'tab' | 'sidepanel' | 'drawer'
+  myWindowId: null,
+  initReady: false,
+  pendingLiveTarget: null,
+  liveTargetReceived: false,
   loadSeq: 0,
+  targetGen: 0,
+  metaSeq: 0,
+  inspectorSeq: 0,
+  autoRefreshGen: 0,
+  hasCommittedTarget: false,
+  foregroundLoading: false,
+  stageStatus: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+  stageLoadingText: '',
+  stageError: null,
+  lastReqTarget: null,
+  envId: '',
   baseUrl: '',
   projectId: '',
+  preferredProjectId: '',
   project: null,
+  activeConfigVersion: null,
+  activeProjectSlotIdx: null,
+  auxNavInFlight: null,
+  auxNavEpoch: 0,
+  auxNavLastConditionSig: '',
+  pendingSessionHint: null,
+  lightboxOpenSeq: 0,
+  lightboxUrlLastHash: new Map(), // directUrl -> last rendered content digest (detects same-URL version change)
+  lightboxBlobUrlByKey: new Map(), // `${url}|${digest}` -> verified fresh blob: URL (revoked on close/reset)
   chatSites: [],
   pricing: null,
   costDisplayMode: 'points', // 'points' | 'usd' | 'cny'
   sessionId: '',
+  confirmedSessionUuid: false, // true once an auto-mode UUID is confirmed to be a real non-empty Session
+  confirmedSessionTarget: null, // { envId, baseUrl, projectId, sessionId } persisted as soon as LOAD_SESSION confirms non-empty turns
   selectedTurnId: '',
   selectedTraceId: '',
+  traceSelectionPinned: false, // true only for explicit deep-link/UUID-resolved/user-picked single trace
+  turnSelectionPinned: false, // true when user explicitly focused a turn ("仅看本轮" / turnId deep-link / turn combine)
   combineTurnMode: false, // when true, renders all traces of selectedTurnId sequentially
   combineSessionMode: false, // when true, renders ALL turns & traces across the whole session sequentially
   turns: [], // from LOAD_SESSION / RESOLVE_SESSION
   sessionUrl: '',
   loadedTraces: new Map(), // traceId -> { conversation, langfuseTraceUrl, langfusePeekUrl, truncated }
-  mediaMap: {}, // mediaId -> { url, contentType, error }
+  mediaMap: {}, // mediaId -> { url, contentType, error, versionHash }
+  mediaVersionById: new Map(), // mediaId -> latest known content digest (sha256/contentHash/'')
+  mediaDirectUrlByVersion: new Map(), // `${mediaId}|${digest}` -> direct HTTP(S) URL for that exact version
+  mediaConflictingIds: new Set(), // mediaIds that simultaneously appear with 2+ distinct digests in the active snapshot
+  mediaReqSeqById: new Map(), // mediaId -> monotonic request seq (prevents stale retries overwriting newer success)
+  mediaInFlightById: new Map(), // mediaId -> seq of currently in-flight request (prevents auto-refresh from cancelling in-flight fetch)
   mediaMetaConfig: null, // optional external image metadata enricher config
   mediaMetaMap: {}, // cleanUrl -> { workflowName, sceneName, checkpoint, taskId, displayLabel, displayShort, displayKind, hasData }
   mediaMetaInFlight: new Set(),
@@ -60,23 +94,167 @@ const state = {
   autoRefreshIntervalSec: 5,
   jumpMode: 'peek',
   inspectorText: '',
+  inspectorKind: '',
+  inspectorOwnerTraceId: '',
+  inspectorOwnerTraceIds: [],
+  inspectorSystemSig: '',
+  inspectorSystemMode: 'md',
+  inspectorSystemTraceId: '',
+  inspectorPendingTraceId: '',
+  inspectorReturnFocusEl: null,
+  inspectorReturnFocusId: '',
+  lightboxReturnFocusEl: null,
+  lightboxReturnFocusId: '',
+  lightboxReturnFocusSelector: '',
+  lightboxAutoRenewTried: new Set(),
   compareLeftIdx: 0,
   compareRightIdx: 1,
+  compareLeftKey: '',
+  compareRightKey: '',
   compareUserTouched: false,
   lightbox: {
     items: [],
     index: 0,
     scope: 'all', // 'compare' | 'all'
+    standaloneKey: '',
     compareItems: null,
     allItems: null,
   },
 };
 
+function parseOptionalSlotIdx(v) {
+  if (v === null || v === undefined || String(v).trim() === '') return null;
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function parseOptionalConfigVersion(v) {
+  if (v === null || v === undefined || String(v).trim() === '') return null;
+  const n = Number(v);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function isPendingSessionHintMatch(hint, { envId = '', baseUrl = '', projectId = '', traceId = '', sessionId = '' } = {}) {
+  if (!hint || !traceId || !sessionId) return false;
+  if (hint.traceId !== traceId || hint.sessionId !== sessionId) return false;
+  if (hint.envId && envId && hint.envId !== envId) return false;
+  if (hint.baseUrl && baseUrl && hint.baseUrl !== baseUrl) return false;
+  if (hint.projectId && projectId && hint.projectId !== projectId) return false;
+  return true;
+}
+
+function safeHttpHref(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+function hasReliableMediaId(m) {
+  return Boolean(m?.mediaId && !String(m.mediaId).startsWith('url:'));
+}
+
+function getMutableMediaBaseKey(m, traceScope = '') {
+  const urlStr = safeHttpHref(m?.url) || String(m?.url || '');
+  const recId = m?.obsId || m?.toolId || m?.recordId || '';
+  return `url:${urlStr}|t:${traceScope}|s:${m?.stepIndex ?? ''}|src:${m?.source || ''}|p:${normMediaPath(m?.pathHint || '')}|l:${m?.label || ''}|o:${recId}`;
+}
+
+function getMediaStableKey(m, fallbackIdx = 0, traceScope = '', occIdx = null) {
+  if (!m) return `idx:${traceScope}:${fallbackIdx}`;
+  if (m._stableKey) return m._stableKey;
+  const hash = m.sha256 || m.contentHash || '';
+  if (hasReliableMediaId(m)) {
+    return hash ? `id:${m.mediaId}|h:${hash}` : `id:${m.mediaId}`;
+  }
+  const urlStr = safeHttpHref(m.url) || String(m.url || '');
+  if (urlStr) {
+    if (hash) return `url:${urlStr}|h:${hash}`;
+    // Mutable URL without reliable mediaId or content digest: distinguish by source Observation & occurrence index
+    const occ = occIdx != null ? occIdx : fallbackIdx;
+    return `${getMutableMediaBaseKey(m, traceScope)}|i:${occ}`;
+  }
+  return `ref:${traceScope}:${m.stepIndex ?? ''}:${normMediaPath(m.pathHint || '')}:${hash || m.label || fallbackIdx}`;
+}
+
+function extractKeySegment(key, tag) {
+  const m = String(key || '').match(new RegExp(`\\|${tag}:([^|]*)`));
+  return m ? m[1] : '';
+}
+
+function extractKeyHash(key) {
+  return extractKeySegment(key, 'h');
+}
+
+function extractKeyBaseId(key) {
+  const m = String(key || '').match(/^id:([^|]+)/);
+  return m ? m[1] : '';
+}
+
+function keysHaveConflictingVersion(kA, kB) {
+  if (!kA || !kB || kA === kB) return false;
+  const hA = extractKeyHash(kA);
+  const hB = extractKeyHash(kB);
+  if (hA || hB) {
+    if (hA !== hB) return true;
+  }
+  const idA = extractKeyBaseId(kA);
+  const idB = extractKeyBaseId(kB);
+  if (idA && idB && idA !== idB) return true;
+  const sA = extractKeySegment(kA, 's');
+  const sB = extractKeySegment(kB, 's');
+  if (sA && sB && sA !== sB) return true;
+  const oA = extractKeySegment(kA, 'o');
+  const oB = extractKeySegment(kB, 'o');
+  if (oA && oB && oA !== oB) return true;
+  const iA = extractKeySegment(kA, 'i');
+  const iB = extractKeySegment(kB, 'i');
+  if (iA !== '' && iB !== '' && iA !== iB) {
+    const baseA = String(kA).replace(/\|i:[^|]*$/, '');
+    const baseB = String(kB).replace(/\|i:[^|]*$/, '');
+    if (baseA === baseB) return true;
+  }
+  return false;
+}
+
+function expectedActiveTraceIds() {
+  if (state.combineSessionMode) {
+    return state.turns.length > 0 ? getAllSessionTraceIds() : [];
+  }
+  if ((state.combineTurnMode || state.turnSelectionPinned) && state.selectedTurnId) {
+    const turn = state.turns.find((t) => t.turnId === state.selectedTurnId);
+    // If selected/pinned turn vanished or filtered empty, NEVER silently fall back to an unrelated single cached trace!
+    return turn ? (turn.traces || []).map((tr) => tr.traceId).filter(Boolean) : [];
+  }
+  return state.selectedTraceId ? [state.selectedTraceId] : [];
+}
+
+function areExpectedTracesLoaded() {
+  const expected = expectedActiveTraceIds();
+  return expected.length > 0 && expected.every((id) => state.loadedTraces.has(id));
+}
+
+function syncExportButtons(isLoading = false) {
+  const disabled = Boolean(isLoading || !areExpectedTracesLoaded());
+  const mdBtn = document.getElementById('btn-export-md');
+  const htmlBtn = document.getElementById('btn-export-html');
+  if (mdBtn) mdBtn.disabled = disabled;
+  if (htmlBtn) htmlBtn.disabled = disabled;
+}
+
 function sendMsg(msg) {
   return new Promise((resolve, reject) => {
     chrome.runtime.sendMessage(msg, (resp) => {
       if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
-      if (!resp?.ok) return reject(new Error(resp?.error || '请求失败'));
+      if (!resp?.ok) {
+        const err = new Error(resp?.error || '请求失败');
+        if (resp?.code) err.code = resp.code;
+        return reject(err);
+      }
       resolve(resp.data);
     });
   });
@@ -96,18 +274,18 @@ function getAllSessionTraceIds() {
 }
 
 function activeConversations() {
-  if (state.combineSessionMode && state.turns.length > 0) {
+  if (state.combineSessionMode) {
+    if (state.turns.length === 0) return [];
     return getAllSessionTraceIds()
       .map((id) => state.loadedTraces.get(id)?.conversation)
       .filter(Boolean);
   }
-  if (state.combineTurnMode && state.selectedTurnId) {
+  if ((state.combineTurnMode || state.turnSelectionPinned) && state.selectedTurnId) {
     const turn = state.turns.find((t) => t.turnId === state.selectedTurnId);
-    if (turn) {
-      return turn.traces
-        .map((tr) => state.loadedTraces.get(tr.traceId)?.conversation)
-        .filter(Boolean);
-    }
+    if (!turn) return [];
+    return turn.traces
+      .map((tr) => state.loadedTraces.get(tr.traceId)?.conversation)
+      .filter(Boolean);
   }
   const single = state.loadedTraces.get(state.selectedTraceId)?.conversation;
   return single ? [single] : [];
@@ -121,97 +299,281 @@ function normMediaPath(p) {
 }
 
 function getAllActiveMedia() {
-  const seenIds = new Set();
+  const itemByKey = new Map();
   const list = [];
   const multiTurn = state.combineSessionMode && state.turns.length > 1;
   for (const conv of activeConversations()) {
-    // Track artifact_url paths within this trace so immediately-following read_file copies don't duplicate in Gallery
-    const artifactPaths = new Set();
-    for (const m of conv.allMedia || []) {
-      if (m.source === 'artifact_url' && m.pathHint) {
-        artifactPaths.add(normMediaPath(m.pathHint));
-      }
-    }
+    // Path + step proximity only narrows candidates; deduplicate ONLY when reliable identity (mediaId or hash) confirms a duplicate,
+    // so overwriting a file at the same path or mutable URL between steps preserves all versions for Gallery comparison.
+    const seenArtifactsByPath = new Map();
+    const mutableBaseCounts = new Map();
+    const traceScope = conv.traceId || '';
     const turnPrefix = multiTurn && conv.turnNum != null ? `[第${conv.turnNum}轮] ` : '';
-    for (const m of conv.allMedia || []) {
-      if (seenIds.has(m.mediaId)) continue;
-      if (m.source !== 'artifact_url' && m.pathHint && artifactPaths.has(normMediaPath(m.pathHint))) {
-        continue;
+    (conv.allMedia || []).forEach((m, idx) => {
+      let occIdx = null;
+      if (!m?._stableKey && !hasReliableMediaId(m) && !(m?.sha256 || m?.contentHash) && (safeHttpHref(m?.url) || m?.url)) {
+        const base = getMutableMediaBaseKey(m, traceScope);
+        occIdx = mutableBaseCounts.get(base) || 0;
+        mutableBaseCounts.set(base, occIdx + 1);
       }
-      seenIds.add(m.mediaId);
-      list.push(turnPrefix ? { ...m, label: `${turnPrefix}${m.label || m.pathHint || m.mediaId}` } : m);
-    }
+      const key = getMediaStableKey(m, idx, traceScope, occIdx);
+      const existingByKey = itemByKey.get(key);
+      if (existingByKey) {
+        const nextDirect = safeHttpHref(m.url);
+        if (nextDirect && !safeHttpHref(existingByKey.url) && getMediaDigest(existingByKey) === getMediaDigest(m)) {
+          existingByKey.url = nextDirect;
+        }
+        return;
+      }
+      const normP = m.pathHint ? normMediaPath(m.pathHint) : '';
+      const curStep = Number(m.stepIndex || 0);
+      const curReliableId = hasReliableMediaId(m) ? m.mediaId : '';
+      const curHash = m.sha256 || m.contentHash || '';
+      if (m.source !== 'artifact_url' && normP) {
+        const prevArts = seenArtifactsByPath.get(normP);
+        const dupArt =
+          prevArts &&
+          (m.source === 'read_file' || m.tagKind === 'look' || m.source === 'visual_evidence' || m.source === 'generation_input')
+            ? prevArts.find((prev) => {
+                if (!(curStep >= prev.stepIndex && curStep <= prev.stepIndex + 1)) return false;
+                const normCurHash = getMediaDigest(m);
+                const normPrevHash = String(prev.sha256 || '').trim();
+                // Conflicting OR mismatched (empty vs non-empty) digests NEVER deduplicate!
+                if (normCurHash !== normPrevHash) return false;
+                if (curReliableId && prev.reliableId && curReliableId !== prev.reliableId) return false;
+                if (normCurHash && normCurHash === normPrevHash) return true;
+                if (curReliableId && prev.reliableId && curReliableId === prev.reliableId) return true;
+                return false;
+              })
+            : null;
+        if (dupArt) {
+          const nextDirect = safeHttpHref(m.url);
+          if (nextDirect && dupArt.item && !safeHttpHref(dupArt.item.url) && getMediaDigest(dupArt.item) === getMediaDigest(m)) {
+            dupArt.item.url = nextDirect;
+          }
+          return;
+        }
+      }
+      const entry = {
+        ...m,
+        _stableKey: key,
+        ...(turnPrefix ? { label: `${turnPrefix}${m.label || m.pathHint || m.mediaId || '图片'}` } : {}),
+      };
+      if (m.source === 'artifact_url' && normP) {
+        if (!seenArtifactsByPath.has(normP)) seenArtifactsByPath.set(normP, []);
+        seenArtifactsByPath.get(normP).push({ stepIndex: curStep, reliableId: curReliableId, sha256: curHash, item: entry });
+      }
+      itemByKey.set(key, entry);
+      list.push(entry);
+    });
   }
   return list;
 }
 
-function getMediaUrl(m) {
-  if (!m) return '';
-  return m.url || state.mediaMap[m.mediaId]?.url || '';
+function getMediaDigest(m) {
+  return String(m?.sha256 || m?.contentHash || '').trim();
 }
 
-function collectAllLoadedSessionMedia(primaryConv) {
+function getDirectMediaUrl(m) {
+  if (!m) return '';
+  const own = safeHttpHref(m.url);
+  if (own) return own;
+  const digest = getMediaDigest(m);
+  if (hasReliableMediaId(m) && digest) {
+    return state.mediaDirectUrlByVersion?.get(`${m.mediaId}|${digest}`) || '';
+  }
+  return '';
+}
+
+function domKeyMatchesVersionHash(keyStr, versionHash) {
+  if (versionHash === undefined) return true;
+  return extractKeyHash(keyStr || '') === String(versionHash || '');
+}
+
+function isResolvedMediaVersionCompatible(m, resolved) {
+  if (!resolved) return true;
+  if (resolved.versionHash === undefined) return true;
+  return resolved.versionHash === getMediaDigest(m);
+}
+
+function getMediaUrl(m) {
+  if (!m) return '';
+  const direct = getDirectMediaUrl(m);
+  if (direct) return direct;
+  if (m.mediaId && state.mediaConflictingIds?.has(m.mediaId)) return '';
+  const resolved = m.mediaId ? state.mediaMap[m.mediaId] : null;
+  if (!resolved || !isResolvedMediaVersionCompatible(m, resolved)) return '';
+  return safeHttpHref(resolved.url) || '';
+}
+
+function getMediaErrorState(m) {
+  if (!m) return { error: '无效图片对象', canRetry: false };
+  const direct = getDirectMediaUrl(m);
+  if (m.url && !safeHttpHref(m.url) && !direct && !m.mediaId) {
+    return { error: '非法图片协议地址', canRetry: false };
+  }
+  if (!direct && m.mediaId && state.mediaConflictingIds?.has(m.mediaId)) {
+    return { error: '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析', canRetry: false };
+  }
+  const resolved = m.mediaId ? state.mediaMap[m.mediaId] : null;
+  if (!direct && resolved?.error && isResolvedMediaVersionCompatible(m, resolved)) {
+    return { error: resolved.error, canRetry: Boolean(m.mediaId) };
+  }
+  if (!m.mediaId && !direct) {
+    return { error: '缺少有效图片地址', canRetry: false };
+  }
+  return { error: null, canRetry: false };
+}
+
+function collectMediaFromConversation(conv) {
   const list = [];
-  const seen = new Set();
-  const addFrom = (c) => {
-    if (!c) return;
-    for (const m of [...(c.opening?.media || []), ...(c.allMedia || [])]) {
-      if (m?.mediaId && !seen.has(m.mediaId)) {
-        seen.add(m.mediaId);
-        list.push(m);
+  const byKey = new Map();
+  if (!conv) return list;
+  for (const m of [...(conv.opening?.media || []), ...(conv.allMedia || [])]) {
+    if (!m?.mediaId) continue;
+    const k = `${m.mediaId}|${getMediaDigest(m)}`;
+    const existing = byKey.get(k);
+    if (existing) {
+      const nextDirect = safeHttpHref(m.url);
+      if (nextDirect && !safeHttpHref(existing.url)) {
+        existing.url = nextDirect;
       }
+      continue;
     }
-  };
-  addFrom(primaryConv);
-  for (const entry of state.loadedTraces.values()) {
-    addFrom(entry?.conversation);
+    const copy = { ...m };
+    byKey.set(k, copy);
+    list.push(copy);
+  }
+  return list;
+}
+
+function collectVerifiedSessionMedia(primaryConv) {
+  const list = collectMediaFromConversation(primaryConv);
+  const byKey = new Map(list.map((m) => [`${m.mediaId}|${getMediaDigest(m)}`, m]));
+  if (!state.sessionId || !Array.isArray(state.turns) || state.turns.length === 0) {
+    return list;
+  }
+  const sessionTraceIds = getAllSessionTraceIds();
+  const sessionTraceIdSet = new Set(sessionTraceIds);
+  if (primaryConv?.traceId && !sessionTraceIdSet.has(primaryConv.traceId)) {
+    return list;
+  }
+  for (const tid of sessionTraceIds) {
+    if (tid === primaryConv?.traceId) continue;
+    const entry = state.loadedTraces.get(tid);
+    if (!entry?.conversation) continue;
+    if (state.envId && entry.envId && entry.envId !== state.envId) continue;
+    if (state.baseUrl && entry.baseUrl && entry.baseUrl !== state.baseUrl) continue;
+    if (state.projectId && entry.project?.id && entry.project.id !== state.projectId) continue;
+    if (isTraceDriftedFromSession(entry, state.sessionId, state.projectId)) continue;
+    for (const m of [...(entry.conversation.opening?.media || []), ...(entry.conversation.allMedia || [])]) {
+      if (!m?.mediaId) continue;
+      const k = `${m.mediaId}|${getMediaDigest(m)}`;
+      const existing = byKey.get(k);
+      if (existing) {
+        const nextDirect = safeHttpHref(m.url);
+        if (nextDirect && !safeHttpHref(existing.url)) {
+          existing.url = nextDirect;
+        }
+        continue;
+      }
+      const copy = { ...m };
+      byKey.set(k, copy);
+      list.push(copy);
+    }
   }
   return list;
 }
 
 function findOpeningMediaForRef(ref, conv) {
   if (!ref) return null;
-  const pool = collectAllLoadedSessionMedia(conv);
-  return findMatchingMediaForRef(ref, pool);
+  // Match strictly within the current Trace first; only borrow across traces within the verified same-project Session.
+  const ownHit = findMatchingMediaForRef(ref, collectMediaFromConversation(conv));
+  if (ownHit) return ownHit;
+  if (!state.sessionId || !Array.isArray(state.turns) || state.turns.length === 0) return null;
+  const sessionPool = collectVerifiedSessionMedia(conv);
+  return findMatchingMediaForRef(ref, sessionPool);
 }
 
 function collectOpeningDisplayMedia(conv) {
   const op = conv?.opening;
   if (!op) return [];
   const list = [];
-  const seen = new Set();
-  const push = (m) => {
-    if (!m?.mediaId || seen.has(m.mediaId)) return;
-    seen.add(m.mediaId);
-    list.push(m);
+  const itemByKey = new Map();
+  const noHashItemByReliableId = new Map();
+  const mutableBaseCounts = new Map();
+  const traceScope = conv?.traceId || '';
+  const push = (m, idx, { isFallback = false } = {}) => {
+    if (!m) return;
+    let occIdx = null;
+    if (!m._stableKey && !hasReliableMediaId(m) && !(m.sha256 || m.contentHash) && (safeHttpHref(m.url) || m.url)) {
+      const base = getMutableMediaBaseKey(m, traceScope);
+      occIdx = mutableBaseCounts.get(base) || 0;
+      mutableBaseCounts.set(base, occIdx + 1);
+    }
+    const key = getMediaStableKey(m, idx, traceScope, occIdx);
+    if (!key) return;
+    const existingByKey = itemByKey.get(key);
+    if (existingByKey) {
+      const nextDirect = safeHttpHref(m.url);
+      if (nextDirect && !safeHttpHref(existingByKey.url) && getMediaDigest(existingByKey) === getMediaDigest(m)) {
+        existingByKey.url = nextDirect;
+      }
+      return;
+    }
+    if (isFallback && hasReliableMediaId(m) && !(m.sha256 || m.contentHash)) {
+      const existingNoHash = noHashItemByReliableId.get(m.mediaId);
+      if (existingNoHash) {
+        const nextDirect = safeHttpHref(m.url);
+        if (nextDirect && !safeHttpHref(existingNoHash.url) && getMediaDigest(existingNoHash) === getMediaDigest(m)) {
+          existingNoHash.url = nextDirect;
+        }
+        return;
+      }
+    }
+    if (!hasReliableMediaId(m) && !safeHttpHref(m.url) && !m.mediaId) return;
+    const entry = { ...m, _stableKey: key };
+    itemByKey.set(key, entry);
+    if (hasReliableMediaId(m) && !(m.sha256 || m.contentHash)) {
+      noHashItemByReliableId.set(m.mediaId, entry);
+    }
+    list.push(entry);
   };
-  for (const m of op.media || []) push(m);
+  (op.media || []).forEach((m, idx) => push(m, idx));
   // Cross-trace fallback: if Pass 2 / Retry didn't re-read an uploaded image, borrow from loaded session traces
-  for (const im of op.uploadedImages || []) {
+  (op.uploadedImages || []).forEach((im, imIdx) => {
     const matched = findOpeningMediaForRef(im, conv);
     if (matched) {
-      push({
-        ...matched,
-        stepIndex: 0,
-        tag: '输入原图',
-        tagKind: 'input',
-        label: `[输入原图] 图${im.index}: ${im.name}`,
-      });
+      push(
+        {
+          ...matched,
+          stepIndex: 0,
+          tag: '输入原图',
+          tagKind: 'input',
+          label: `[输入原图] 图${im.index}: ${im.name}`,
+        },
+        imIdx,
+        { isFallback: true },
+      );
     }
-  }
-  for (const f of op.attachedFiles || []) {
-    if (!f?.isImage) continue;
+  });
+  (op.attachedFiles || []).forEach((f, fIdx) => {
+    if (!f?.isImage) return;
     const matched = findOpeningMediaForRef(f, conv);
     if (matched) {
-      push({
-        ...matched,
-        stepIndex: 0,
-        tag: '输入原图',
-        tagKind: 'input',
-        label: `[输入原图] ${f.name}`,
-      });
+      push(
+        {
+          ...matched,
+          stepIndex: 0,
+          tag: '输入原图',
+          tagKind: 'input',
+          label: `[输入原图] ${f.name}`,
+        },
+        fIdx,
+        { isFallback: true },
+      );
     }
-  }
+  });
   return list;
 }
 
@@ -232,13 +594,32 @@ function bindCopyButton(btn) {
 function bindLightboxTrigger(el) {
   if (!el || el.dataset.lbBound === '1') return;
   el.dataset.lbBound = '1';
+  if (el.tagName !== 'BUTTON' && el.tagName !== 'A') {
+    if (!el.hasAttribute('tabindex')) el.tabIndex = 0;
+    if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+    el.addEventListener('keydown', (e) => {
+      if (e.target !== el) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        if (!el.dataset.lightboxUrl) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const group = el.dataset.lightboxGroup || 'all';
+        const pos = el.dataset.lightboxPos != null ? Number(el.dataset.lightboxPos) : -1;
+        const mediaId = el.dataset.lightboxMediaId || el.dataset.mediaId || '';
+        const key = el.dataset.lightboxKey || '';
+        openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap, { group, pos, mediaId, key, triggerEl: el });
+      }
+    });
+  }
   el.addEventListener('click', (e) => {
     if (e.target.closest('button[data-copy-text], a, [data-img-retry]')) return;
     if (!el.dataset.lightboxUrl) return;
     e.stopPropagation();
     const group = el.dataset.lightboxGroup || 'all';
     const pos = el.dataset.lightboxPos != null ? Number(el.dataset.lightboxPos) : -1;
-    openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap, { group, pos });
+    const mediaId = el.dataset.lightboxMediaId || el.dataset.mediaId || '';
+    const key = el.dataset.lightboxKey || '';
+    openLightbox(el.dataset.lightboxUrl, el.dataset.lightboxCap, { group, pos, mediaId, key, triggerEl: el });
   });
 }
 
@@ -266,6 +647,7 @@ function attachImgErrorFallback(imgEl) {
   imgEl.dataset.errBound = '1';
   imgEl.addEventListener('error', () => {
     const src = imgEl.getAttribute('src') || '';
+    const safeSrc = safeHttpHref(src);
     const mediaId = imgEl.dataset.mediaId || '';
     const container = imgEl.closest('.media-thumb, .compare-pane');
     if (!container || container.querySelector('.media-img-err-box')) return;
@@ -279,7 +661,7 @@ function attachImgErrorFallback(imgEl) {
       <div>❌ 图片加载失败</div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
         <button type="button" class="mini-link" data-img-retry="1">↻ 重试</button>
-        ${src ? `<a class="mini-link" href="${escapeHtml(src)}" target="_blank" rel="noopener">↗ 原图</a>` : ''}
+        ${safeSrc ? `<a class="mini-link" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener">↗ 原图</a>` : ''}
       </div>`;
     errBox.querySelector('[data-img-retry]')?.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -288,36 +670,49 @@ function attachImgErrorFallback(imgEl) {
         delete state.mediaMap[mediaId];
         if (container.classList.contains('media-thumb')) {
           container.dataset.mediaSlot = mediaId;
-          container.dataset.mediaCap = imgEl.alt || mediaId;
+          container.dataset.mediaId = mediaId;
+          container.dataset.mediaCap = imgEl.alt || container.dataset.lightboxCap || mediaId;
+          if (imgEl.dataset.lightboxKey || container.dataset.lightboxKey) {
+            container.dataset.mediaKey = imgEl.dataset.lightboxKey || container.dataset.lightboxKey;
+          }
         } else if (container.classList.contains('compare-pane')) {
           container.dataset.compareSlot = mediaId;
+          container.dataset.mediaId = mediaId;
           container.dataset.compareCap = imgEl.dataset.lightboxCap || mediaId;
           container.dataset.comparePos = imgEl.dataset.lightboxPos || '0';
+          if (imgEl.dataset.lightboxKey) {
+            container.dataset.compareKey = imgEl.dataset.lightboxKey;
+          }
         }
         imgEl.remove();
         await resolveMediaForActive([mediaId]);
       } else if (src) {
+        // Reload direct/signed CDN URL without mutating query parameters (preserves signed URL validity)
         errBox.remove();
-        imgEl.style.display = '';
+        const freshImg = document.createElement('img');
+        freshImg.alt = imgEl.alt || '';
+        if (imgEl.loading) freshImg.loading = imgEl.loading;
+        if (imgEl.dataset.lightboxUrl) freshImg.dataset.lightboxUrl = src;
+        if (imgEl.dataset.lightboxCap) freshImg.dataset.lightboxCap = imgEl.dataset.lightboxCap;
+        if (imgEl.dataset.lightboxGroup) freshImg.dataset.lightboxGroup = imgEl.dataset.lightboxGroup;
+        if (imgEl.dataset.lightboxPos != null) freshImg.dataset.lightboxPos = imgEl.dataset.lightboxPos;
+        if (imgEl.dataset.lightboxKey) freshImg.dataset.lightboxKey = imgEl.dataset.lightboxKey;
         if (container.classList.contains('media-thumb')) {
           container.dataset.lightboxUrl = src;
         }
-        try {
-          const u = new URL(src);
-          u.searchParams.set('_zlf_r', String(Date.now()));
-          imgEl.src = u.toString();
-        } catch {
-          imgEl.src = src;
-        }
+        attachImgErrorFallback(freshImg);
+        if (freshImg.dataset.lightboxUrl) bindLightboxTrigger(freshImg);
+        imgEl.replaceWith(freshImg);
+        freshImg.src = src;
       }
     });
     imgEl.insertAdjacentElement('afterend', errBox);
   });
 }
 
-function renderMediaMetaBadgeIntoContainer(container, url) {
+function renderMediaMetaBadgeIntoContainer(container, url, digest = '') {
   if (!container || !url) return;
-  const html = renderMediaMetaBadge(url);
+  const html = renderMediaMetaBadge(url, digest);
   if (!html) return;
   const existing = container.querySelector('.media-meta-row');
   const tmp = document.createElement('div');
@@ -338,8 +733,10 @@ function patchMediaMetaInDom(resolvedMetaMap) {
   stage.querySelectorAll('.media-thumb[data-lightbox-url]').forEach((el) => {
     const url = el.dataset.lightboxUrl;
     const clean = cleanMediaMetaUrl(url, stripQuery);
-    if (clean && resolvedMetaMap[clean]?.hasData) {
-      renderMediaMetaBadgeIntoContainer(el, url);
+    const digest = extractKeyHash(el.dataset.lightboxKey || el.dataset.mediaKey || '');
+    const metaKey = makeMediaMetaCacheKey(clean, digest);
+    if (metaKey && resolvedMetaMap[metaKey]?.hasData) {
+      renderMediaMetaBadgeIntoContainer(el, url, digest);
     }
   });
   stage.querySelectorAll('.compare-pane').forEach((pane) => {
@@ -347,8 +744,10 @@ function patchMediaMetaInDom(resolvedMetaMap) {
     if (!img) return;
     const url = img.dataset.lightboxUrl;
     const clean = cleanMediaMetaUrl(url, stripQuery);
-    if (clean && resolvedMetaMap[clean]?.hasData) {
-      renderMediaMetaBadgeIntoContainer(pane, url);
+    const digest = extractKeyHash(img.dataset.lightboxKey || pane.dataset.compareKey || '');
+    const metaKey = makeMediaMetaCacheKey(clean, digest);
+    if (metaKey && resolvedMetaMap[metaKey]?.hasData) {
+      renderMediaMetaBadgeIntoContainer(pane, url, digest);
     }
   });
 }
@@ -358,19 +757,23 @@ function patchMediaInDom(resolvedMap) {
   const stage = document.getElementById('stage');
   if (!stage) return;
 
-  // 1. Patch unresolved .media-thumb placeholders in-place (Conversation + Gallery)
+  // 1. Patch unresolved .media-thumb placeholders in-place (Conversation + Gallery), verifying version digest!
   stage.querySelectorAll('.media-thumb[data-media-slot]').forEach((el) => {
     const mid = el.dataset.mediaSlot;
     if (!mid || !(mid in resolvedMap)) return;
     const res = resolvedMap[mid];
-    const cap = el.dataset.mediaCap || mid;
+    if (!domKeyMatchesVersionHash(el.dataset.mediaKey || el.dataset.lightboxKey || '', res?.versionHash)) return;
+    const cap = el.dataset.mediaCap || el.dataset.lightboxCap || mid;
     const ph = el.querySelector('.media-placeholder');
     if (res?.url) {
       el.removeAttribute('data-media-slot');
       el.removeAttribute('data-retry-media');
       el.removeAttribute('title');
+      el.dataset.mediaId = mid;
       el.dataset.lightboxUrl = res.url;
       el.dataset.lightboxCap = cap;
+      el.dataset.lightboxMediaId = mid;
+      if (el.dataset.mediaKey) el.dataset.lightboxKey = el.dataset.mediaKey;
       const img = document.createElement('img');
       img.src = res.url;
       img.alt = cap;
@@ -380,7 +783,7 @@ function patchMediaInDom(resolvedMap) {
       if (ph) ph.replaceWith(img);
       else el.insertBefore(img, el.querySelector('.media-thumb-cap') || null);
       bindLightboxTrigger(el);
-      renderMediaMetaBadgeIntoContainer(el, res.url);
+      renderMediaMetaBadgeIntoContainer(el, res.url, extractKeyHash(el.dataset.lightboxKey || el.dataset.mediaKey || ''));
     } else if (res?.error) {
       el.dataset.retryMedia = mid;
       el.title = '点击重新加载图片';
@@ -391,11 +794,12 @@ function patchMediaInDom(resolvedMap) {
     }
   });
 
-  // 2. Patch unresolved .compare-pane placeholders in-place (Gallery Compare)
+  // 2. Patch unresolved .compare-pane placeholders in-place (Gallery Compare), verifying version digest!
   stage.querySelectorAll('.compare-pane[data-compare-slot]').forEach((pane) => {
     const mid = pane.dataset.compareSlot;
     if (!mid || !(mid in resolvedMap)) return;
     const res = resolvedMap[mid];
+    if (!domKeyMatchesVersionHash(pane.dataset.compareKey || '', res?.versionHash)) return;
     const cap = pane.dataset.compareCap || mid;
     const pos = pane.dataset.comparePos || '0';
     const ph = pane.querySelector('.media-placeholder');
@@ -403,18 +807,21 @@ function patchMediaInDom(resolvedMap) {
       pane.removeAttribute('data-compare-slot');
       pane.removeAttribute('data-retry-media');
       pane.removeAttribute('title');
+      pane.dataset.mediaId = mid;
       const img = document.createElement('img');
       img.src = res.url;
       img.dataset.lightboxUrl = res.url;
       img.dataset.lightboxCap = cap;
       img.dataset.lightboxGroup = 'compare';
       img.dataset.lightboxPos = pos;
+      img.dataset.lightboxMediaId = mid;
+      if (pane.dataset.compareKey) img.dataset.lightboxKey = pane.dataset.compareKey;
       img.dataset.mediaId = mid;
       attachImgErrorFallback(img);
       bindLightboxTrigger(img);
       if (ph) ph.replaceWith(img);
       else pane.insertBefore(img, pane.firstChild);
-      renderMediaMetaBadgeIntoContainer(pane, res.url);
+      renderMediaMetaBadgeIntoContainer(pane, res.url, extractKeyHash(pane.dataset.compareKey || ''));
     } else if (res?.error) {
       pane.dataset.retryMedia = mid;
       pane.title = '点击重新加载图片';
@@ -425,11 +832,12 @@ function patchMediaInDom(resolvedMap) {
     }
   });
 
-  // 3. Patch opening input image pills in-place
+  // 3. Patch opening input image pills in-place, verifying version digest!
   stage.querySelectorAll('[data-media-pill]').forEach((pillEl) => {
     const mid = pillEl.dataset.mediaPill;
     if (!mid || !(mid in resolvedMap)) return;
     const res = resolvedMap[mid];
+    if (!domKeyMatchesVersionHash(pillEl.dataset.pillKey || pillEl.dataset.lightboxKey || '', res?.versionHash)) return;
     const label = pillEl.dataset.pillLabel || mid;
     const tone = pillEl.dataset.pillTone || 'teal';
     const cap = pillEl.dataset.pillCap || label;
@@ -440,6 +848,9 @@ function patchMediaInDom(resolvedMap) {
       btn.className = `pill pill-${tone} pill-clickable`;
       btn.dataset.lightboxUrl = res.url;
       btn.dataset.lightboxCap = cap;
+      btn.dataset.lightboxMediaId = mid;
+      if (pillEl.dataset.pillKey) btn.dataset.lightboxKey = pillEl.dataset.pillKey;
+      btn.dataset.mediaId = mid;
       btn.title = `点击放大查看输入原图${pathTip ? ` · ${pathTip}` : ''}`;
       btn.textContent = `${label} 🔍`;
       bindLightboxTrigger(btn);
@@ -453,6 +864,7 @@ function patchMediaInDom(resolvedMap) {
       btn.dataset.pillLabel = label;
       btn.dataset.pillTone = tone;
       btn.dataset.pillCap = cap;
+      if (pillEl.dataset.pillKey) btn.dataset.pillKey = pillEl.dataset.pillKey;
       btn.dataset.pillPath = pathTip;
       btn.title = `${res.error} — 点击重试加载${pathTip ? ` · ${pathTip}` : ''}`;
       btn.textContent = `${label} ↻`;
@@ -461,68 +873,288 @@ function patchMediaInDom(resolvedMap) {
     }
   });
 
-  // 4. Keep open Lightbox synced if new images resolved
+  // 4. Renew already-rendered copies sharing a renewed mediaId (thumbs, compare panes, opening pills), verifying version digest!
+  stage.querySelectorAll('.media-thumb[data-media-id]:not([data-media-slot])').forEach((el) => {
+    const mid = el.dataset.mediaId;
+    const res = mid ? resolvedMap[mid] : null;
+    if (!res?.url) return;
+    if (!domKeyMatchesVersionHash(el.dataset.lightboxKey || el.dataset.mediaKey || '', res.versionHash)) return;
+    el.dataset.lightboxUrl = res.url;
+    el.dataset.lightboxMediaId = mid;
+    el.querySelector('.media-img-err-box')?.remove();
+    const img = el.querySelector('img');
+    if (img && (img.getAttribute('src') !== res.url || img.style.display === 'none')) {
+      img.style.display = '';
+      img.src = res.url;
+    }
+    bindLightboxTrigger(el);
+    renderMediaMetaBadgeIntoContainer(el, res.url);
+  });
+  stage.querySelectorAll('.compare-pane[data-media-id]:not([data-compare-slot])').forEach((pane) => {
+    const mid = pane.dataset.mediaId;
+    const res = mid ? resolvedMap[mid] : null;
+    if (!res?.url) return;
+    const img = pane.querySelector('img');
+    const domKey = img?.dataset?.lightboxKey || pane.dataset.compareKey || '';
+    if (!domKeyMatchesVersionHash(domKey, res.versionHash)) return;
+    pane.querySelector('.media-img-err-box')?.remove();
+    if (img) {
+      img.dataset.lightboxUrl = res.url;
+      img.dataset.lightboxMediaId = mid;
+      if (img.getAttribute('src') !== res.url || img.style.display === 'none') {
+        img.style.display = '';
+        img.src = res.url;
+      }
+      bindLightboxTrigger(img);
+    }
+    renderMediaMetaBadgeIntoContainer(pane, res.url, extractKeyHash(domKey));
+  });
+  stage.querySelectorAll('button[data-lightbox-url][data-media-id]').forEach((btn) => {
+    const mid = btn.dataset.mediaId;
+    const res = mid ? resolvedMap[mid] : null;
+    if (res?.url && domKeyMatchesVersionHash(btn.dataset.lightboxKey || btn.dataset.pillKey || '', res.versionHash)) {
+      btn.dataset.lightboxUrl = res.url;
+      btn.dataset.lightboxMediaId = mid;
+    }
+  });
+
+  // 5. Keep open Lightbox synced (rebuild both allItems & compareItems and preserve current slide)
   const lb = document.getElementById('lightbox');
   if (lb && !lb.hidden) {
-    state.lightbox.allItems = buildResolvedAllLightboxItems();
-    renderLightboxCurrent();
+    syncOpenLightboxItems(resolvedMap);
   }
 }
 
+function collectActiveSignedMediaItems() {
+  const items = [];
+  const walkSteps = (c) => {
+    if (!c) return;
+    for (const st of c.steps || []) {
+      for (const m of st.generation?.newMedia || []) {
+        if (m) items.push(m);
+      }
+      for (const tool of st.tools || []) {
+        for (const m of tool.media || []) {
+          if (m) items.push(m);
+        }
+        if (tool.subagentConversation) {
+          walkSteps(tool.subagentConversation);
+        }
+      }
+    }
+  };
+  for (const conv of activeConversations()) {
+    const op = conv.opening;
+    for (const m of [...collectOpeningDisplayMedia(conv), ...(conv.allMedia || [])]) {
+      if (m) items.push(m);
+    }
+    for (const im of op?.uploadedImages || []) {
+      const matched = findOpeningMediaForRef(im, conv);
+      if (matched || im) items.push(matched || im);
+    }
+    for (const f of op?.attachedFiles || []) {
+      if (!f?.isImage) continue;
+      const matched = findOpeningMediaForRef(f, conv);
+      if (matched || f) items.push(matched || f);
+    }
+    walkSteps(conv);
+  }
+  return items;
+}
+
+function syncMediaVersionsForActive() {
+  const digestsById = new Map();
+  const directByVersion = new Map();
+  // Collect digests across ALL active media entries (INCLUDING direct-URL entries!) so a mixed snapshot
+  // containing `(M, h1, directUrl)` + `(M, h2, no directUrl)` marks M conflicting instead of mis-signing h2 with h1's URL!
+  for (const m of collectActiveSignedMediaItems()) {
+    if (!m?.mediaId) continue;
+    const digest = getMediaDigest(m);
+    let set = digestsById.get(m.mediaId);
+    if (!set) {
+      set = new Set();
+      digestsById.set(m.mediaId, set);
+    }
+    set.add(digest);
+    const safeUrl = safeHttpHref(m.url);
+    if (safeUrl && hasReliableMediaId(m) && digest) {
+      const vk = `${m.mediaId}|${digest}`;
+      if (!directByVersion.has(vk)) directByVersion.set(vk, safeUrl);
+    }
+  }
+  state.mediaDirectUrlByVersion = directByVersion;
+  const nextConflicting = new Set();
+  for (const [mid, digestSet] of digestsById.entries()) {
+    if (digestSet.size > 1) {
+      // Backend RESOLVE_MEDIA signs only by bare mediaId; when the SAME active snapshot contains 2+
+      // conflicting content digests for the same ID, mark it unresolvable instead of painting one version onto both!
+      nextConflicting.add(mid);
+      delete state.mediaMap[mid];
+      state.mediaReqSeqById.set(mid, (state.mediaReqSeqById.get(mid) || 0) + 1);
+      state.mediaInFlightById.delete(mid);
+      state.mediaVersionById.delete(mid);
+      continue;
+    }
+    const [digest] = digestSet;
+    const prevKnown = state.mediaVersionById.get(mid);
+    const cached = state.mediaMap[mid];
+    const digestChanged = prevKnown !== undefined && prevKnown !== digest;
+    const cacheMismatch = Boolean(cached && cached.versionHash !== undefined && cached.versionHash !== digest);
+    if (digestChanged || cacheMismatch) {
+      delete state.mediaMap[mid];
+      state.mediaReqSeqById.set(mid, (state.mediaReqSeqById.get(mid) || 0) + 1);
+      state.mediaInFlightById.delete(mid);
+    }
+    state.mediaVersionById.set(mid, digest);
+  }
+  state.mediaConflictingIds = nextConflicting;
+}
+
 async function resolveMediaForActive(explicitIds = null) {
-  const seq = state.loadSeq;
+  const reqTargetGen = state.targetGen;
+  const reqEnvId = state.envId;
+  const reqBaseUrl = state.baseUrl;
+  const reqProjectId = state.projectId;
+  const reqConfigVersion = state.activeConfigVersion;
+  const reqProjectSlotIdx = state.activeProjectSlotIdx;
+  const isExplicitRetry = Array.isArray(explicitIds) && explicitIds.length > 0;
+  syncMediaVersionsForActive();
   const missingSet = new Set();
-  if (Array.isArray(explicitIds) && explicitIds.length > 0) {
+  if (isExplicitRetry) {
     for (const id of explicitIds) {
-      if (id) {
+      if (id && !state.mediaConflictingIds.has(id)) {
         delete state.mediaMap[id];
         missingSet.add(id);
       }
     }
   } else {
-    // Prioritize opening user-input images first so they render immediately
-    for (const conv of activeConversations()) {
-      for (const m of [...collectOpeningDisplayMedia(conv), ...(conv.allMedia || [])]) {
-        if (!m.url && m.mediaId && !state.mediaMap[m.mediaId]?.url) {
-          missingSet.add(m.mediaId);
-        }
+    // Prioritize opening user-input images & pills first, plus allMedia, tool.media, and generation.newMedia;
+    // skip conflicting multi-digest IDs, IDs already in-flight, OR IDs already in manual-retry error state for the SAME digest!
+    const shouldQueue = (m) => {
+      const mid = m?.mediaId;
+      if (!mid || getDirectMediaUrl(m) || state.mediaConflictingIds.has(mid)) return false;
+      const cached = state.mediaMap[mid];
+      const versionOk = isResolvedMediaVersionCompatible(m, cached);
+      if (versionOk && (safeHttpHref(cached?.url) || cached?.error)) return false;
+      if (state.mediaInFlightById.has(mid)) return false;
+      return true;
+    };
+    for (const m of collectActiveSignedMediaItems()) {
+      if (shouldQueue(m)) {
+        missingSet.add(m.mediaId);
       }
     }
   }
   const missing = Array.from(missingSet);
-  if (missing.length === 0 || !state.projectId) return;
+  if (missing.length === 0 || !reqProjectId) return;
 
-  // Chunk into batches of 8 so long traces show images progressively instead of blocking until all finish,
-  // and patch resolved items in-place without wiping #stage.innerHTML / scroll / expanded panels!
+  // Pre-register per-mediaId generation seq, content digest & generation-tagged in-flight tokens BEFORE awaiting any chunk,
+  // so stale Side Panel requests OR older media-digest responses can NEVER overwrite a newer target or newer digest!
+  const batchSeqById = new Map();
+  const batchTokenById = new Map();
+  const batchVersionById = new Map();
+  for (const id of missing) {
+    const nextSeq = (state.mediaReqSeqById.get(id) || 0) + 1;
+    const token = `${reqTargetGen}:${nextSeq}`;
+    state.mediaReqSeqById.set(id, nextSeq);
+    state.mediaInFlightById.set(id, token);
+    batchSeqById.set(id, nextSeq);
+    batchTokenById.set(id, token);
+    batchVersionById.set(id, state.mediaVersionById.get(id) ?? '');
+  }
+
+  // Chunk into batches of 8 so long traces show images progressively instead of blocking until all finish
   const chunkSize = 8;
-  for (let i = 0; i < missing.length; i += chunkSize) {
-    if (seq !== state.loadSeq) return;
-    const chunk = missing.slice(i, i + chunkSize);
-    try {
-      const res = await sendMsg({
-        type: 'RESOLVE_MEDIA',
-        baseUrl: state.baseUrl,
-        projectId: state.projectId,
-        mediaIds: chunk,
+  try {
+    for (let i = 0; i < missing.length; i += chunkSize) {
+      if (reqTargetGen !== state.targetGen) return;
+      const rawChunk = missing.slice(i, i + chunkSize);
+      const chunk = rawChunk.filter((id) => {
+        if (state.mediaReqSeqById.get(id) !== batchSeqById.get(id)) return false;
+        if ((state.mediaVersionById.get(id) ?? '') !== batchVersionById.get(id)) return false;
+        const cached = state.mediaMap[id];
+        if (!isExplicitRetry && safeHttpHref(cached?.url) && cached?.versionHash === batchVersionById.get(id)) return false;
+        return true;
       });
-      if (seq !== state.loadSeq) return;
-      const chunkMap = res || {};
-      Object.assign(state.mediaMap, chunkMap);
-      patchMediaInDom(chunkMap);
-      if (Object.values(chunkMap).some((v) => v?.url)) {
-        void resolveMediaMetaForActive();
+      if (chunk.length === 0) continue;
+      try {
+        const res = await sendMsg({
+          type: 'RESOLVE_MEDIA',
+          envId: reqEnvId || undefined,
+          baseUrl: reqBaseUrl,
+          projectId: reqProjectId,
+          ...(reqProjectSlotIdx != null ? { projectSlotIdx: reqProjectSlotIdx } : {}),
+          ...(reqConfigVersion != null ? { configVersion: reqConfigVersion } : {}),
+          mediaIds: chunk,
+        });
+        if (reqTargetGen !== state.targetGen) return;
+        const chunkMap = {};
+        for (const id of chunk) {
+          if (state.mediaReqSeqById.get(id) !== batchSeqById.get(id)) continue;
+          const verHash = batchVersionById.get(id) ?? '';
+          if ((state.mediaVersionById.get(id) ?? '') !== verHash) continue;
+          const rawEntry = res?.[id];
+          const safeUrl = safeHttpHref(rawEntry?.url);
+          if (safeUrl) {
+            chunkMap[id] = { ...rawEntry, mediaId: id, url: safeUrl, error: null, versionHash: verHash };
+          } else if (rawEntry?.url) {
+            chunkMap[id] = { mediaId: id, url: '', error: '媒体返回非法协议地址', versionHash: verHash };
+          } else {
+            chunkMap[id] = { mediaId: id, url: '', error: rawEntry?.error || '未返回媒体地址', versionHash: verHash };
+          }
+        }
+        if (Object.keys(chunkMap).length === 0) continue;
+        Object.assign(state.mediaMap, chunkMap);
+        patchMediaInDom(chunkMap);
+        if (Object.values(chunkMap).some((v) => v?.url)) {
+          void resolveMediaMetaForActive();
+        }
+      } catch (err) {
+        if (reqTargetGen !== state.targetGen) return;
+        const errMsg = err?.message || '媒体请求失败';
+        const errMap = {};
+        for (const id of chunk) {
+          if (state.mediaReqSeqById.get(id) !== batchSeqById.get(id)) continue;
+          const verHash = batchVersionById.get(id) ?? '';
+          if ((state.mediaVersionById.get(id) ?? '') !== verHash) continue;
+          errMap[id] = { mediaId: id, url: '', error: errMsg, versionHash: verHash };
+        }
+        if (Object.keys(errMap).length === 0) continue;
+        Object.assign(state.mediaMap, errMap);
+        patchMediaInDom(errMap);
+      } finally {
+        if (reqTargetGen === state.targetGen) {
+          for (const id of rawChunk) {
+            if (state.mediaInFlightById.get(id) === batchTokenById.get(id)) {
+              state.mediaInFlightById.delete(id);
+            }
+          }
+        }
       }
-    } catch {
-      // non-fatal
+    }
+  } finally {
+    if (reqTargetGen === state.targetGen) {
+      for (const [id, myToken] of batchTokenById.entries()) {
+        if (state.mediaInFlightById.get(id) === myToken) {
+          state.mediaInFlightById.delete(id);
+        }
+      }
     }
   }
 }
 
-function getMediaMetaForUrl(url) {
+function makeMediaMetaCacheKey(cleanUrl, digest = '') {
+  if (!cleanUrl) return '';
+  const d = String(digest || '').trim();
+  return d ? `${cleanUrl}|h:${d}` : cleanUrl;
+}
+
+function getMediaMetaForUrl(url, digest = '') {
   if (!url || !isMediaMetaEnabled(state.mediaMetaConfig)) return null;
   const clean = cleanMediaMetaUrl(url, state.mediaMetaConfig.stripQueryParams !== false);
   if (!clean) return null;
-  const meta = state.mediaMetaMap[clean];
+  const metaKey = makeMediaMetaCacheKey(clean, digest);
+  const meta = state.mediaMetaMap[metaKey];
   return meta && meta.hasData ? meta : null;
 }
 
@@ -538,8 +1170,8 @@ function buildMediaMetaTooltip(meta) {
   return parts.join('\n');
 }
 
-function renderMediaMetaBadge(url) {
-  const meta = getMediaMetaForUrl(url);
+function renderMediaMetaBadge(url, digest = '') {
+  const meta = getMediaMetaForUrl(url, digest);
   if (!meta) return '';
   const icon = meta.displayKind === 'workflow' ? '⚙' : '🧩';
   const cls = meta.displayKind === 'workflow' ? 'is-workflow' : 'is-scene';
@@ -563,7 +1195,10 @@ function extractTaskIdHintFromTool(tool) {
 async function resolveMediaMetaForActive() {
   const cfg = state.mediaMetaConfig;
   if (!isMediaMetaEnabled(cfg)) return;
-  const seq = state.loadSeq;
+  const reqTargetGen = state.targetGen;
+  const reqConfigVersion = state.activeConfigVersion;
+  const metaSeq = state.metaSeq;
+  const inFlight = state.mediaMetaInFlight;
 
   const candidates = new Map();
   for (const conv of activeConversations()) {
@@ -575,11 +1210,13 @@ async function resolveMediaMetaForActive() {
           const url = getMediaUrl(m);
           if (!url || !isEligibleForMediaMeta({ url, tagKind: m.tagKind }, cfg)) continue;
           const clean = cleanMediaMetaUrl(url, cfg.stripQueryParams !== false);
-          if (!clean || state.mediaMetaMap[clean] || state.mediaMetaInFlight.has(clean)) continue;
-          if (!candidates.has(clean)) {
-            candidates.set(clean, { url: clean, tagKind: m.tagKind, taskId: taskHint });
-          } else if (!candidates.get(clean).taskId && taskHint) {
-            candidates.get(clean).taskId = taskHint;
+          const digest = getMediaDigest(m);
+          const metaKey = makeMediaMetaCacheKey(clean, digest);
+          if (!metaKey || state.mediaMetaMap[metaKey] || inFlight.has(metaKey)) continue;
+          if (!candidates.has(metaKey)) {
+            candidates.set(metaKey, { metaKey, url: clean, digest, tagKind: m.tagKind, taskId: taskHint });
+          } else if (!candidates.get(metaKey).taskId && taskHint) {
+            candidates.get(metaKey).taskId = taskHint;
           }
         }
       }
@@ -589,9 +1226,11 @@ async function resolveMediaMetaForActive() {
       const url = getMediaUrl(m);
       if (!url || !isEligibleForMediaMeta({ url, tagKind: m.tagKind }, cfg)) continue;
       const clean = cleanMediaMetaUrl(url, cfg.stripQueryParams !== false);
-      if (!clean || state.mediaMetaMap[clean] || state.mediaMetaInFlight.has(clean)) continue;
-      if (!candidates.has(clean)) {
-        candidates.set(clean, { url: clean, tagKind: m.tagKind, taskId: '' });
+      const digest = getMediaDigest(m);
+      const metaKey = makeMediaMetaCacheKey(clean, digest);
+      if (!metaKey || state.mediaMetaMap[metaKey] || inFlight.has(metaKey)) continue;
+      if (!candidates.has(metaKey)) {
+        candidates.set(metaKey, { metaKey, url: clean, digest, tagKind: m.tagKind, taskId: '' });
       }
     }
   }
@@ -599,23 +1238,44 @@ async function resolveMediaMetaForActive() {
   const items = Array.from(candidates.values());
   if (items.length === 0) return;
 
-  for (const it of items) state.mediaMetaInFlight.add(it.url);
+  for (const it of items) inFlight.add(it.metaKey);
   const chunkSize = Math.max(2, Number(cfg.concurrency) || 2);
+  // Partition into chunks where no two items in the same chunk share an identical clean URL
+  // so versioned digests at the same URL never collide inside a single batch!
+  const chunks = [];
+  for (const it of items) {
+    let placed = false;
+    for (const c of chunks) {
+      if (c.length < chunkSize && !c.some((x) => x.url === it.url)) {
+        c.push(it);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) chunks.push([it]);
+  }
   try {
-    for (let i = 0; i < items.length; i += chunkSize) {
-      if (seq !== state.loadSeq) return;
-      const chunk = items.slice(i, i + chunkSize);
+    for (const chunk of chunks) {
+      if (reqTargetGen !== state.targetGen || metaSeq !== state.metaSeq) return;
       const res = await sendMsg({
         type: 'RESOLVE_MEDIA_META',
-        items: chunk,
+        items: chunk.map(({ url, digest, tagKind, taskId }) => ({
+          url,
+          ...(digest ? { digest } : {}),
+          tagKind,
+          taskId,
+        })),
+        ...(reqConfigVersion != null ? { configVersion: reqConfigVersion } : {}),
       });
-      if (seq !== state.loadSeq) return;
+      if (reqTargetGen !== state.targetGen || metaSeq !== state.metaSeq) return;
       const hits = {};
-      for (const [cleanUrl, data] of Object.entries(res || {})) {
-        if (!data?.error) {
-          state.mediaMetaMap[cleanUrl] = data;
+      for (const it of chunk) {
+        const data = res?.[it.metaKey] ?? res?.[it.url];
+        if (!data) continue;
+        if (!data.error) {
+          state.mediaMetaMap[it.metaKey] = data;
         }
-        if (data?.hasData) hits[cleanUrl] = data;
+        if (data.hasData) hits[it.metaKey] = data;
       }
       if (Object.keys(hits).length > 0) {
         patchMediaMetaInDom(hits);
@@ -628,37 +1288,92 @@ async function resolveMediaMetaForActive() {
   } catch {
     // non-fatal
   } finally {
-    for (const it of items) state.mediaMetaInFlight.delete(it.url);
+    for (const it of items) inFlight.delete(it.metaKey);
   }
 }
 
-async function ensureTraceLoaded(traceId, forceRefresh = false) {
-  if (!traceId) return null;
+async function ensureTraceLoaded(
+  traceId,
+  forceRefresh = false,
+  {
+    seq = state.loadSeq,
+    envId = state.envId,
+    baseUrl = state.baseUrl,
+    projectId = state.projectId,
+    projectSlotIdx = state.activeProjectSlotIdx,
+    preferredProjectId = state.preferredProjectId,
+    configVersion = null,
+    stagedTraces = null,
+  } = {},
+) {
+  if (!traceId || seq !== state.loadSeq) return null;
+  if (stagedTraces?.has(traceId)) {
+    return stagedTraces.get(traceId);
+  }
   if (!forceRefresh && state.loadedTraces.has(traceId)) {
     return state.loadedTraces.get(traceId);
   }
   const res = await sendMsg({
     type: 'LOAD_TRACE',
-    baseUrl: state.baseUrl,
-    projectId: state.projectId,
+    envId: envId || undefined,
+    baseUrl: baseUrl || undefined,
+    projectId: projectId || undefined,
+    ...(projectSlotIdx != null ? { projectSlotIdx } : {}),
+    preferredProjectId: !projectId && preferredProjectId ? preferredProjectId : undefined,
+    ...(configVersion != null ? { configVersion } : {}),
     traceId,
   });
+  if (seq !== state.loadSeq) return null;
+  if (stagedTraces) {
+    stagedTraces.set(traceId, res);
+    return res;
+  }
+  if (res.envId) state.envId = res.envId;
   state.baseUrl = res.baseUrl || state.baseUrl;
   state.projectId = res.project?.id || state.projectId;
   state.project = res.project || state.project;
+  if (res.configVersion != null) state.activeConfigVersion = res.configVersion;
+  if (res.projectSlotIdx !== undefined) state.activeProjectSlotIdx = res.projectSlotIdx;
   state.loadedTraces.set(traceId, res);
   return res;
 }
 
-async function loadTracesBatched(traceIds, forceRefresh = false, { onProgress = null, concurrency = 4 } = {}) {
+async function loadTracesBatched(
+  traceIds,
+  forceRefresh = false,
+  {
+    seq = state.loadSeq,
+    envId = state.envId,
+    baseUrl = state.baseUrl,
+    projectId = state.projectId,
+    projectSlotIdx = state.activeProjectSlotIdx,
+    preferredProjectId = state.preferredProjectId,
+    configVersion = null,
+    stagedTraces = null,
+    onProgress = null,
+    concurrency = 4,
+  } = {},
+) {
   const unique = Array.from(new Set(traceIds.filter(Boolean)));
   const total = unique.length;
   let done = 0;
   for (let i = 0; i < unique.length; i += concurrency) {
+    if (seq !== state.loadSeq) return;
     const batch = unique.slice(i, i + concurrency);
     await Promise.all(
       batch.map(async (id) => {
-        await ensureTraceLoaded(id, forceRefresh);
+        if (seq !== state.loadSeq) return;
+        await ensureTraceLoaded(id, forceRefresh, {
+          seq,
+          envId,
+          baseUrl,
+          projectId,
+          projectSlotIdx,
+          preferredProjectId,
+          configVersion,
+          stagedTraces,
+        });
+        if (seq !== state.loadSeq) return;
         done++;
         if (onProgress) onProgress(done, total);
       }),
@@ -666,104 +1381,1057 @@ async function loadTracesBatched(traceIds, forceRefresh = false, { onProgress = 
   }
 }
 
-async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, observationId, forceRefresh = false, silent = false }) {
-  const reqTarget = { baseUrl, projectId, sessionId, traceId, turnId, observationId };
-  const seq = ++state.loadSeq;
-  const stage = document.getElementById('stage');
-  const prevScrollTop = stage.scrollTop;
-  if (!silent) {
-    stage.innerHTML = `<div class="state-box"><div class="spinner"></div><div>正在从 Langfuse 加载 Trace 数据…</div></div>`;
-  }
+function detailsSnapshotKey(d) {
+  if (d.dataset?.detailsKey) return d.dataset.detailsKey;
+  const scopeEl = d.closest('[data-obs-id], [id]');
+  const scopeKey = scopeEl?.getAttribute('data-obs-id') || scopeEl?.id || 'root';
+  const cls = (d.className || 'plain').trim();
+  const sumKind = (d.querySelector('summary')?.textContent || '').trim().replace(/\d+/g, '#').slice(0, 28);
+  return `${scopeKey}|${cls}|${sumKind}`;
+}
 
-  if (baseUrl) state.baseUrl = baseUrl;
-  if (projectId) state.projectId = projectId;
-  if (sessionId) state.sessionId = sessionId;
+function captureSilentUiSnapshot(stage) {
+  if (!stage) return null;
+  const toolOpenState = new Map();
+  stage.querySelectorAll('.tool-body[id]').forEach((el) => {
+    toolOpenState.set(el.id, !el.hidden);
+  });
+  const expandedUserTexts = new Set();
+  stage.querySelectorAll('.user-text[id]').forEach((el) => {
+    if (!el.classList.contains('is-clamped')) expandedUserTexts.add(el.id);
+  });
+  const rubricFilterChecked = new Map();
+  stage.querySelectorAll('[data-rubric-only-defects]').forEach((chk) => {
+    rubricFilterChecked.set(chk.dataset.rubricOnlyDefects, Boolean(chk.checked));
+  });
+  const detailsOpenByKey = new Map();
+  const keyCounts = new Map();
+  stage.querySelectorAll('details').forEach((d) => {
+    const baseKey = detailsSnapshotKey(d);
+    const n = keyCounts.get(baseKey) || 0;
+    keyCounts.set(baseKey, n + 1);
+    detailsOpenByKey.set(`${baseKey}#${n}`, d.open);
+  });
+  return {
+    scrollTop: stage.scrollTop,
+    toolOpenState,
+    expandedUserTexts,
+    rubricFilterChecked,
+    detailsOpenByKey,
+  };
+}
 
-  try {
-    // 1. If we have traceId without sessionId, load trace first to discover its sessionId!
-    if (traceId && !state.sessionId) {
-      const trRes = await ensureTraceLoaded(traceId, forceRefresh);
-      if (seq !== state.loadSeq) return;
-      if (trRes?.conversation?.sessionId) {
-        state.sessionId = trRes.conversation.sessionId;
-      }
-      state.selectedTraceId = traceId;
+function restoreSilentUiSnapshot(stage, snap) {
+  if (!stage || !snap) return;
+  for (const [id, isOpen] of snap.toolOpenState.entries()) {
+    const el = document.getElementById(id);
+    if (el && el.classList.contains('tool-body')) {
+      el.hidden = !isOpen;
     }
+  }
+  for (const id of snap.expandedUserTexts) {
+    const el = document.getElementById(id);
+    if (el && el.classList.contains('is-clamped')) {
+      el.classList.remove('is-clamped');
+      const btn = stage.querySelector(`[data-expand-user-text="${CSS.escape(id)}"]`);
+      if (btn) btn.textContent = '收起用户输入';
+    }
+  }
+  for (const [tblId, checked] of (snap.rubricFilterChecked || new Map()).entries()) {
+    if (!checked) continue;
+    const chk = stage.querySelector(`[data-rubric-only-defects="${CSS.escape(tblId)}"]`);
+    if (chk) {
+      chk.checked = true;
+      chk.dispatchEvent(new Event('change'));
+    }
+  }
+  const keyCounts = new Map();
+  stage.querySelectorAll('details').forEach((d) => {
+    const baseKey = detailsSnapshotKey(d);
+    const n = keyCounts.get(baseKey) || 0;
+    keyCounts.set(baseKey, n + 1);
+    const key = `${baseKey}#${n}`;
+    if (snap.detailsOpenByKey.has(key)) {
+      d.open = snap.detailsOpenByKey.get(key);
+    }
+  });
+  if (snap.scrollTop > 0) {
+    stage.scrollTop = snap.scrollTop;
+  }
+}
 
-    // 2. If we have sessionId, load all turns/traces in that session
-    if (state.sessionId) {
+function resolveExplicitTraceOwnership(loadedRes, currentSessionId = '') {
+  const convObj = loadedRes?.conversation;
+  const hasSessionField = Boolean(convObj && Object.prototype.hasOwnProperty.call(convObj, 'sessionId'));
+  const declaredSid = hasSessionField ? String(convObj.sessionId || '').trim() : '';
+  const discoveredPid = loadedRes?.project?.id || '';
+  const resolvedSessionId = hasSessionField ? declaredSid : String(currentSessionId || '').trim();
+  const explicitlyNoSession = Boolean(hasSessionField && !declaredSid);
+  return { hasSessionField, declaredSid, discoveredPid, resolvedSessionId, explicitlyNoSession };
+}
+
+function isTraceDriftedFromSession(loadedRes, expectedSid, expectedPid = '') {
+  if (!loadedRes || !expectedSid) return false;
+  const { hasSessionField, declaredSid, discoveredPid } = resolveExplicitTraceOwnership(loadedRes, expectedSid);
+  if (hasSessionField && declaredSid !== expectedSid) return true;
+  if (expectedPid && discoveredPid && discoveredPid !== expectedPid) return true;
+  return false;
+}
+
+function excludeTraceFromTurnsList(turnsList, excludedId) {
+  return (turnsList || [])
+    .map((t) => {
+      const kept = (t.traces || []).filter((tr) => tr.traceId !== excludedId);
+      if (kept.length === (t.traces || []).length) return t;
+      return {
+        ...t,
+        traces: kept,
+        totalLatency: kept.reduce((acc, tr) => acc + (Number(tr.latency) || 0), 0),
+      };
+    })
+    .filter((t) => t.traces.length > 0);
+}
+
+function filterTurnsByCachedOwnership(
+  turnsList,
+  expectedSid,
+  expectedPid = '',
+  expectedEnvId = '',
+  expectedBaseUrl = '',
+  stagedTraces = null,
+) {
+  if (!expectedSid || !Array.isArray(turnsList) || turnsList.length === 0) return turnsList || [];
+  let filtered = turnsList;
+  for (const turn of turnsList) {
+    for (const tr of turn.traces || []) {
+      const cached = stagedTraces?.get(tr.traceId) || state.loadedTraces.get(tr.traceId);
+      if (!cached) continue;
+      if (expectedEnvId && cached.envId && cached.envId !== expectedEnvId) continue;
+      if (expectedBaseUrl && cached.baseUrl && cached.baseUrl !== expectedBaseUrl) continue;
+      if (expectedPid && cached.project?.id && cached.project.id !== expectedPid) continue;
+      if (isTraceDriftedFromSession(cached, expectedSid, expectedPid)) {
+        filtered = excludeTraceFromTurnsList(filtered, tr.traceId);
+      }
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Non-blocking auxiliary Session navigation hydration for explicit single-trace views:
+ * - Deduplicates identical in-flight requests so silent refreshes of the SAME trace don't discard valid nav responses.
+ * - Re-checks the trace's CURRENT committed body before mutating ownership so a late verifyMembership response can never
+ *   revoke a newer body's explicit `sessionId`.
+ * - Excludes any trace whose fresh cached body already explicitly denied membership in this Session.
+ * - When Session membership changes, re-renders opening media/buttons/thumbnails, syncs any open Lightbox, and resolves newly eligible media.
+ */
+async function hydrateAuxSessionNavigation({
+  targetGen,
+  envId,
+  baseUrl,
+  projectId,
+  projectSlotIdx = null,
+  configVersion = null,
+  sessionId,
+  activeTraceId,
+  turnIdHint = '',
+  verifyMembership = false,
+  forceRefresh = false,
+}) {
+  if (!sessionId) return;
+  const condSig = `${targetGen}|${envId || ''}|${baseUrl || ''}|${projectId || ''}|${sessionId}|${activeTraceId}|${verifyMembership ? 'v' : 'n'}`;
+  if (condSig !== state.auxNavLastConditionSig) {
+    state.auxNavEpoch++;
+    state.auxNavLastConditionSig = condSig;
+  }
+  const myEpoch = state.auxNavEpoch;
+  const navKey = `${myEpoch}|${condSig}`;
+  if (state.auxNavInFlight && state.auxNavInFlight.key === navKey) {
+    return state.auxNavInFlight.promise;
+  }
+  const promise = (async () => {
+    try {
       const sessRes = await sendMsg({
         type: 'LOAD_SESSION',
-        baseUrl: state.baseUrl || undefined,
-        projectId: state.projectId || undefined,
-        sessionId: state.sessionId,
+        envId: envId || undefined,
+        baseUrl: baseUrl || undefined,
+        projectId: projectId || undefined,
+        ...(projectSlotIdx != null ? { projectSlotIdx } : {}),
+        ...(configVersion != null ? { configVersion } : {}),
+        sessionId,
         forceRefresh,
       });
-      if (seq !== state.loadSeq) return;
-      state.baseUrl = sessRes.baseUrl || state.baseUrl;
-      state.project = sessRes.project || state.project;
-      state.projectId = sessRes.project?.id || state.projectId;
-      state.sessionUrl = sessRes.sessionUrl || '';
-      state.turns = sessRes.turns || [];
-
-      if (turnId) {
-        const t = state.turns.find((x) => x.turnId === turnId);
-        if (t && t.traces.length > 0) {
-          state.selectedTurnId = t.turnId;
-          state.combineSessionMode = false;
-          state.combineTurnMode = !traceId && t.traces.length > 1;
-          state.selectedTraceId = traceId || t.traces[0].traceId;
-        }
-      } else if (traceId) {
-        state.combineSessionMode = false;
-        state.combineTurnMode = false;
-        state.selectedTraceId = traceId;
-        const ownerTurn = state.turns.find((t) => t.traces.some((tr) => tr.traceId === traceId));
-        if (ownerTurn) {
-          state.selectedTurnId = ownerTurn.turnId;
-        }
+      if (targetGen !== state.targetGen || myEpoch !== state.auxNavEpoch) return;
+      if (
+        state.selectedTraceId !== activeTraceId ||
+        state.combineSessionMode ||
+        state.combineTurnMode ||
+        (envId && state.envId && state.envId !== envId) ||
+        (projectId && state.projectId && state.projectId !== projectId)
+      ) {
+        return;
       }
+      const liveTraceEntry = state.loadedTraces.get(activeTraceId);
+      const liveOwn = resolveExplicitTraceOwnership(liveTraceEntry, '');
+      if (verifyMembership) {
+        // Stale verifyMembership response must NEVER override a newer committed trace body that now explicitly declares sessionId!
+        if (!liveTraceEntry || liveOwn.hasSessionField) return;
+        const hintStillPending = isPendingSessionHintMatch(state.pendingSessionHint, {
+          envId: envId || state.envId,
+          baseUrl: baseUrl || state.baseUrl,
+          projectId: projectId || state.projectId,
+          traceId: activeTraceId,
+          sessionId,
+        });
+        if (!hintStillPending && state.sessionId !== sessionId) return;
+        if (state.sessionId && state.sessionId !== sessionId) return;
+      } else {
+        if (state.sessionId !== sessionId) return;
+        if (liveTraceEntry && (!liveOwn.hasSessionField || liveOwn.declaredSid !== sessionId)) return;
+      }
+      const sessPid = sessRes.project?.id || projectId || state.projectId || '';
+      const filteredTurns = filterTurnsByCachedOwnership(
+        sessRes.turns || [],
+        sessionId,
+        sessPid,
+        sessRes.envId || envId || state.envId,
+        sessRes.baseUrl || baseUrl || state.baseUrl,
+      );
+      const ownerTurn =
+        (turnIdHint && filteredTurns.find((x) => x.turnId === turnIdHint && (x.traces || []).some((tr) => tr.traceId === activeTraceId))) ||
+        filteredTurns.find((t) => (t.traces || []).some((tr) => tr.traceId === activeTraceId)) ||
+        null;
+      const prevSid = state.sessionId;
+      const prevTurnIdsSig = getAllSessionTraceIds().join(',');
+      if (verifyMembership) {
+        const sameProject = !state.projectId || !sessPid || sessPid === state.projectId;
+        if (!sameProject || !ownerTurn) {
+          // Trace body omitted sessionId and this Session's list does NOT contain it: do NOT adopt unverified Session!
+          state.pendingSessionHint = null;
+          if (state.sessionId === sessionId || state.turns.length > 0) {
+            const stage = document.getElementById('stage');
+            const snap = state.stageStatus === 'ready' ? captureSilentUiSnapshot(stage) : null;
+            state.sessionId = '';
+            state.sessionUrl = '';
+            state.turns = [];
+            state.selectedTurnId = '';
+            syncMediaVersionsForActive();
+            renderSidebar();
+            renderCompactNav();
+            renderHeaderAndMetrics();
+            if (state.stageStatus === 'ready') {
+              renderActiveView();
+              restoreSilentUiSnapshot(stage, snap);
+            }
+            const lbEl = document.getElementById('lightbox');
+            if (lbEl && !lbEl.hidden) {
+              syncOpenLightboxItems();
+            }
+            void resolveMediaForActive();
+            void resolveMediaMetaForActive();
+          }
+          return;
+        }
+        state.sessionId = sessionId;
+        state.pendingSessionHint = null;
+      }
+      if (sessRes.envId && !state.envId) state.envId = sessRes.envId;
+      state.sessionUrl = sessRes.sessionUrl || state.sessionUrl;
+      state.turns = filteredTurns;
+      state.selectedTurnId = ownerTurn ? ownerTurn.turnId : '';
+      const nextTurnIdsSig = getAllSessionTraceIds().join(',');
+      const membershipChanged = prevSid !== state.sessionId || prevTurnIdsSig !== nextTurnIdsSig;
+      if (membershipChanged) {
+        const stage = document.getElementById('stage');
+        const snap = state.stageStatus === 'ready' ? captureSilentUiSnapshot(stage) : null;
+        syncMediaVersionsForActive();
+        renderSidebar();
+        renderCompactNav();
+        renderHeaderAndMetrics();
+        if (state.stageStatus === 'ready') {
+          renderActiveView();
+          restoreSilentUiSnapshot(stage, snap);
+        }
+        const lbEl = document.getElementById('lightbox');
+        if (lbEl && !lbEl.hidden) {
+          syncOpenLightboxItems();
+        }
+        void resolveMediaForActive();
+        void resolveMediaMetaForActive();
+      } else {
+        renderSidebar();
+        renderCompactNav();
+        renderHeaderAndMetrics();
+      }
+    } catch {
+      // Non-fatal: single-trace view & exports remain intact and pendingSessionHint is preserved for retry/refresh
+    }
+  })();
+  state.auxNavInFlight = { key: navKey, promise, targetGen };
+  try {
+    return await promise;
+  } finally {
+    if (state.auxNavInFlight?.promise === promise) {
+      state.auxNavInFlight = null;
+    }
+  }
+}
 
-      if (!state.combineSessionMode && !state.selectedTraceId && state.turns.length > 0) {
-        // Default to latest turn; auto-combine turns with 2..8 traces (e.g. Pass 1 + Verifier + Retry),
-        // while keeping huge 20+ resume-approval turns instant to open with an explicit "串联 N 条" button.
-        const latest = state.turns[state.turns.length - 1];
-        state.selectedTurnId = latest.turnId;
-        state.combineTurnMode = latest.traces.length > 1 && latest.traces.length <= 8;
-        state.selectedTraceId = latest.traces[latest.traces.length - 1].traceId;
+function notifyDrawerLoadedState() {
+  if (state.mode !== 'drawer' || window.parent === window) return;
+  try {
+    window.parent.postMessage(
+      {
+        type: 'ZLF_DRAWER_STATE',
+        envId: state.envId || '',
+        projectId: state.projectId || '',
+        projectSlotIdx: state.activeProjectSlotIdx,
+        configVersion: state.activeConfigVersion,
+      },
+      '*',
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
+async function reloadTargetWithLatestConfig(baseTarget, { combineSessionMode = false } = {}) {
+  const freshTarget = {
+    ...baseTarget,
+    ...(combineSessionMode ? { combineSessionMode: true, traceId: '', turnId: '' } : {}),
+    configVersion: null,
+    projectSlotIdx: null,
+    forceRefresh: true,
+  };
+  resetTargetStateForReplacement();
+  try {
+    const cfg = await sendMsg({ type: 'GET_CONFIG' });
+    if (cfg) {
+      state.chatSites = Array.isArray(cfg.chatSites) ? cfg.chatSites : [];
+      state.mediaMetaConfig = cfg.mediaMeta || null;
+      if (cfg.preferences) {
+        state.jumpMode = cfg.preferences.defaultLangfuseJump || state.jumpMode;
+        state.autoRefreshIntervalSec = cfg.preferences.autoRefreshIntervalSec || state.autoRefreshIntervalSec;
       }
     }
+  } catch {
+    // Non-fatal: still load with latest SW credentials
+  }
+  await loadTarget(freshTarget);
+}
 
-    // 3. Load the required trace(s)
-    if (state.combineSessionMode && state.turns.length > 0) {
-      const allIds = getAllSessionTraceIds();
-      await loadTracesBatched(allIds, forceRefresh, {
-        onProgress: !silent
-          ? (done, total) => {
-              const prog = document.getElementById('loading-progress-text');
-              if (prog) prog.textContent = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
-            }
-          : null,
+async function loadTarget({
+  envId,
+  baseUrl,
+  projectId,
+  projectSlotIdx = null,
+  preferredProjectId,
+  sessionId,
+  traceId,
+  turnId,
+  observationId,
+  combineSessionMode = undefined,
+  allowTraceFallback = false,
+  configVersion = null,
+  forceRefresh = false,
+  silent = false,
+}) {
+  const initialConfigVer = parseOptionalConfigVersion(configVersion);
+  const initialProjectSlotIdx = parseOptionalSlotIdx(projectSlotIdx);
+  const requestedCombineSession =
+    combineSessionMode !== undefined ? Boolean(combineSessionMode) : Boolean(state.combineSessionMode);
+  const reqTarget = {
+    envId,
+    baseUrl,
+    projectId,
+    projectSlotIdx: initialProjectSlotIdx,
+    preferredProjectId,
+    sessionId,
+    traceId,
+    turnId,
+    observationId,
+    combineSessionMode: requestedCombineSession,
+    allowTraceFallback: Boolean(allowTraceFallback),
+    configVersion: initialConfigVer,
+  };
+  const seq = ++state.loadSeq;
+  if (!silent) {
+    state.foregroundLoading = true;
+    state.stageStatus = 'loading';
+    state.stageLoadingText = '正在从 Langfuse 加载 Trace 数据…';
+    state.stageError = null;
+    state.targetGen++;
+    state.metaSeq++;
+    state.mediaInFlightById.clear();
+    state.mediaMetaInFlight = new Set();
+    if (allowTraceFallback && sessionId && sessionId !== state.sessionId) {
+      state.confirmedSessionUuid = false;
+      state.confirmedSessionTarget = null;
+    }
+    state.lastReqTarget = { ...reqTarget };
+    syncExportButtons(true);
+  }
+  const stage = document.getElementById('stage');
+  if (!silent) {
+    renderStageLoadingBox(state.stageLoadingText);
+  }
+
+  let nextEnvId = envId || state.envId;
+  let nextBaseUrl = baseUrl || state.baseUrl;
+  let nextProjectId = projectId || state.projectId;
+  let nextPreferredProjectId = preferredProjectId || state.preferredProjectId;
+  let nextProject = state.project;
+  let nextConfigVersion = initialConfigVer ?? state.activeConfigVersion;
+  let nextProjectSlotIdx = initialProjectSlotIdx ?? state.activeProjectSlotIdx;
+  let nextSessionId = sessionId || state.sessionId;
+  let nextPendingSessionHint = null;
+  let nextConfirmedSessionUuid = state.confirmedSessionUuid;
+  let nextClearConfirmedSessionTarget = false;
+  let nextInvalidateAuxNav = false;
+  let nextSessionUrl = state.sessionUrl;
+  let nextTurns = state.turns;
+  let nextSelectedTurnId = state.selectedTurnId;
+  let nextSelectedTraceId = state.selectedTraceId;
+  let nextTraceSelectionPinned = state.traceSelectionPinned;
+  let nextTurnSelectionPinned = state.turnSelectionPinned;
+  let nextCombineSessionMode = requestedCombineSession;
+  let nextCombineTurnMode = state.combineTurnMode;
+  let effectiveTraceId = traceId || '';
+  const hasExplicitProjectId = Boolean(projectId);
+  if (effectiveTraceId) {
+    nextTraceSelectionPinned = true;
+    nextTurnSelectionPinned = false;
+  }
+
+  // Always stage fetched traces into a temporary Map so partial batch failures (manual OR silent)
+  // never overwrite or tear the previously committed snapshot used by MD/HTML export!
+  const stagedTraces = new Map();
+  const attemptedSessionNavKeys = new Set();
+  const makeNavKey = (pid, sid) => `${pid || ''}|${sid || ''}`;
+  const isUuidLike = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(v || ''));
+  const isDriftedFromSession = isTraceDriftedFromSession;
+  let pendingAuxNav = null;
+
+  try {
+    let sessionConfirmedProjectId = '';
+
+    // 1. Explicit Trace entry: load the Trace body FIRST, apply authoritative ownership immediately,
+    //    commit single-trace view & exports without blocking on auxiliary Session navigation, and hydrate
+    //    Session navigation asynchronously afterwards!
+    if (effectiveTraceId) {
+      const trRes = await ensureTraceLoaded(effectiveTraceId, forceRefresh, {
+        seq,
+        envId: nextEnvId,
+        baseUrl: nextBaseUrl,
+        projectId: nextProjectId,
+        projectSlotIdx: initialProjectSlotIdx,
+        preferredProjectId: nextPreferredProjectId,
+        configVersion: initialConfigVer,
+        stagedTraces,
       });
-    } else if (state.combineTurnMode && state.selectedTurnId) {
-      const turn = state.turns.find((t) => t.turnId === state.selectedTurnId);
-      if (turn) {
-        await loadTracesBatched(turn.traces.map((tr) => tr.traceId), forceRefresh);
+      if (seq !== state.loadSeq) return;
+      const { hasSessionField, declaredSid, discoveredPid, explicitlyNoSession } = resolveExplicitTraceOwnership(
+        trRes,
+        nextSessionId,
+      );
+      const prevCommittedPid = state.projectId || '';
+      const prevCommittedSid = state.sessionId || '';
+      if (trRes?.envId) nextEnvId = trRes.envId;
+      nextBaseUrl = trRes?.baseUrl || nextBaseUrl;
+      if (trRes?.project) {
+        nextProject = trRes.project;
+        nextProjectId = discoveredPid || nextProjectId;
       }
-    } else if (state.selectedTraceId) {
-      await ensureTraceLoaded(state.selectedTraceId, forceRefresh);
+      if (trRes?.configVersion != null) nextConfigVersion = trRes.configVersion;
+      if (trRes?.projectSlotIdx !== undefined) nextProjectSlotIdx = trRes.projectSlotIdx;
+      nextCombineSessionMode = false;
+      nextCombineTurnMode = false;
+      nextSelectedTraceId = effectiveTraceId;
+      nextTraceSelectionPinned = true;
+      nextTurnSelectionPinned = false;
+      if (explicitlyNoSession) {
+        nextSessionId = '';
+        nextPendingSessionHint = null;
+        nextClearConfirmedSessionTarget = true;
+        nextInvalidateAuxNav = true;
+        nextSessionUrl = '';
+        nextTurns = [];
+        nextSelectedTurnId = '';
+      } else if (hasSessionField && declaredSid) {
+        const ownerChanged =
+          !state.hasCommittedTarget ||
+          (nextProjectId && prevCommittedPid && nextProjectId !== prevCommittedPid) ||
+          declaredSid !== prevCommittedSid;
+        nextSessionId = declaredSid;
+        nextPendingSessionHint = null;
+        if (ownerChanged) {
+          nextClearConfirmedSessionTarget = true;
+          nextTurns = [];
+          nextSelectedTurnId = '';
+          nextSessionUrl = trRes?.langfuseSessionUrl || '';
+        } else {
+          // Read LIVE committed turns/sessionUrl after await so an aux-nav membership update committed
+          // while ensureTraceLoaded was in-flight is NEVER overwritten by a pre-await snapshot!
+          const liveTurns = state.turns;
+          nextTurns = liveTurns;
+          nextSessionUrl = trRes?.langfuseSessionUrl || state.sessionUrl;
+          const existingOwnerTurn =
+            (turnId && liveTurns.find((x) => x.turnId === turnId && (x.traces || []).some((tr) => tr.traceId === effectiveTraceId))) ||
+            liveTurns.find((t) => (t.traces || []).some((tr) => tr.traceId === effectiveTraceId)) ||
+            null;
+          nextSelectedTurnId = existingOwnerTurn ? existingOwnerTurn.turnId : '';
+        }
+        pendingAuxNav = {
+          envId: nextEnvId,
+          baseUrl: nextBaseUrl,
+          projectId: nextProjectId,
+          projectSlotIdx: nextProjectSlotIdx,
+          configVersion: nextConfigVersion,
+          sessionId: declaredSid,
+          activeTraceId: effectiveTraceId,
+          turnIdHint: turnId || '',
+          verifyMembership: false,
+          forceRefresh,
+        };
+      } else {
+        // Trace body OMITTED sessionId: treat deep-link sessionId strictly as an UNVERIFIED hint until
+        // same-project LOAD_SESSION confirms this Trace is actually a member of that Session!
+        const sessionHint = String(nextSessionId || '').trim();
+        const liveTurns = state.turns;
+        const alreadyVerifiedInTurns = Boolean(
+          state.hasCommittedTarget &&
+          sessionHint &&
+          prevCommittedSid === sessionHint &&
+          (!nextProjectId || !prevCommittedPid || nextProjectId === prevCommittedPid) &&
+          liveTurns.some((t) => (t.traces || []).some((tr) => tr.traceId === effectiveTraceId)),
+        );
+        if (alreadyVerifiedInTurns) {
+          nextSessionId = sessionHint;
+          nextTurns = liveTurns;
+          nextSessionUrl = trRes?.langfuseSessionUrl || state.sessionUrl;
+          const existingOwnerTurn =
+            (turnId && liveTurns.find((x) => x.turnId === turnId && (x.traces || []).some((tr) => tr.traceId === effectiveTraceId))) ||
+            liveTurns.find((t) => (t.traces || []).some((tr) => tr.traceId === effectiveTraceId)) ||
+            null;
+          nextSelectedTurnId = existingOwnerTurn ? existingOwnerTurn.turnId : '';
+        } else {
+          nextSessionId = '';
+          nextSessionUrl = '';
+          nextTurns = [];
+          nextSelectedTurnId = '';
+        }
+        if (sessionHint) {
+          nextPendingSessionHint = {
+            envId: nextEnvId || '',
+            baseUrl: nextBaseUrl || '',
+            projectId: nextProjectId || '',
+            traceId: effectiveTraceId,
+            sessionId: sessionHint,
+            turnId: turnId || '',
+          };
+          pendingAuxNav = {
+            envId: nextEnvId,
+            baseUrl: nextBaseUrl,
+            projectId: nextProjectId,
+            projectSlotIdx: nextProjectSlotIdx,
+            configVersion: nextConfigVersion,
+            sessionId: sessionHint,
+            activeTraceId: effectiveTraceId,
+            turnIdHint: turnId || '',
+            verifyMembership: true,
+            forceRefresh,
+          };
+        } else {
+          nextPendingSessionHint = null;
+        }
+      }
+    } else if (nextSessionId) {
+      // 2. Session / Turn / auto-UUID entry
+      let sessRes = null;
+      let initialAutoSessionErr = null;
+      const canTryAutoUuidTraceFallback = Boolean(
+        allowTraceFallback && !nextConfirmedSessionUuid && isUuidLike(nextSessionId),
+      );
+      attemptedSessionNavKeys.add(makeNavKey(nextProjectId, nextSessionId));
+      if (canTryAutoUuidTraceFallback) {
+        try {
+          sessRes = await sendMsg({
+            type: 'LOAD_SESSION',
+            envId: nextEnvId || undefined,
+            baseUrl: nextBaseUrl || undefined,
+            projectId: nextProjectId || undefined,
+            ...(initialProjectSlotIdx != null ? { projectSlotIdx: initialProjectSlotIdx } : {}),
+            sessionId: nextSessionId,
+            ...(initialConfigVer != null ? { configVersion: initialConfigVer } : {}),
+            forceRefresh,
+          });
+        } catch (sessErr) {
+          if (seq !== state.loadSeq) return;
+          if (sessErr?.code === 'CONFIG_CHANGED') throw sessErr;
+          initialAutoSessionErr = sessErr;
+          nextTurns = [];
+          nextSelectedTurnId = '';
+        }
+      } else {
+        sessRes = await sendMsg({
+          type: 'LOAD_SESSION',
+          envId: nextEnvId || undefined,
+          baseUrl: nextBaseUrl || undefined,
+          projectId: nextProjectId || undefined,
+          ...(initialProjectSlotIdx != null ? { projectSlotIdx: initialProjectSlotIdx } : {}),
+          sessionId: nextSessionId,
+          ...(initialConfigVer != null ? { configVersion: initialConfigVer } : {}),
+          forceRefresh,
+        });
+      }
+      if (seq !== state.loadSeq) return;
+      let sessSuggestedProjectId = '';
+      if (sessRes) {
+        if (sessRes.envId) nextEnvId = sessRes.envId;
+        nextBaseUrl = sessRes.baseUrl || nextBaseUrl;
+        nextProject = sessRes.project || nextProject;
+        if (sessRes.configVersion != null) nextConfigVersion = sessRes.configVersion;
+        if (sessRes.projectSlotIdx !== undefined) nextProjectSlotIdx = sessRes.projectSlotIdx;
+        nextSessionUrl = sessRes.sessionUrl || '';
+        sessSuggestedProjectId = sessRes.project?.id || '';
+        // On forced Session refresh, preserve the raw server member list so previously cached-drifted traces
+        // that have since migrated BACK into this Session are re-fetched fresh before final filtering!
+        nextTurns = forceRefresh
+          ? (sessRes.turns || [])
+          : filterTurnsByCachedOwnership(
+              sessRes.turns || [],
+              nextSessionId,
+              sessSuggestedProjectId || nextProjectId,
+              nextEnvId,
+              nextBaseUrl,
+            );
+        if (sessSuggestedProjectId) {
+          attemptedSessionNavKeys.add(makeNavKey(sessSuggestedProjectId, nextSessionId));
+        }
+        if (nextTurns.length > 0) {
+          // Immediately confirm UUID as a real Session `(envId, baseUrl, P, U)` as soon as LOAD_SESSION returns non-empty turns
+          // so topbar Refresh, Auto-Refresh, AND Error Retry ALL stay pinned to `(P, U)` even before body commits!
+          nextConfirmedSessionUuid = true;
+          state.confirmedSessionUuid = true;
+          state.confirmedSessionTarget = {
+            envId: nextEnvId || '',
+            baseUrl: nextBaseUrl || '',
+            projectId: sessSuggestedProjectId || nextProjectId || '',
+            projectSlotIdx: nextProjectSlotIdx,
+            configVersion: nextConfigVersion,
+            sessionId: nextSessionId,
+          };
+          reqTarget.allowTraceFallback = false;
+          if (sessRes.envId) reqTarget.envId = sessRes.envId;
+          if (sessRes.baseUrl) reqTarget.baseUrl = sessRes.baseUrl;
+          if (sessSuggestedProjectId && !reqTarget.projectId) {
+            reqTarget.projectId = sessSuggestedProjectId;
+          }
+          if (reqTarget.projectSlotIdx == null && nextProjectSlotIdx != null) {
+            reqTarget.projectSlotIdx = nextProjectSlotIdx;
+          }
+          if (reqTarget.configVersion == null && nextConfigVersion != null) {
+            reqTarget.configVersion = nextConfigVersion;
+          }
+          if (state.lastReqTarget && (!state.lastReqTarget.sessionId || state.lastReqTarget.sessionId === nextSessionId)) {
+            state.lastReqTarget = {
+              ...state.lastReqTarget,
+              allowTraceFallback: false,
+              ...(sessRes.envId ? { envId: sessRes.envId } : {}),
+              ...(sessRes.baseUrl ? { baseUrl: sessRes.baseUrl } : {}),
+              ...(sessSuggestedProjectId && !state.lastReqTarget.projectId ? { projectId: sessSuggestedProjectId } : {}),
+              ...(state.lastReqTarget.projectSlotIdx == null && nextProjectSlotIdx != null ? { projectSlotIdx: nextProjectSlotIdx } : {}),
+              ...(state.lastReqTarget.configVersion == null && nextConfigVersion != null ? { configVersion: nextConfigVersion } : {}),
+            };
+          }
+        }
+        // Do NOT upgrade an unconfirmed session's suggested project P into a hard projectId constraint
+        // when caller did not specify projectId AND ambiguous UUID fallback returned 0 turns.
+        const shouldKeepProjectUnconstrained =
+          !hasExplicitProjectId && !nextProjectId && allowTraceFallback && nextTurns.length === 0;
+        if (shouldKeepProjectUnconstrained) {
+          if (sessSuggestedProjectId) {
+            nextPreferredProjectId = sessSuggestedProjectId;
+          }
+        } else {
+          nextProjectId = sessSuggestedProjectId || nextProjectId;
+          sessionConfirmedProjectId = sessSuggestedProjectId || '';
+        }
+      }
+
+      // Auto-mode UUID fallback: try LOAD_TRACE(U) when Session was empty OR initial auto-mode LOAD_SESSION(U) threw
+      if (canTryAutoUuidTraceFallback && !nextConfirmedSessionUuid && (nextTurns.length === 0 || initialAutoSessionErr)) {
+        try {
+          const explicitProjectId = projectId || '';
+          const fallbackTr = await ensureTraceLoaded(nextSessionId, forceRefresh, {
+            seq,
+            envId: nextEnvId,
+            baseUrl: nextBaseUrl,
+            projectId: explicitProjectId,
+            projectSlotIdx: explicitProjectId ? initialProjectSlotIdx : null,
+            preferredProjectId: explicitProjectId ? '' : (nextPreferredProjectId || sessSuggestedProjectId || nextProjectId),
+            configVersion: initialConfigVer,
+            stagedTraces,
+          });
+          if (seq !== state.loadSeq) return;
+          if (fallbackTr) {
+            effectiveTraceId = nextSessionId;
+            nextTraceSelectionPinned = true;
+            nextTurnSelectionPinned = false;
+            nextCombineSessionMode = false;
+            nextCombineTurnMode = false;
+            if (fallbackTr.envId) nextEnvId = fallbackTr.envId;
+            nextBaseUrl = fallbackTr.baseUrl || nextBaseUrl;
+            nextProject = fallbackTr.project || nextProject;
+            nextProjectId = fallbackTr.project?.id || nextProjectId;
+            if (fallbackTr.configVersion != null) nextConfigVersion = fallbackTr.configVersion;
+            if (fallbackTr.projectSlotIdx !== undefined) nextProjectSlotIdx = fallbackTr.projectSlotIdx;
+            sessionConfirmedProjectId = nextProjectId;
+            nextSelectedTraceId = effectiveTraceId;
+            const { resolvedSessionId, explicitlyNoSession } = resolveExplicitTraceOwnership(fallbackTr, '');
+            nextSessionId = explicitlyNoSession ? '' : resolvedSessionId;
+            nextSessionUrl = nextSessionId ? (fallbackTr.langfuseSessionUrl || '') : '';
+            nextTurns = [];
+            nextSelectedTurnId = '';
+            // Only hydrate auxiliary Session navigation if this exact (projectId, realSessionId) was NOT already attempted!
+            if (nextSessionId && !attemptedSessionNavKeys.has(makeNavKey(nextProjectId, nextSessionId))) {
+              attemptedSessionNavKeys.add(makeNavKey(nextProjectId, nextSessionId));
+              pendingAuxNav = {
+                envId: nextEnvId,
+                baseUrl: nextBaseUrl,
+                projectId: nextProjectId,
+                projectSlotIdx: nextProjectSlotIdx,
+                configVersion: nextConfigVersion,
+                sessionId: nextSessionId,
+                activeTraceId: effectiveTraceId,
+                turnIdHint: '',
+                verifyMembership: false,
+                forceRefresh,
+              };
+            }
+          }
+        } catch (fbErr) {
+          if (fbErr?.code === 'CONFIG_CHANGED') throw fbErr;
+          if (initialAutoSessionErr) {
+            const isTraceNotFound = /未在.*找到\s*Trace|\b404\b/i.test(String(fbErr?.message || ''));
+            if (isTraceNotFound) {
+              throw initialAutoSessionErr;
+            }
+            throw new Error(
+              `Session 查询失败（${initialAutoSessionErr.message}）；按 Trace 探测也失败（${fbErr.message}）`,
+            );
+          }
+          const isDefiniteNotFound = /未在.*找到\s*Trace|\b404\b/i.test(String(fbErr?.message || ''));
+          if (!isDefiniteNotFound) {
+            throw fbErr;
+          }
+        }
+      }
+
+      if (!effectiveTraceId) {
+        if (turnId) {
+          const t = nextTurns.find((x) => x.turnId === turnId);
+          nextSelectedTurnId = turnId;
+          nextCombineSessionMode = false;
+          nextTraceSelectionPinned = false;
+          nextTurnSelectionPinned = true;
+          if (t && t.traces.length > 0) {
+            nextCombineTurnMode = t.traces.length > 1;
+            nextSelectedTraceId = t.traces[0].traceId;
+          } else {
+            // Preserve the explicitly pinned turnId as empty rather than silently exporting a different turn!
+            nextCombineTurnMode = false;
+            nextSelectedTraceId = '';
+          }
+        }
+
+        if (nextCombineSessionMode) {
+          if (nextTurns.length === 0) {
+            nextSelectedTurnId = '';
+            nextSelectedTraceId = '';
+            nextCombineTurnMode = false;
+            nextTraceSelectionPinned = false;
+            nextTurnSelectionPinned = false;
+          }
+        } else {
+          if (nextTurnSelectionPinned && nextSelectedTurnId) {
+            const pinnedTurn = nextTurns.find((t) => t.turnId === nextSelectedTurnId);
+            if (pinnedTurn && pinnedTurn.traces.length > 0) {
+              nextCombineTurnMode = pinnedTurn.traces.length > 1;
+              nextSelectedTraceId = pinnedTurn.traces[0].traceId;
+            } else {
+              nextCombineTurnMode = false;
+              nextSelectedTraceId = '';
+            }
+          } else if (nextCombineTurnMode && nextSelectedTurnId && !nextTurns.some((t) => t.turnId === nextSelectedTurnId)) {
+            nextSelectedTurnId = '';
+            nextCombineTurnMode = false;
+            nextSelectedTraceId = '';
+            nextTraceSelectionPinned = false;
+          }
+          if (
+            !nextCombineTurnMode &&
+            !nextTurnSelectionPinned &&
+            nextSelectedTraceId &&
+            !nextTraceSelectionPinned &&
+            (nextTurns.length === 0 || !nextTurns.some((t) => t.traces.some((tr) => tr.traceId === nextSelectedTraceId)))
+          ) {
+            nextSelectedTraceId = '';
+            nextSelectedTurnId = '';
+          }
+
+          if (!nextSelectedTraceId && !nextTurnSelectionPinned && nextTurns.length > 0) {
+            const latest = nextTurns[nextTurns.length - 1];
+            nextSelectedTurnId = latest.turnId;
+            nextCombineTurnMode = latest.traces.length > 1 && latest.traces.length <= 8;
+            nextSelectedTraceId = latest.traces[latest.traces.length - 1].traceId;
+            nextTraceSelectionPinned = false;
+            nextTurnSelectionPinned = false;
+          }
+          if (nextTurns.length === 0 && !nextSelectedTraceId && !nextTurnSelectionPinned) {
+            nextSelectedTurnId = '';
+            nextCombineTurnMode = false;
+          }
+        }
+
+        // 3. Load required Session/Turn trace(s) into stagedTraces atomically.
+        //    Keep fresh trace bodies in stagedTraces even when excluding drifted traces from this Session's turns
+        //    so stale cached bodies are always overwritten with authoritative ownership!
+        const loadCtx = {
+          seq,
+          envId: nextEnvId,
+          baseUrl: nextBaseUrl,
+          projectId: nextProjectId,
+          projectSlotIdx: nextProjectSlotIdx,
+          preferredProjectId: nextPreferredProjectId,
+          configVersion: nextConfigVersion ?? initialConfigVer,
+          stagedTraces,
+        };
+        if (nextCombineSessionMode && nextTurns.length > 0) {
+          const allIds = nextTurns.flatMap((t) => (t.traces || []).map((tr) => tr.traceId)).filter(Boolean);
+          await loadTracesBatched(allIds, forceRefresh, {
+            ...loadCtx,
+            onProgress: !silent
+              ? (done, total) => {
+                  if (seq !== state.loadSeq) return;
+                  const prog = document.getElementById('loading-progress-text');
+                  if (prog) prog.textContent = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
+                }
+              : null,
+          });
+          if (seq !== state.loadSeq) return;
+          for (const tid of allIds) {
+            const loaded = stagedTraces.get(tid) || state.loadedTraces.get(tid);
+            if (loaded && isDriftedFromSession(loaded, nextSessionId, sessionConfirmedProjectId)) {
+              nextTurns = excludeTraceFromTurnsList(nextTurns, tid);
+            }
+          }
+        } else {
+          const triedDrifted = new Set();
+          while (nextSelectedTraceId || (nextCombineTurnMode && nextSelectedTurnId)) {
+            if (nextCombineTurnMode && nextSelectedTurnId) {
+              const turn = nextTurns.find((t) => t.turnId === nextSelectedTurnId);
+              if (!turn || turn.traces.length === 0) {
+                if (!nextTurnSelectionPinned) nextSelectedTurnId = '';
+                nextSelectedTraceId = '';
+                nextCombineTurnMode = false;
+                break;
+              }
+              const turnIds = turn.traces.map((tr) => tr.traceId);
+              await loadTracesBatched(turnIds, forceRefresh, loadCtx);
+              if (seq !== state.loadSeq) return;
+              for (const tid of turnIds) {
+                const loaded = stagedTraces.get(tid) || state.loadedTraces.get(tid);
+                if (loaded && isDriftedFromSession(loaded, nextSessionId, sessionConfirmedProjectId)) {
+                  triedDrifted.add(tid);
+                  nextTurns = excludeTraceFromTurnsList(nextTurns, tid);
+                }
+              }
+              const updatedTurn = nextTurns.find((t) => t.turnId === nextSelectedTurnId);
+              if (updatedTurn && updatedTurn.traces.length > 0) {
+                nextCombineTurnMode = updatedTurn.traces.length > 1;
+                nextSelectedTraceId = updatedTurn.traces[0].traceId;
+                break;
+              }
+              if (nextTurnSelectionPinned) {
+                // Keep pinned turnId as empty rather than switching to another turn
+                nextSelectedTraceId = '';
+                nextCombineTurnMode = false;
+                break;
+              }
+              if (nextTurns.length > 0) {
+                const latest = nextTurns[nextTurns.length - 1];
+                nextSelectedTurnId = latest.turnId;
+                nextCombineTurnMode = latest.traces.length > 1 && latest.traces.length <= 8;
+                nextSelectedTraceId = latest.traces[latest.traces.length - 1].traceId;
+                continue;
+              }
+              nextSelectedTurnId = '';
+              nextSelectedTraceId = '';
+              nextCombineTurnMode = false;
+              break;
+            } else if (nextSelectedTraceId) {
+              const singleRes = await ensureTraceLoaded(nextSelectedTraceId, forceRefresh, loadCtx);
+              if (seq !== state.loadSeq) return;
+              if (!isDriftedFromSession(singleRes, nextSessionId, sessionConfirmedProjectId)) {
+                if (singleRes?.envId && !nextEnvId) nextEnvId = singleRes.envId;
+                if (singleRes?.baseUrl && !nextBaseUrl) nextBaseUrl = singleRes.baseUrl;
+                if (singleRes?.project && !nextProject) {
+                  nextProject = singleRes.project;
+                  nextProjectId = singleRes.project.id || nextProjectId;
+                }
+                if (singleRes?.configVersion != null) nextConfigVersion = singleRes.configVersion;
+                if (singleRes?.projectSlotIdx !== undefined) nextProjectSlotIdx = singleRes.projectSlotIdx;
+                break;
+              }
+              const driftedId = nextSelectedTraceId;
+              triedDrifted.add(driftedId);
+              nextTurns = excludeTraceFromTurnsList(nextTurns, driftedId);
+              if (nextTurnSelectionPinned && nextSelectedTurnId) {
+                const pinnedTurn = nextTurns.find((t) => t.turnId === nextSelectedTurnId);
+                const nextCand = pinnedTurn?.traces.find((tr) => !triedDrifted.has(tr.traceId));
+                if (nextCand) {
+                  nextSelectedTraceId = nextCand.traceId;
+                  nextCombineTurnMode = pinnedTurn.traces.length > 1;
+                } else {
+                  nextSelectedTraceId = '';
+                  nextCombineTurnMode = false;
+                  break;
+                }
+              } else if (nextTurns.length > 0) {
+                const latest = nextTurns[nextTurns.length - 1];
+                const nextCand = [...latest.traces].reverse().find((tr) => !triedDrifted.has(tr.traceId));
+                if (nextCand) {
+                  nextSelectedTurnId = latest.turnId;
+                  nextCombineTurnMode = latest.traces.length > 1 && latest.traces.length <= 8;
+                  nextSelectedTraceId = nextCand.traceId;
+                } else {
+                  nextSelectedTurnId = '';
+                  nextSelectedTraceId = '';
+                  nextCombineTurnMode = false;
+                  break;
+                }
+              } else {
+                nextSelectedTurnId = '';
+                nextSelectedTraceId = '';
+                nextCombineTurnMode = false;
+                break;
+              }
+            }
+          }
+        }
+        if (forceRefresh && nextSessionId && nextTurns.length > 0) {
+          nextTurns = filterTurnsByCachedOwnership(
+            nextTurns,
+            nextSessionId,
+            sessionConfirmedProjectId || nextProjectId,
+            nextEnvId,
+            nextBaseUrl,
+            stagedTraces,
+          );
+        }
+      }
     }
     if (seq !== state.loadSeq) return;
 
+    // Atomic commit after entire batch succeeded
+    for (const [tid, entry] of stagedTraces.entries()) {
+      state.loadedTraces.set(tid, entry);
+    }
+    state.envId = nextEnvId;
+    state.baseUrl = nextBaseUrl;
+    state.projectId = nextProjectId;
+    state.preferredProjectId = nextPreferredProjectId;
+    state.project = nextProject;
+    state.activeConfigVersion = nextConfigVersion;
+    state.activeProjectSlotIdx = nextProjectSlotIdx;
+    state.sessionId = nextSessionId;
+    state.pendingSessionHint = nextPendingSessionHint;
+    if (nextClearConfirmedSessionTarget) {
+      state.confirmedSessionTarget = null;
+      nextConfirmedSessionUuid = false;
+    }
+    if (nextInvalidateAuxNav) {
+      state.auxNavEpoch++;
+      state.auxNavLastConditionSig = '';
+    }
+    state.confirmedSessionUuid = nextConfirmedSessionUuid;
+    if (nextConfirmedSessionUuid && state.lastReqTarget) {
+      state.lastReqTarget = { ...state.lastReqTarget, allowTraceFallback: false };
+    }
+    state.sessionUrl = nextSessionUrl;
+    state.turns = nextTurns;
+    state.selectedTurnId = nextSelectedTurnId;
+    state.selectedTraceId = nextSelectedTraceId;
+    state.traceSelectionPinned = nextTraceSelectionPinned;
+    state.turnSelectionPinned = nextTurnSelectionPinned;
+    state.combineSessionMode = nextCombineSessionMode;
+    state.combineTurnMode = nextCombineTurnMode;
+    state.hasCommittedTarget = true;
+    state.stageStatus = 'ready';
+    state.stageError = null;
+    if (!silent) state.foregroundLoading = false;
+
+    // If active trace selection changed away from an in-flight or open trace-scoped/cost/system Inspector,
+    // invalidate/refresh that Inspector while preserving same-target silent refreshes!
+    {
+      const nextActiveList = expectedActiveTraceIds();
+      const nextActiveIds = new Set(nextActiveList);
+      if (state.inspectorPendingTraceId && !nextActiveIds.has(state.inspectorPendingTraceId)) {
+        state.inspectorSeq++;
+        state.inspectorPendingTraceId = '';
+      }
+      const ins = document.getElementById('inspector-backdrop');
+      if (ins && !ins.hidden) {
+        if (state.inspectorOwnerTraceId && !nextActiveIds.has(state.inspectorOwnerTraceId)) {
+          closeInspector();
+        } else if (state.inspectorKind === 'cost') {
+          if (areExpectedTracesLoaded()) {
+            openCostBreakdownInspector(calculateConversationsCost(activeConversations(), state.pricing));
+          } else {
+            closeInspector();
+          }
+        } else if (state.inspectorKind === 'system') {
+          const convsNow = activeConversations();
+          if (!areExpectedTracesLoaded() || convsNow.length === 0) {
+            closeInspector();
+          } else {
+            const nextSig = buildSystemInspectorSignature(convsNow);
+            if (nextSig !== state.inspectorSystemSig) {
+              openSystemPromptInspector(convsNow, {
+                preserveMode: true,
+                preserveTraceId: state.inspectorSystemTraceId,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    syncMediaVersionsForActive();
+    const sysBtn = document.getElementById('btn-sys-prompt');
+    const refBtn = document.getElementById('btn-refresh');
+    if (sysBtn) sysBtn.disabled = false;
+    if (refBtn) refBtn.disabled = false;
+
+    const silentSnap = silent ? captureSilentUiSnapshot(stage) : null;
     renderSidebar();
     renderCompactNav();
     renderHeaderAndMetrics();
     renderActiveView();
-    if (silent && prevScrollTop > 0) {
-      stage.scrollTop = prevScrollTop;
+    syncExportButtons(false);
+    if (silent && silentSnap) {
+      restoreSilentUiSnapshot(stage, silentSnap);
     }
     void resolveMediaForActive();
     void resolveMediaMetaForActive();
+    notifyDrawerLoadedState();
+    if (pendingAuxNav) {
+      void hydrateAuxSessionNavigation({
+        ...pendingAuxNav,
+        targetGen: state.targetGen,
+      });
+    }
 
     // Scroll to specific observationId if requested
     if (observationId) {
@@ -775,21 +2443,32 @@ async function loadTarget({ baseUrl, projectId, sessionId, traceId, turnId, obse
     }
   } catch (err) {
     if (seq !== state.loadSeq) return;
-    stage.innerHTML = `
-      <div class="state-box error">
-        <strong>加载失败</strong>
-        <div>${escapeHtml(err.message)}</div>
-        <div style="display:flex;gap:8px;margin-top:6px">
-          <button class="tool-btn" id="btn-retry-load">↻ 重试</button>
-          <button class="tool-btn" id="btn-err-options">⚙ 检查设置</button>
-        </div>
-      </div>`;
-    document.getElementById('btn-retry-load')?.addEventListener('click', () =>
-      loadTarget({ ...reqTarget, forceRefresh: true }),
-    );
-    document.getElementById('btn-err-options')?.addEventListener('click', () =>
-      sendMsg({ type: 'OPEN_OPTIONS' }),
-    );
+    if (!silent) state.foregroundLoading = false;
+    const refBtn = document.getElementById('btn-refresh');
+    if (refBtn) refBtn.disabled = false;
+    // P2-F: Judge silent failure preservation from committed snapshot state (works even on an empty Gallery tab!)
+    const hasCommittedSnapshot = Boolean(state.hasCommittedTarget && state.stageStatus === 'ready' && areExpectedTracesLoaded());
+    if (silent && hasCommittedSnapshot) {
+      showToast(`自动刷新失败：${err.message}`);
+      syncExportButtons(false);
+      return;
+    }
+    syncExportButtons(false);
+    state.stageStatus = 'error';
+    state.stageError = {
+      title: '加载失败',
+      message: err.message,
+      showOptions: true,
+      retry: () => loadTarget({ ...reqTarget, forceRefresh: true }),
+      reloadLatestConfig:
+        err?.code === 'CONFIG_CHANGED'
+          ? () => {
+              const preservedCombineSession = Boolean(reqTarget.combineSessionMode || state.combineSessionMode);
+              void reloadTargetWithLatestConfig(reqTarget, { combineSessionMode: preservedCombineSession });
+            }
+          : null,
+    };
+    renderStageErrorBox();
   }
 }
 
@@ -803,18 +2482,21 @@ function renderSidebar() {
     sessBox.hidden = false;
     document.getElementById('session-id-text').textContent = state.sessionId;
     const chatLink = document.getElementById('link-open-chat');
-    const chatUrl = buildChatPageUrl(state.chatSites, state.sessionId);
+    const chatUrl = safeHttpHref(buildChatPageUrl(state.chatSites, state.sessionId));
     if (chatUrl) {
       chatLink.href = chatUrl;
       chatLink.hidden = false;
     } else {
+      chatLink.removeAttribute('href');
       chatLink.hidden = true;
     }
     const lfSess = document.getElementById('link-open-lf-session');
-    if (state.sessionUrl) {
-      lfSess.href = state.sessionUrl;
+    const safeSessUrl = safeHttpHref(state.sessionUrl);
+    if (safeSessUrl) {
+      lfSess.href = safeSessUrl;
       lfSess.hidden = false;
     } else {
+      lfSess.removeAttribute('href');
       lfSess.hidden = true;
     }
   } else {
@@ -823,6 +2505,9 @@ function renderSidebar() {
 
   const nav = document.getElementById('turns-nav');
   nav.innerHTML = '';
+  const selectedListedInTurns = Boolean(
+    state.selectedTraceId && state.turns.some((t) => (t.traces || []).some((tr) => tr.traceId === state.selectedTraceId)),
+  );
 
   if (state.turns.length === 0 && state.selectedTraceId) {
     const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
@@ -834,7 +2519,19 @@ function renderSidebar() {
       </button>
     </div>`;
   } else {
-    if (state.turns.length > 1) {
+    if (!state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId && !selectedListedInTurns) {
+      const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
+      const curGrp = document.createElement('div');
+      curGrp.className = 'turn-nav-group';
+      curGrp.innerHTML = `
+        <div class="turn-nav-head"><span>单条 Trace</span><span>${formatDuration(conv?.metrics?.totalLatency)}</span></div>
+        <button class="trace-nav-item active" type="button">
+          <div class="trace-nav-top"><span>${escapeHtml(conv?.opening?.roleLabel || 'Trace')}</span></div>
+          <div class="trace-nav-preview">${escapeHtml(state.selectedTraceId)}</div>
+        </button>`;
+      nav.appendChild(curGrp);
+    }
+    if (state.turns.length >= 1) {
       const totalTraces = state.turns.reduce((acc, t) => acc + t.traces.length, 0);
       const totalSessLat = state.turns.reduce((acc, t) => acc + (t.totalLatency || 0), 0);
       const allBtn = document.createElement('button');
@@ -848,6 +2545,10 @@ function renderSidebar() {
       allBtn.onclick = async () => {
         state.combineSessionMode = true;
         state.combineTurnMode = false;
+        state.selectedTurnId = '';
+        state.selectedTraceId = '';
+        state.traceSelectionPinned = false;
+        state.turnSelectionPinned = false;
         await selectAndRenderTraces(getAllSessionTraceIds(), { sessionWide: true });
       };
       nav.appendChild(allBtn);
@@ -862,16 +2563,18 @@ function renderSidebar() {
       head.className = 'turn-nav-head';
       head.innerHTML = `<span>第 ${turn.turnNum ?? '?'} 轮 · ${formatDuration(turn.totalLatency)}</span>`;
 
-      if (turn.traces.length > 1) {
+      if (turn.traces.length >= 1) {
         const combBtn = document.createElement('button');
-        combBtn.className = `turn-combine-btn${!state.combineSessionMode && state.combineTurnMode && state.selectedTurnId === turn.turnId ? ' active' : ''}`;
-        combBtn.textContent = `串联 ${turn.traces.length} 条`;
+        combBtn.className = `turn-combine-btn${!state.combineSessionMode && (state.combineTurnMode || state.turnSelectionPinned) && state.selectedTurnId === turn.turnId ? ' active' : ''}`;
+        combBtn.textContent = turn.traces.length > 1 ? `串联 ${turn.traces.length} 条` : '本轮视图';
         combBtn.title = '将本轮主控 / Verifier / 重试按时间串联为一个完整对话流';
         combBtn.onclick = async () => {
           state.selectedTurnId = turn.turnId;
           state.combineSessionMode = false;
-          state.combineTurnMode = true;
+          state.combineTurnMode = turn.traces.length > 1;
           state.selectedTraceId = turn.traces[0].traceId;
+          state.traceSelectionPinned = false;
+          state.turnSelectionPinned = true;
           await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
         };
         head.appendChild(combBtn);
@@ -880,7 +2583,11 @@ function renderSidebar() {
 
       for (const tr of turn.traces) {
         const item = document.createElement('button');
-        const isActive = !state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId === tr.traceId;
+        const isActive =
+          !state.combineSessionMode &&
+          !state.combineTurnMode &&
+          !state.turnSelectionPinned &&
+          state.selectedTraceId === tr.traceId;
         item.className = `trace-nav-item${isActive ? ' active' : ''}`;
         const pillCls =
           tr.role === 'verifier'
@@ -900,6 +2607,8 @@ function renderSidebar() {
           state.combineSessionMode = false;
           state.combineTurnMode = false;
           state.selectedTraceId = tr.traceId;
+          state.traceSelectionPinned = true;
+          state.turnSelectionPinned = false;
           await selectAndRenderTraces([tr.traceId]);
         };
         grp.appendChild(item);
@@ -914,6 +2623,10 @@ function renderSidebar() {
 function renderStepsOutline() {
   const wrap = document.getElementById('steps-outline-wrap');
   const box = document.getElementById('steps-outline');
+  if (state.stageStatus !== 'ready' || !areExpectedTracesLoaded()) {
+    if (wrap) wrap.hidden = true;
+    return;
+  }
   const convs = activeConversations();
   if (convs.length === 0) {
     wrap.hidden = true;
@@ -950,6 +2663,7 @@ function renderStepsOutline() {
       : (convs.length > 1 ? `T${cIdx + 1}·` : '');
 
     for (const step of conv.steps) {
+      if (!stepMatchesFilter(step)) continue;
       const btn = document.createElement('button');
       const hasErr = step.tools.some((t) => t.status === 'error') || step.generation?.level === 'ERROR';
       btn.className = `step-outline-item${hasErr ? ' has-err' : ''}`;
@@ -992,6 +2706,9 @@ function renderStepsOutline() {
 function renderCompactNav() {
   const sel = document.getElementById('compact-trace-select');
   sel.innerHTML = '';
+  const selectedListedInTurns = Boolean(
+    state.selectedTraceId && state.turns.some((t) => (t.traces || []).some((tr) => tr.traceId === state.selectedTraceId)),
+  );
   if (state.turns.length === 0 && state.selectedTraceId) {
     const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
     const opt = document.createElement('option');
@@ -1001,7 +2718,29 @@ function renderCompactNav() {
     sel.appendChild(opt);
     return;
   }
-  if (state.turns.length > 1) {
+  if (!state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId && !selectedListedInTurns) {
+    const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
+    const optCur = document.createElement('option');
+    optCur.value = `trace||${state.selectedTraceId}`;
+    optCur.textContent = `单条 Trace · ${conv?.opening?.roleLabel || state.selectedTraceId.slice(0, 14)}`;
+    optCur.selected = true;
+    sel.appendChild(optCur);
+  }
+  const pinnedTurnMissing = Boolean(
+    !state.combineSessionMode &&
+    state.turnSelectionPinned &&
+    state.selectedTurnId &&
+    !state.turns.some((t) => t.turnId === state.selectedTurnId),
+  );
+  if (pinnedTurnMissing) {
+    const optMissing = document.createElement('option');
+    optMissing.value = `missing-turn:${state.selectedTurnId}`;
+    optMissing.textContent = `指定轮次 ${state.selectedTurnId} · 暂无有效 Trace`;
+    optMissing.selected = true;
+    optMissing.disabled = true;
+    sel.appendChild(optMissing);
+  }
+  if (state.turns.length >= 1) {
     const totalTraces = state.turns.reduce((acc, t) => acc + t.traces.length, 0);
     const totalLat = state.turns.reduce((acc, t) => acc + (t.totalLatency || 0), 0);
     const optSess = document.createElement('option');
@@ -1012,69 +2751,303 @@ function renderCompactNav() {
   }
   for (let i = state.turns.length - 1; i >= 0; i--) {
     const turn = state.turns[i];
-    if (turn.traces.length > 1) {
+    if (turn.traces.length >= 1) {
       const optAll = document.createElement('option');
       optAll.value = `combine:${turn.turnId}`;
-      optAll.textContent = `第 ${turn.turnNum ?? '?'} 轮 · 串联全部 ${turn.traces.length} 条 Trace (${formatDuration(turn.totalLatency)})`;
-      optAll.selected = !state.combineSessionMode && state.combineTurnMode && state.selectedTurnId === turn.turnId;
+      optAll.textContent = turn.traces.length > 1
+        ? `第 ${turn.turnNum ?? '?'} 轮 · 串联全部 ${turn.traces.length} 条 Trace (${formatDuration(turn.totalLatency)})`
+        : `第 ${turn.turnNum ?? '?'} 轮 · 本轮视图 (1 条 · ${formatDuration(turn.totalLatency)})`;
+      optAll.selected =
+        !state.combineSessionMode &&
+        (state.combineTurnMode || state.turnSelectionPinned) &&
+        state.selectedTurnId === turn.turnId;
       sel.appendChild(optAll);
     }
     for (const tr of turn.traces) {
       const opt = document.createElement('option');
       opt.value = `trace|${turn.turnId}|${tr.traceId}`;
       opt.textContent = `第 ${turn.turnNum ?? '?'} 轮 · ${tr.passLabel || tr.roleLabel} (${formatDuration(tr.latency)})`;
-      opt.selected = !state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId === tr.traceId;
+      opt.selected =
+        !state.combineSessionMode &&
+        !state.combineTurnMode &&
+        !state.turnSelectionPinned &&
+        state.selectedTraceId === tr.traceId;
       sel.appendChild(opt);
     }
   }
 }
 
+function clearActiveTraceChrome() {
+  const strip = document.getElementById('metrics-strip');
+  if (strip) {
+    strip.innerHTML = '';
+    strip.hidden = true;
+  }
+  const filterBar = document.getElementById('filter-bar');
+  if (filterBar) filterBar.hidden = true;
+  const mediaPill = document.getElementById('media-count-pill');
+  if (mediaPill) mediaPill.hidden = true;
+  const openLfBtn = document.getElementById('btn-open-lf');
+  if (openLfBtn) {
+    openLfBtn.removeAttribute('href');
+    openLfBtn.hidden = true;
+  }
+  const sysBtn = document.getElementById('btn-sys-prompt');
+  if (sysBtn) sysBtn.disabled = true;
+  const stepsWrap = document.getElementById('steps-outline-wrap');
+  if (stepsWrap) stepsWrap.hidden = true;
+}
+
 async function selectAndRenderTraces(traceIds, { sessionWide = false } = {}) {
   const seq = ++state.loadSeq;
+  state.foregroundLoading = true;
+  state.targetGen++;
+  state.metaSeq++;
+  state.mediaInFlightById.clear();
+  state.mediaMetaInFlight = new Set();
   state.compareUserTouched = false;
-  const stage = document.getElementById('stage');
+  state.compareLeftKey = '';
+  state.compareRightKey = '';
+  {
+    const nextActiveIds = new Set(expectedActiveTraceIds());
+    const ins = document.getElementById('inspector-backdrop');
+    if (
+      ins &&
+      !ins.hidden &&
+      (state.inspectorKind === 'cost' ||
+        state.inspectorKind === 'system' ||
+        (state.inspectorOwnerTraceId && !nextActiveIds.has(state.inspectorOwnerTraceId)))
+    ) {
+      closeInspector();
+    }
+  }
+  // Synchronize lastReqTarget with the newly picked trace/turn/session so manual Refresh never reverts to the previous target!
+  state.pendingSessionHint = null;
+  state.auxNavEpoch++;
+  state.auxNavLastConditionSig = '';
+  state.lastReqTarget = {
+    envId: state.envId,
+    baseUrl: state.baseUrl,
+    projectId: state.projectId,
+    projectSlotIdx: state.activeProjectSlotIdx,
+    preferredProjectId: state.preferredProjectId,
+    sessionId: state.sessionId,
+    traceId: (!state.combineSessionMode && !state.combineTurnMode && !state.turnSelectionPinned && state.traceSelectionPinned) ? state.selectedTraceId : '',
+    turnId: (!state.combineSessionMode && state.turnSelectionPinned) ? state.selectedTurnId : '',
+    observationId: '',
+    combineSessionMode: Boolean(sessionWide || state.combineSessionMode),
+    allowTraceFallback: false,
+    configVersion: state.activeConfigVersion,
+  };
+  const refBtn = document.getElementById('btn-refresh');
+  if (refBtn) refBtn.disabled = true;
+  syncExportButtons(true);
   const missing = traceIds.filter((id) => !state.loadedTraces.has(id));
   if (missing.length > 0) {
-    stage.innerHTML = `<div class="state-box"><div class="spinner"></div><div id="loading-progress-text">${
-      sessionWide
-        ? `正在加载整场多轮 Session（0 / ${traceIds.length} 条 Trace）…`
-        : `正在加载 Trace…`
-    }</div></div>`;
+    state.stageStatus = 'loading';
+    state.stageError = null;
+    state.stageLoadingText = sessionWide
+      ? `正在加载整场多轮 Session（0 / ${traceIds.length} 条 Trace）…`
+      : `正在加载 Trace…`;
+    // Clear stale metrics, external Langfuse link, and System button immediately while keeping turns-nav intact
+    clearActiveTraceChrome();
+    renderSidebar();
+    renderCompactNav();
+    renderStageLoadingBox(state.stageLoadingText);
   }
   try {
     await loadTracesBatched(traceIds, false, {
+      seq,
+      envId: state.envId,
+      baseUrl: state.baseUrl,
+      projectId: state.projectId,
+      projectSlotIdx: state.activeProjectSlotIdx,
+      preferredProjectId: state.preferredProjectId,
+      configVersion: state.activeConfigVersion,
       onProgress: sessionWide
         ? (done, total) => {
             if (seq !== state.loadSeq) return;
+            state.stageLoadingText = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
             const el = document.getElementById('loading-progress-text');
-            if (el) el.textContent = `正在加载整场多轮 Session（${done} / ${total} 条 Trace）…`;
+            if (el) el.textContent = state.stageLoadingText;
           }
         : null,
     });
     if (seq !== state.loadSeq) return;
+
+    // Unified ownership reconciliation for sidebar / compact-nav selections:
+    // - Explicit single-trace click: uses the exact same `resolveExplicitTraceOwnership` as deep-link loads;
+    //   commits single-trace view immediately and hydrates owner Session navigation asynchronously (never overwriting newer targets!).
+    // - Session/Turn combine click: keeps the user's Session intact, excludes drifted traces, and recomputes turn latency!
+    const isExplicitSinglePick = Boolean(
+      traceIds.length === 1 && state.traceSelectionPinned && !state.combineSessionMode && !state.combineTurnMode,
+    );
+    let pendingPickAuxNav = null;
+    if (isExplicitSinglePick) {
+      const pickedId = traceIds[0];
+      const pickedRes = state.loadedTraces.get(pickedId);
+      const { hasSessionField, discoveredPid, resolvedSessionId, explicitlyNoSession } = resolveExplicitTraceOwnership(
+        pickedRes,
+        state.sessionId,
+      );
+      const projectChanged = Boolean(discoveredPid && state.projectId && discoveredPid !== state.projectId);
+      const sessionChanged = Boolean(hasSessionField && resolvedSessionId !== state.sessionId);
+      if (projectChanged || sessionChanged || explicitlyNoSession) {
+        if (pickedRes?.envId) state.envId = pickedRes.envId;
+        state.baseUrl = pickedRes?.baseUrl || state.baseUrl;
+        if (pickedRes?.project) {
+          state.project = pickedRes.project;
+          state.projectId = discoveredPid || state.projectId;
+        }
+        if (pickedRes?.configVersion != null) state.activeConfigVersion = pickedRes.configVersion;
+        if (pickedRes?.projectSlotIdx !== undefined) state.activeProjectSlotIdx = pickedRes.projectSlotIdx;
+        const prevSidBeforeSwitch = state.sessionId;
+        state.confirmedSessionTarget = null;
+        state.turns = [];
+        state.selectedTurnId = '';
+        if (explicitlyNoSession) {
+          state.sessionId = '';
+          state.pendingSessionHint = null;
+          state.sessionUrl = '';
+        } else if (hasSessionField && resolvedSessionId) {
+          state.sessionId = resolvedSessionId;
+          state.pendingSessionHint = null;
+          state.sessionUrl = pickedRes?.langfuseSessionUrl || '';
+          pendingPickAuxNav = {
+            envId: state.envId,
+            baseUrl: state.baseUrl,
+            projectId: state.projectId,
+            projectSlotIdx: state.activeProjectSlotIdx,
+            configVersion: state.activeConfigVersion,
+            sessionId: state.sessionId,
+            activeTraceId: pickedId,
+            turnIdHint: '',
+            verifyMembership: false,
+            forceRefresh: false,
+          };
+        } else {
+          // Project changed and trace body omitted sessionId: verify membership before adopting prior project's Session!
+          const hintSid = String(prevSidBeforeSwitch || '').trim();
+          state.sessionId = '';
+          state.sessionUrl = '';
+          state.pendingSessionHint = hintSid
+            ? {
+                envId: state.envId || '',
+                baseUrl: state.baseUrl || '',
+                projectId: state.projectId || '',
+                traceId: pickedId,
+                sessionId: hintSid,
+                turnId: '',
+              }
+            : null;
+          if (hintSid) {
+            pendingPickAuxNav = {
+              envId: state.envId,
+              baseUrl: state.baseUrl,
+              projectId: state.projectId,
+              projectSlotIdx: state.activeProjectSlotIdx,
+              configVersion: state.activeConfigVersion,
+              sessionId: hintSid,
+              activeTraceId: pickedId,
+              turnIdHint: '',
+              verifyMembership: true,
+              forceRefresh: false,
+            };
+          }
+        }
+        state.lastReqTarget = {
+          envId: state.envId,
+          baseUrl: state.baseUrl,
+          projectId: state.projectId,
+          projectSlotIdx: state.activeProjectSlotIdx,
+          preferredProjectId: state.preferredProjectId,
+          sessionId: state.sessionId || state.pendingSessionHint?.sessionId || '',
+          traceId: pickedId,
+          turnId: '',
+          observationId: '',
+          allowTraceFallback: false,
+          configVersion: state.activeConfigVersion,
+        };
+      }
+    } else if (state.sessionId) {
+      let anyDrifted = false;
+      for (const tid of traceIds) {
+        const loaded = state.loadedTraces.get(tid);
+        const { hasSessionField, declaredSid, discoveredPid } = resolveExplicitTraceOwnership(loaded, state.sessionId);
+        const drifted =
+          (hasSessionField && declaredSid !== state.sessionId) ||
+          Boolean(state.projectId && discoveredPid && discoveredPid !== state.projectId);
+        if (drifted) {
+          anyDrifted = true;
+          state.turns = excludeTraceFromTurnsList(state.turns, tid);
+        }
+      }
+      if (anyDrifted && (state.combineTurnMode || state.turnSelectionPinned) && state.selectedTurnId) {
+        const updatedTurn = state.turns.find((t) => t.turnId === state.selectedTurnId);
+        if (!updatedTurn) {
+          if (!state.turnSelectionPinned) state.selectedTurnId = '';
+          state.selectedTraceId = '';
+          state.combineTurnMode = false;
+        } else {
+          state.combineTurnMode = updatedTurn.traces.length > 1;
+          state.selectedTraceId = updatedTurn.traces[0].traceId;
+        }
+      }
+    }
+
+    if (seq !== state.loadSeq) return;
+    syncMediaVersionsForActive();
+    state.foregroundLoading = false;
+    state.stageStatus = 'ready';
+    state.stageError = null;
+    if (refBtn) refBtn.disabled = false;
+    const sysBtn = document.getElementById('btn-sys-prompt');
+    if (sysBtn) sysBtn.disabled = false;
     renderSidebar();
     renderCompactNav();
     renderHeaderAndMetrics();
     renderActiveView();
+    syncExportButtons(false);
     void resolveMediaForActive();
     void resolveMediaMetaForActive();
+    notifyDrawerLoadedState();
+    if (pendingPickAuxNav) {
+      void hydrateAuxSessionNavigation({
+        ...pendingPickAuxNav,
+        targetGen: state.targetGen,
+      });
+    }
   } catch (err) {
     if (seq !== state.loadSeq) return;
-    stage.innerHTML = `
-      <div class="state-box error">
-        <strong>切换 Trace 失败</strong>
-        <div>${escapeHtml(err.message)}</div>
-        <div style="display:flex;gap:8px;margin-top:6px">
-          <button class="tool-btn" id="btn-retry-select">↻ 重试</button>
-        </div>
-      </div>`;
-    document.getElementById('btn-retry-select')?.addEventListener('click', () =>
-      selectAndRenderTraces(traceIds, { sessionWide }),
-    );
+    state.foregroundLoading = false;
+    if (refBtn) refBtn.disabled = false;
+    clearActiveTraceChrome();
+    renderSidebar();
+    renderCompactNav();
+    syncExportButtons(false);
+    state.stageStatus = 'error';
+    state.stageError = {
+      title: '切换 Trace 失败',
+      message: err.message,
+      showOptions: false,
+      retry: () => selectAndRenderTraces(traceIds, { sessionWide }),
+      reloadLatestConfig:
+        err?.code === 'CONFIG_CHANGED' && state.lastReqTarget
+          ? () => {
+              const preservedCombineSession = Boolean(sessionWide || state.lastReqTarget.combineSessionMode || state.combineSessionMode);
+              void reloadTargetWithLatestConfig(state.lastReqTarget, { combineSessionMode: preservedCombineSession });
+            }
+          : null,
+    };
+    renderStageErrorBox();
   }
 }
 
 function renderHeaderAndMetrics() {
+  if (state.stageStatus !== 'ready' || !areExpectedTracesLoaded()) {
+    clearActiveTraceChrome();
+    return;
+  }
   const convs = activeConversations();
   const strip = document.getElementById('metrics-strip');
   const filterBar = document.getElementById('filter-bar');
@@ -1082,19 +3055,28 @@ function renderHeaderAndMetrics() {
   const mediaPill = document.getElementById('media-count-pill');
 
   if (convs.length === 0) {
-    strip.hidden = true;
-    filterBar.hidden = true;
+    clearActiveTraceChrome();
     return;
   }
 
   // Update Langfuse jump link
   const firstEntry = state.loadedTraces.get(convs[0].traceId);
-  if ((state.combineSessionMode || state.combineTurnMode) && state.sessionUrl) {
-    openLfBtn.href = state.sessionUrl;
-    openLfBtn.textContent = '↗ Langfuse Session';
-  } else if (firstEntry) {
-    openLfBtn.href = state.jumpMode === 'trace' ? firstEntry.langfuseTraceUrl : firstEntry.langfusePeekUrl;
-    openLfBtn.textContent = '↗ 在 Langfuse 打开';
+  const rawJumpHref =
+    (state.combineSessionMode || state.combineTurnMode) && state.sessionUrl
+      ? state.sessionUrl
+      : firstEntry
+        ? (state.jumpMode === 'trace' ? firstEntry.langfuseTraceUrl : firstEntry.langfusePeekUrl)
+        : '';
+  const safeJumpHref = safeHttpHref(rawJumpHref);
+  if (safeJumpHref) {
+    openLfBtn.href = safeJumpHref;
+    openLfBtn.hidden = false;
+    openLfBtn.textContent = (state.combineSessionMode || state.combineTurnMode) && state.sessionUrl
+      ? '↗ Langfuse Session'
+      : '↗ 在 Langfuse 打开';
+  } else {
+    openLfBtn.removeAttribute('href');
+    openLfBtn.hidden = true;
   }
 
   // Aggregate metrics across active conversations
@@ -1243,48 +3225,68 @@ function renderHeaderAndMetrics() {
   document.getElementById('btn-jump-err')?.addEventListener('click', () => {
     state.onlyIssues = !state.onlyIssues;
     document.getElementById('chk-only-issues').checked = state.onlyIssues;
+    renderStepsOutline();
     if (state.activeView !== 'conversation') switchView('conversation');
     else renderActiveView();
   });
 }
 
 function langfuseObsDeepLink(conv, obsId) {
-  if (!state.baseUrl || !state.projectId) return '#';
-  if (state.jumpMode === 'trace') {
-    return buildLangfuseTraceUrl(state.baseUrl, state.projectId, conv.traceId, {
-      observationId: obsId,
-      timestamp: conv.startTime,
-    });
-  }
-  return buildLangfusePeekUrl(state.baseUrl, state.projectId, conv.traceId, {
-    rootObsId: conv.rootObsId,
-    observationId: obsId,
-    timestamp: conv.startTime,
-  });
+  if (!state.baseUrl || !state.projectId) return '';
+  const raw = state.jumpMode === 'trace'
+    ? buildLangfuseTraceUrl(state.baseUrl, state.projectId, conv.traceId, {
+        observationId: obsId,
+        timestamp: conv.startTime,
+      })
+    : buildLangfusePeekUrl(state.baseUrl, state.projectId, conv.traceId, {
+        rootObsId: conv.rootObsId,
+        observationId: obsId,
+        timestamp: conv.startTime,
+      });
+  return safeHttpHref(raw);
 }
 
-function renderMediaStrip(mediaList) {
+function renderObsLinkHtml(conv, obsId, text, extraAttrs = '') {
+  const href = langfuseObsDeepLink(conv, obsId);
+  if (!href) return '';
+  return `<a class="mini-link"${extraAttrs ? ` ${extraAttrs}` : ''} href="${escapeHtml(href)}" target="_blank" rel="noopener">${text}</a>`;
+}
+
+function renderMediaStrip(mediaList, traceScope = '') {
   if (!mediaList || mediaList.length === 0) return '';
-  const items = mediaList.map((m) => {
+  const mutableBaseCounts = new Map();
+  const items = mediaList.map((m, idx) => {
     const url = getMediaUrl(m);
-    const resolved = state.mediaMap[m.mediaId];
+    const errState = getMediaErrorState(m);
     const cap = m.label || m.pathHint || m.mediaId;
+    let occIdx = null;
+    if (!m?._stableKey && !hasReliableMediaId(m) && !(m?.sha256 || m?.contentHash) && (safeHttpHref(m?.url) || m?.url)) {
+      const base = getMutableMediaBaseKey(m, traceScope);
+      occIdx = mutableBaseCounts.get(base) || 0;
+      mutableBaseCounts.set(base, occIdx + 1);
+    }
+    const itemKey = getMediaStableKey(m, idx, traceScope, occIdx);
     const tagBadge = m.tag
       ? `<span class="media-tag media-tag-${escapeHtml(m.tagKind || 'artifact')}">${escapeHtml(m.tag)}</span>`
       : '';
     if (url) {
+      const signedMid = m.mediaId && !getDirectMediaUrl(m) ? m.mediaId : '';
+      const signedMidAttr = signedMid ? ` data-media-id="${escapeHtml(signedMid)}" data-lightbox-media-id="${escapeHtml(signedMid)}"` : '';
       return `
-        <div class="media-thumb" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}">
+        <div class="media-thumb" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" data-lightbox-key="${escapeHtml(itemKey)}"${signedMidAttr}>
           ${tagBadge}
-          <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${m.mediaId && !m.url ? ` data-media-id="${escapeHtml(m.mediaId)}"` : ''} />
+          <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} />
           <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
-          ${renderMediaMetaBadge(url)}
+          ${renderMediaMetaBadge(url, getMediaDigest(m))}
         </div>`;
     }
+    const placeholderHtml = errState.error
+      ? `❌ ${escapeHtml(errState.error)}${errState.canRetry ? '<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>' : ''}`
+      : '🖼 加载图片中…';
     return `
-      <div class="media-thumb"${m.mediaId ? ` data-media-slot="${escapeHtml(m.mediaId)}" data-media-cap="${escapeHtml(cap)}"` : ''}${resolved?.error && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}>
+      <div class="media-thumb"${m.mediaId ? ` data-media-slot="${escapeHtml(m.mediaId)}" data-media-id="${escapeHtml(m.mediaId)}" data-media-cap="${escapeHtml(cap)}" data-media-key="${escapeHtml(itemKey)}"` : ''}${errState.canRetry && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}>
         ${tagBadge}
-        <div class="media-placeholder">${resolved?.error ? `❌ ${escapeHtml(resolved.error)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载图片中…'}</div>
+        <div class="media-placeholder">${placeholderHtml}</div>
         <div class="media-thumb-cap">${escapeHtml(cap)}</div>
       </div>`;
   });
@@ -1298,8 +3300,9 @@ function renderStructuredToolView(sv) {
     const iconOf = (k) => (k === 'image' ? '🖼' : k === 'model' ? '🧊' : k === 'document' ? '📄' : k === 'archive' ? '🗜' : '📎');
     const rows = sv.items.map((it) => {
       const sizeStr = it.size ? formatBytes(it.size) : '';
-      const linkHtml = it.url
-        ? `<a class="mini-link" href="${escapeHtml(it.url)}" target="_blank" rel="noopener">↗ 打开</a>`
+      const safeUrl = safeHttpHref(it.url);
+      const linkHtml = safeUrl
+        ? `<a class="mini-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener">↗ 打开</a>`
         : '';
       return `
         <div class="deliver-item">
@@ -1381,7 +3384,7 @@ function renderStructuredToolView(sv) {
   return '';
 }
 
-function renderToolCard(tool, conv, stepKey) {
+function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0) {
   const latCls = tool.latency >= 30 ? 'very-slow' : tool.latency >= 15 ? 'slow' : '';
   const badgeTone = tool.badge?.tone || 'gray';
   const hasRichView = Boolean(tool.structuredView);
@@ -1402,8 +3405,11 @@ function renderToolCard(tool, conv, stepKey) {
   if (tool.media.length > 0) {
     bodyHtml += renderMediaStrip(tool.media.map((m) => ({
       ...m,
+      obsId: m.obsId || tool.id || '',
+      stepIndex: m.stepIndex ?? stepIndexHint,
+      pathHint: m.pathHint || m.path || tool.pathHint,
       label: m.label || (tool.pathHint ? `${tool.name} · ${tool.pathHint}` : tool.summary),
-    })));
+    })), conv.traceId || '');
   }
 
   // Rich plugin structured views (deliver v2, write_todos, ask_user, fill_draft)
@@ -1474,7 +3480,7 @@ function renderToolCard(tool, conv, stepKey) {
       : tool.outputText;
     if (hideRawByDefault) {
       bodyHtml += `
-        <details class="raw-out-collapse">
+        <details class="raw-out-collapse" data-details-key="tool-raw:${escapeHtml(conv.traceId)}:${escapeHtml(tool.id)}">
           <summary>查看原始工具返回 (${tool.outputText.length} 字符)</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(clipped)}</pre>
         </details>`;
@@ -1490,14 +3496,17 @@ function renderToolCard(tool, conv, stepKey) {
     }
   }
 
-  // Nested Subagent conversation (for `task` tool)
+  // Nested Subagent conversation (for `task` tool); cap visual recursion depth in UI while keeping full tree for pricing/export
   if (tool.subagentConversation) {
     const sub = tool.subagentConversation;
+    const nestedHtml = renderDepth < 32
+      ? sub.steps.map((st) => renderStepCard(st, conv, `${stepKey}-sub-${tool.id}`, renderDepth + 1)).join('')
+      : `<div style="font-size:12px;color:var(--muted)">嵌套层数超过 32 层，已在界面折叠（完整费用与全部 Span 树已计入统计，可切至「原始 Span 树」查看）</div>`;
     bodyHtml += `
-      <details class="subagent-box" open>
+      <details class="subagent-box" data-details-key="tool-subagent:${escapeHtml(conv.traceId)}:${escapeHtml(tool.id)}" open>
         <summary>🤖 子代理执行流 (${sub.steps.length} 步 · ${formatDuration(sub.metrics.totalLatency)})</summary>
         <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
-          ${sub.steps.map((st) => renderStepCard(st, conv, `${stepKey}-sub-${tool.id}`)).join('')}
+          ${nestedHtml}
         </div>
       </details>`;
   }
@@ -1513,7 +3522,7 @@ function renderToolCard(tool, conv, stepKey) {
         <div class="tool-head-right">
           <span class="lat-badge ${latCls}">${formatDuration(tool.latency)}</span>
           <button class="mini-link" data-inspect-obs="${escapeHtml(tool.id)}" data-trace-id="${escapeHtml(conv.traceId)}">JSON</button>
-          <a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, tool.id))}" target="_blank" rel="noopener" title="定位到 Langfuse 原 Span">↗</a>
+          ${renderObsLinkHtml(conv, tool.id, '↗', 'title="定位到 Langfuse 原 Span"')}
         </div>
       </div>
       <div id="${escapeHtml(cardId)}" class="tool-body" ${expanded ? '' : 'hidden'}>
@@ -1540,7 +3549,7 @@ function stepMatchesFilter(step) {
   return hay.includes(q);
 }
 
-function renderStepCard(step, conv, prefix = '') {
+function renderStepCard(step, conv, prefix = '', renderDepth = 0) {
   if (!stepMatchesFilter(step)) return '';
   const g = step.generation;
   const hasErr = step.tools.some((t) => t.status === 'error') || g?.level === 'ERROR';
@@ -1584,17 +3593,17 @@ function renderStepCard(step, conv, prefix = '') {
   if (g?.newMedia?.length) {
     if (g.newMedia.length > 4 || (step.stepIndex <= 2 && g.newMedia.length > 3)) {
       body += `
-        <details style="border:1px solid var(--border);border-radius:9px;padding:7px 11px;background:var(--surface-2)">
+        <details data-details-key="step-media:${escapeHtml(conv.traceId)}:${escapeHtml(g.id || stepDomId)}" style="border:1px solid var(--border);border-radius:9px;padding:7px 11px;background:var(--surface-2)">
           <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--teal)">
             📚 多轮上下文历史 / 批量视觉图片 (${g.newMedia.length} 张，点击展开预览 · 也可在「图片对比」标签查看)
           </summary>
-          <div style="margin-top:8px">${renderMediaStrip(g.newMedia)}</div>
+          <div style="margin-top:8px">${renderMediaStrip(g.newMedia, conv.traceId || '')}</div>
         </details>`;
     } else {
       body += `
         <div>
           <div style="font-size:11.5px;font-weight:700;color:var(--teal);margin-bottom:4px">👁 本步新进入模型视野的图片 (${g.newMedia.length})</div>
-          ${renderMediaStrip(g.newMedia)}
+          ${renderMediaStrip(g.newMedia, conv.traceId || '')}
         </div>`;
     }
   }
@@ -1603,7 +3612,7 @@ function renderStepCard(step, conv, prefix = '') {
   if (state.showThinking && g?.thinking?.length) {
     const thinkText = g.thinking.join('\n\n');
     body += `
-      <details class="thinking-box" open>
+      <details class="thinking-box" data-details-key="step-thinking:${escapeHtml(conv.traceId)}:${escapeHtml(g.id || stepDomId)}" open>
         <summary>
           <span>💭 Thinking 深度思考</span>
           <span style="font-weight:500;opacity:0.8">${thinkText.length} 字符${g.usage.reasoning ? ` · ${formatNumber(g.usage.reasoning)} tokens` : ''}</span>
@@ -1627,7 +3636,7 @@ function renderStepCard(step, conv, prefix = '') {
 
   // Tool calls paired in this step
   if (step.tools.length > 0) {
-    body += step.tools.map((t) => renderToolCard(t, conv, stepDomId)).join('');
+    body += step.tools.map((t) => renderToolCard(t, conv, stepDomId, step.stepIndex, renderDepth)).join('');
   } else if (g?.toolCalls?.length) {
     // Fallback if tool observations weren't flushed yet (e.g. still running!)
     body += g.toolCalls
@@ -1652,14 +3661,14 @@ function renderStepCard(step, conv, prefix = '') {
         <div class="step-head-left">
           <span class="step-num">Step ${step.stepIndex}</span>
           ${g?.model ? `<span class="pill pill-indigo">${escapeHtml(g.model)}</span>` : ''}
-          ${g ? `<span class="lat-badge ${g.latency >= 30 ? 'very-slow' : g.latency >= 15 ? 'slow' : ''}">${formatDuration(g.latency)}</span>` : ''}
+          ${g ? `<span class="lat-badge ${g.latency >= 30 ? 'very-slow' : g.latency >= 15 ? 'slow' : ''}">${g.latency == null ? '未知' : formatDuration(g.latency)}</span>` : ''}
           ${g?.ttft ? `<span class="step-meta">TTFT ${formatDuration(g.ttft)}</span>` : ''}
           ${tokStr ? `<span class="step-meta">${tokStr}</span>` : ''}
           ${stepCostHtml}
         </div>
         <div class="step-head-actions">
           ${g ? `<button class="mini-link" data-inspect-context="${escapeHtml(g.id)}" data-trace-id="${escapeHtml(conv.traceId)}">🔍 完整上下文 (${g.totalInputMessages}条)</button>` : ''}
-          ${g ? `<a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, g.id))}" target="_blank" rel="noopener">↗ 原 Span</a>` : ''}
+          ${g ? renderObsLinkHtml(conv, g.id, '↗ 原 Span') : ''}
         </div>
       </div>
       <div class="step-body">${body || `<div style="color:var(--muted);font-size:12px">(模型返回空内容${g?.usage?.output ? ` · output ${g.usage.output} tokens` : ''})</div>`}</div>
@@ -1682,7 +3691,7 @@ function renderSingleConversation(conv, idx, total) {
         <span>${icon} 阶段 ${idx + 1}/${total} · ${escapeHtml(op.roleLabel)}</span>
         <div style="display:flex;align-items:center;gap:8px;font-weight:500">
           <span>${formatDuration(conv.metrics.totalLatency)} · ${conv.steps.length} 步${escapeHtml(traceCostTxt)}</span>
-          <a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, conv.rootObsId))}" target="_blank" rel="noopener">↗ Langfuse 原 Trace</a>
+          ${renderObsLinkHtml(conv, conv.rootObsId, '↗ Langfuse 原 Trace')}
         </div>
       </div>`);
   }
@@ -1715,69 +3724,83 @@ function renderSingleConversation(conv, idx, total) {
     const vf = op.verifierFeedback;
     if (vf.decision) pillItems.push(`<span class="pill pill-red">决策：${escapeHtml(vf.decision)}</span>`);
     if (vf.grade) pillItems.push(`<span class="pill pill-amber">档位：${escapeHtml(vf.grade)}</span>`);
-    if (vf.score != null) pillItems.push(`<span class="pill pill-blue">分数：${vf.score}</span>`);
+    if (vf.score != null) pillItems.push(`<span class="pill pill-blue">分数：${escapeHtml(String(vf.score))}</span>`);
   }
   if (op.uploadedImages?.length) {
-    for (const im of op.uploadedImages) {
+    op.uploadedImages.forEach((im, imIdx) => {
       const matched = findOpeningMediaForRef(im, conv);
-      const url = getMediaUrl(matched || im);
+      const refObj = matched || im;
+      const url = getMediaUrl(refObj);
       const cap = `[输入原图] 图${im.index}: ${im.name}`;
+      const signedMid = !getDirectMediaUrl(refObj) && refObj?.mediaId ? refObj.mediaId : '';
+      const itemKey = getMediaStableKey(refObj, imIdx, conv.traceId || '');
       if (url) {
         pillItems.push(
-          `<button type="button" class="pill pill-teal pill-clickable" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" title="点击放大查看输入原图 · ${escapeHtml(im.path)}">🖼 图${im.index}: ${escapeHtml(im.name)} 🔍</button>`,
+          `<button type="button" class="pill pill-teal pill-clickable" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" data-lightbox-key="${escapeHtml(itemKey)}"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}" data-lightbox-media-id="${escapeHtml(signedMid)}"` : ''} title="点击放大查看输入原图 · ${escapeHtml(im.path)}">🖼 图${escapeHtml(String(im.index))}: ${escapeHtml(im.name)} 🔍</button>`,
         );
       } else if (matched?.mediaId || im.mediaId) {
         const mid = matched?.mediaId || im.mediaId;
-        const mErr = state.mediaMap[mid]?.error;
+        const errState = getMediaErrorState(refObj);
         const pLabel = `🖼 图${im.index}: ${im.name}`;
-        if (mErr) {
+        if (errState.error && errState.canRetry) {
           pillItems.push(
-            `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="teal" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(im.path || '')}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(im.path)}">${escapeHtml(pLabel)} ↻</button>`,
+            `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="teal" data-pill-cap="${escapeHtml(cap)}" data-pill-key="${escapeHtml(itemKey)}" data-pill-path="${escapeHtml(im.path || '')}" title="${escapeHtml(errState.error)} — 点击重试加载 · ${escapeHtml(im.path)}">${escapeHtml(pLabel)} ↻</button>`,
+          );
+        } else if (errState.error) {
+          pillItems.push(
+            `<span class="pill pill-red" title="${escapeHtml(errState.error)} · ${escapeHtml(im.path)}">${escapeHtml(pLabel)} ⚠</span>`,
           );
         } else {
           pillItems.push(
-            `<span class="pill pill-teal" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="teal" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(im.path || '')}" title="正在加载输入原图… · ${escapeHtml(im.path)}">${escapeHtml(pLabel)} ⏳</span>`,
+            `<span class="pill pill-teal" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="teal" data-pill-cap="${escapeHtml(cap)}" data-pill-key="${escapeHtml(itemKey)}" data-pill-path="${escapeHtml(im.path || '')}" title="正在加载输入原图… · ${escapeHtml(im.path)}">${escapeHtml(pLabel)} ⏳</span>`,
           );
         }
       } else {
         pillItems.push(
-          `<span class="pill pill-teal" title="${escapeHtml(im.path)}（当前 Trace 中未捕获此图二进制或 URL）">🖼 图${im.index}: ${escapeHtml(im.name)}</span>`,
+          `<span class="pill pill-teal" title="${escapeHtml(im.path)}（当前 Trace 中未捕获此图二进制或 URL）">🖼 图${escapeHtml(String(im.index))}: ${escapeHtml(im.name)}</span>`,
         );
       }
-    }
+    });
   }
   if (op.attachedFiles?.length) {
-    for (const f of op.attachedFiles) {
+    op.attachedFiles.forEach((f, fIdx) => {
       const ico = f.isImage ? '🖼' : '📄';
       if (f.isImage) {
         const matched = findOpeningMediaForRef(f, conv);
-        const url = getMediaUrl(matched || f);
+        const refObj = matched || f;
+        const url = getMediaUrl(refObj);
         const cap = `[输入原图] ${f.name}`;
+        const signedMid = !getDirectMediaUrl(refObj) && refObj?.mediaId ? refObj.mediaId : '';
+        const itemKey = getMediaStableKey(refObj, fIdx, conv.traceId || '');
         if (url) {
           pillItems.push(
-            `<button type="button" class="pill pill-blue pill-clickable" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" title="点击放大查看输入原图 · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} 🔍</button>`,
+            `<button type="button" class="pill pill-blue pill-clickable" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" data-lightbox-key="${escapeHtml(itemKey)}"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}" data-lightbox-media-id="${escapeHtml(signedMid)}"` : ''} title="点击放大查看输入原图 · ${escapeHtml(f.path)}">${ico} ${escapeHtml(f.name)} 🔍</button>`,
           );
-          continue;
+          return;
         } else if (matched?.mediaId || f.mediaId) {
           const mid = matched?.mediaId || f.mediaId;
-          const mErr = state.mediaMap[mid]?.error;
+          const errState = getMediaErrorState(refObj);
           const pLabel = `${ico} ${f.name}`;
-          if (mErr) {
+          if (errState.error && errState.canRetry) {
             pillItems.push(
-              `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="blue" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(f.path || '')}" title="${escapeHtml(mErr)} — 点击重试加载 · ${escapeHtml(f.path)}">${escapeHtml(pLabel)} ↻</button>`,
+              `<button type="button" class="pill pill-red pill-clickable" data-retry-media="${escapeHtml(mid)}" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="blue" data-pill-cap="${escapeHtml(cap)}" data-pill-key="${escapeHtml(itemKey)}" data-pill-path="${escapeHtml(f.path || '')}" title="${escapeHtml(errState.error)} — 点击重试加载 · ${escapeHtml(f.path)}">${escapeHtml(pLabel)} ↻</button>`,
+            );
+          } else if (errState.error) {
+            pillItems.push(
+              `<span class="pill pill-red" title="${escapeHtml(errState.error)} · ${escapeHtml(f.path)}">${escapeHtml(pLabel)} ⚠</span>`,
             );
           } else {
             pillItems.push(
-              `<span class="pill pill-blue" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="blue" data-pill-cap="${escapeHtml(cap)}" data-pill-path="${escapeHtml(f.path || '')}" title="正在加载输入原图… · ${escapeHtml(f.path)}">${escapeHtml(pLabel)} ⏳</span>`,
+              `<span class="pill pill-blue" data-media-pill="${escapeHtml(mid)}" data-pill-label="${escapeHtml(pLabel)}" data-pill-tone="blue" data-pill-cap="${escapeHtml(cap)}" data-pill-key="${escapeHtml(itemKey)}" data-pill-path="${escapeHtml(f.path || '')}" title="正在加载输入原图… · ${escapeHtml(f.path)}">${escapeHtml(pLabel)} ⏳</span>`,
             );
           }
-          continue;
+          return;
         }
       }
       pillItems.push(
         `<span class="pill pill-blue" title="${escapeHtml(f.path)}${f.isImage ? '（当前 Trace 中未捕获此图二进制或 URL）' : ''}">${ico} ${escapeHtml(f.name)}</span>`,
       );
-    }
+    });
   }
   if (op.dateText) {
     pillItems.push(`<span class="pill pill-gray">📅 ${escapeHtml(op.dateText)}</span>`);
@@ -1785,14 +3808,21 @@ function renderSingleConversation(conv, idx, total) {
   const extraPills = pillItems.length ? `<div class="scene-row">${pillItems.join('')}</div>` : '';
   const openingMediaList = collectOpeningDisplayMedia(conv);
 
+  const ctxKindCount = new Map();
   const ctxBlocksHtml = (op.contextBlocks || [])
-    .map(
-      (blk) => `
-      <details class="opening-ctx-box">
+    .map((blk) => {
+      const baseTag = blk.id || `${blk.kind || ''}:${blk.title || ''}`;
+      const occ = (ctxKindCount.get(baseTag) || 0) + 1;
+      ctxKindCount.set(baseTag, occ);
+      const blkKey = blk.id
+        ? `opening-ctx:${conv.traceId || idx}:id:${blk.id}`
+        : `opening-ctx:${conv.traceId || idx}:${baseTag}:${occ}`;
+      return `
+      <details class="opening-ctx-box" data-details-key="${escapeHtml(blkKey)}">
         <summary>${escapeHtml(blk.title)} (${blk.content.length} 字符)</summary>
         <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(blk.content)}</pre>
-      </details>`,
-    )
+      </details>`;
+    })
     .join('');
 
   const rawDisp = op.displayText || '';
@@ -1814,9 +3844,9 @@ function renderSingleConversation(conv, idx, total) {
       </div>
       ${userTextHtml}
       ${extraPills}
-      ${openingMediaList.length ? renderMediaStrip(openingMediaList) : ''}
+      ${openingMediaList.length ? renderMediaStrip(openingMediaList, conv.traceId || '') : ''}
       ${ctxBlocksHtml}
-      ${op.systemNotes ? `<details class="opening-ctx-box"><summary>查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
+      ${op.systemNotes ? `<details class="opening-ctx-box" data-details-key="opening-notes:${escapeHtml(conv.traceId || idx)}"><summary>查看系统注入的输入图片路径与指令</summary><pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(op.systemNotes)}</pre></details>` : ''}
     </section>`);
 
   // ReAct Steps (strict chronological order matching the Agent's execution flow)
@@ -1841,7 +3871,7 @@ function renderSingleConversation(conv, idx, total) {
             <span>${isUserStop ? '⏹ Trace 已主动停止' : '❌ Trace 执行异常中断'} <span class="pill ${isUserStop ? 'pill-amber' : 'pill-red'}">${escapeHtml(te.obsType)} · ${escapeHtml(te.obsName)}</span></span>
             <div style="display:flex;gap:6px;align-items:center">
               <button type="button" class="mini-link" data-inspect-obs="${escapeHtml(te.obsId)}" data-trace-id="${escapeHtml(conv.traceId)}">JSON</button>
-              <a class="mini-link" href="${escapeHtml(langfuseObsDeepLink(conv, te.obsId))}" target="_blank" rel="noopener">↗ 原 Span</a>
+              ${renderObsLinkHtml(conv, te.obsId, '↗ 原 Span')}
             </div>
           </div>
           <div class="trace-error-msg">${escapeHtml(te.statusMessage || '未知错误')}</div>
@@ -1930,7 +3960,7 @@ function renderVerdictCard(v, traceId) {
           <tr class="${rowCls}" data-defect="${isDefect ? '1' : '0'}">
             <td class="v-col-dim"><strong>${escapeHtml(it.d)}</strong> ${escapeHtml(it.name)}</td>
             <td class="v-col-weight">${weightBadge}</td>
-            <td class="v-col-sc"><span class="v-sc-dot ${scCls}">${it.sc != null ? it.sc : '-'}</span></td>
+            <td class="v-col-sc"><span class="v-sc-dot ${scCls}">${it.sc != null ? escapeHtml(String(it.sc)) : '-'}</span></td>
             <td class="v-col-fact">${escapeHtml(it.fact || '-')}</td>
             <td class="v-col-loc">${escapeHtml(it.loc || '-')}</td>
             <td class="v-col-fix">${escapeHtml(it.fix || '-')}</td>
@@ -1980,7 +4010,7 @@ function renderVerdictCard(v, traceId) {
             <strong>Stage 1 保真与指令专审 (${escapeHtml(s1.imageId)})</strong>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            ${s1.score != null ? `<span class="pill ${scoreTierTone}">得分 ${s1.score}${s1.tier ? ` · Tier ${escapeHtml(s1.tier)}` : ''}</span>` : ''}
+            ${s1.score != null ? `<span class="pill ${scoreTierTone}">得分 ${escapeHtml(String(s1.score))}${s1.tier ? ` · Tier ${escapeHtml(s1.tier)}` : ''}</span>` : ''}
             <span class="pill ${guardrailTone}">${guardrailText}</span>
           </div>
         </div>
@@ -1999,7 +4029,19 @@ function renderVerdictCard(v, traceId) {
 
     const s2Rows = s2.subscores
       ? Object.entries(s2.subscores).map(([k, val]) => {
-          const num = Number(val || 0);
+          const isMissing = val === null || val === undefined || (typeof val === 'string' && val.trim() === '');
+          const parsedNum = isMissing ? NaN : Number(val);
+          if (!Number.isFinite(parsedNum)) {
+            const rawLbl = isMissing ? '未评分' : String(val);
+            return `
+              <tr>
+                <td class="v-col-dim"><strong>${escapeHtml(VERIFIER_STAGE2_LABELS[k] || k)}</strong></td>
+                <td class="v-col-sc"><span style="color:var(--muted)">${escapeHtml(rawLbl)}</span></td>
+                <td style="min-width:180px;vertical-align:middle"><span style="color:var(--muted);font-size:11.5px">—</span></td>
+                <td class="v-col-weight"><span class="pill pill-gray">未评分</span></td>
+              </tr>`;
+          }
+          const num = parsedNum;
           const pct = Math.max(0, Math.min(100, Math.round((num / 25) * 100)));
           const barCls = num <= 10 ? 'v-bar-red' : num < 17 ? 'v-bar-amber' : 'v-bar-green';
           const statusPill = num <= 10
@@ -2012,7 +4054,7 @@ function renderVerdictCard(v, traceId) {
           return `
             <tr class="${num <= 10 ? 'row-sc-0' : num < 17 ? 'row-sc-1' : 'row-sc-2'}">
               <td class="v-col-dim"><strong>${escapeHtml(VERIFIER_STAGE2_LABELS[k] || k)}</strong></td>
-              <td class="v-col-sc"><strong>${num}</strong> <span style="color:var(--muted);font-weight:400">/ 25</span></td>
+              <td class="v-col-sc"><strong>${escapeHtml(String(num))}</strong> <span style="color:var(--muted);font-weight:400">/ 25</span></td>
               <td style="min-width:180px;vertical-align:middle">
                 <div class="v-s2-bar"><div class="${barCls}" style="width:${pct}%"></div></div>
               </td>
@@ -2034,7 +4076,7 @@ function renderVerdictCard(v, traceId) {
             <strong>Stage 2 写实审美专审 (${escapeHtml(s2.imageId)})</strong>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            ${s2.score != null ? `<span class="pill ${s2.score >= 70 ? 'pill-green' : s2.score >= 60 ? 'pill-amber' : 'pill-red'}">得分 ${s2.score} / 100${s2.tier ? ` · Tier ${escapeHtml(s2.tier)}` : ''}</span>` : ''}
+            ${s2.score != null ? `<span class="pill ${Number(s2.score) >= 70 ? 'pill-green' : Number(s2.score) >= 60 ? 'pill-amber' : 'pill-red'}">得分 ${escapeHtml(String(s2.score))} / 100${s2.tier ? ` · Tier ${escapeHtml(s2.tier)}` : ''}</span>` : ''}
             ${s2.decision ? `<span class="pill ${s2.decision === 'PASS' ? 'pill-green' : 'pill-amber'}">${escapeHtml(s2.decision)}</span>` : ''}
           </div>
         </div>
@@ -2072,8 +4114,8 @@ function renderVerdictCard(v, traceId) {
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
           ${v.decision ? `<span class="pill ${isPass ? 'pill-green' : 'pill-red'}">${escapeHtml(v.decision)}</span>` : ''}
           ${v.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(v.grade)}</span>` : ''}
-          ${v.score != null ? `<span class="pill pill-blue">综合分 ${v.score}</span>` : ''}
-          ${v.stage1Score != null && v.stage2Score != null ? `<span class="pill pill-gray">S1=${v.stage1Score} · S2=${v.stage2Score}</span>` : ''}
+          ${v.score != null ? `<span class="pill pill-blue">综合分 ${escapeHtml(String(v.score))}</span>` : ''}
+          ${v.stage1Score != null && v.stage2Score != null ? `<span class="pill pill-gray">S1=${escapeHtml(String(v.stage1Score))} · S2=${escapeHtml(String(v.stage2Score))}</span>` : ''}
           ${telMeta}
         </div>
       </div>
@@ -2081,12 +4123,12 @@ function renderVerdictCard(v, traceId) {
       ${stage1Html}
       ${stage2Html}
       <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px">
-        <details style="flex:1;min-width:240px">
+        <details data-details-key="verdict-raw:${escapeHtml(traceId)}" style="flex:1;min-width:240px">
           <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开完整 verdict.json</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.raw || v, null, 2))}</pre>
         </details>
         ${v.responseRaw ? `
-        <details style="flex:1;min-width:240px">
+        <details data-details-key="verdict-resp:${escapeHtml(traceId)}" style="flex:1;min-width:240px">
           <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开原始 response.json${v.responseTruncated ? '（已从截断文本自动恢复 Stage 1 / Stage 2 结构）' : ''}</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.responseRaw, null, 2))}</pre>
         </details>` : ''}
@@ -2098,12 +4140,16 @@ function renderConversationView() {
   const convs = activeConversations();
   const stage = document.getElementById('stage');
   if (convs.length === 0) {
-    stage.innerHTML = `<div class="state-box"><div>当前会话在 Langfuse 中暂无 Trace 数据，请稍候点击刷新。</div></div>`;
+    const emptyMsg =
+      state.turnSelectionPinned && state.selectedTurnId
+        ? `指定轮次（${escapeHtml(state.selectedTurnId)}）在当前 Session 中暂无有效 Trace（可能已归属其他会话或尚未完成），可从左侧选择其他轮次或点击刷新。`
+        : '当前会话在 Langfuse 中暂无 Trace 数据，请稍候点击刷新。';
+    stage.innerHTML = `<div class="state-box"><div>${emptyMsg}</div></div>`;
     return;
   }
 
   let innerHtml = '';
-  if (state.combineSessionMode && state.turns.length > 1) {
+  if (state.combineSessionMode && state.turns.length >= 1) {
     const blocks = [];
     state.turns.forEach((turn, tIdx) => {
       const turnConvs = turn.traces
@@ -2150,6 +4196,8 @@ function renderConversationView() {
       state.combineSessionMode = false;
       state.combineTurnMode = turn.traces.length > 1;
       state.selectedTraceId = turn.traces[0].traceId;
+      state.traceSelectionPinned = false;
+      state.turnSelectionPinned = true;
       await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
     });
   });
@@ -2171,7 +4219,7 @@ function renderRawTreeNode(node, conv, depth = 0) {
         ${node.omittedMessages > 0 ? `<span class="pill pill-gray" title="上报瘦身已省略前置历史消息条数">✂ 略过 ${node.omittedMessages} 条</span>` : ''}
         <span class="lat-badge ${node.latency >= 15 ? 'slow' : ''}">${formatDuration(node.latency)}</span>
         ${node.usage?.total ? `<span class="step-meta">Σ ${formatNumber(node.usage.total)}</span>` : ''}
-        <a class="mini-link" style="margin-left:auto" href="${escapeHtml(langfuseObsDeepLink(conv, node.id))}" target="_blank" rel="noopener">↗</a>
+        ${renderObsLinkHtml(conv, node.id, '↗', 'style="margin-left:auto"')}
       </div>`;
   const nextDepth = !state.showRawNoise && node.isNoise ? depth : depth + 1;
   return selfHtml + node.children.map((ch) => renderRawTreeNode(ch, conv, nextDepth)).join('');
@@ -2220,14 +4268,20 @@ function renderGalleryView() {
     return;
   }
 
-  if (!state.compareUserTouched) {
-    const def = pickDefaultComparePair(media);
-    state.compareLeftIdx = def.leftIdx;
-    state.compareRightIdx = def.rightIdx;
+  const mediaKeys = media.map((m, i) => getMediaStableKey(m, i));
+  const def = pickDefaultComparePair(media);
+  let leftIdx = def.leftIdx;
+  let rightIdx = def.rightIdx;
+  if (state.compareUserTouched) {
+    const foundLeft = state.compareLeftKey ? mediaKeys.indexOf(state.compareLeftKey) : -1;
+    const foundRight = state.compareRightKey ? mediaKeys.indexOf(state.compareRightKey) : -1;
+    leftIdx = foundLeft >= 0 ? foundLeft : Math.min(state.compareLeftIdx, media.length - 1);
+    rightIdx = foundRight >= 0 ? foundRight : Math.min(media.length > 1 ? state.compareRightIdx : 0, media.length - 1);
   }
-
-  const leftIdx = Math.min(state.compareLeftIdx, media.length - 1);
-  const rightIdx = Math.min(media.length > 1 ? state.compareRightIdx : 0, media.length - 1);
+  state.compareLeftIdx = leftIdx;
+  state.compareRightIdx = rightIdx;
+  state.compareLeftKey = mediaKeys[leftIdx] || '';
+  state.compareRightKey = mediaKeys[rightIdx] || '';
   const leftM = media[leftIdx];
   const rightM = media[rightIdx];
   const leftUrl = getMediaUrl(leftM);
@@ -2237,14 +4291,22 @@ function renderGalleryView() {
     media
       .map(
         (m, i) =>
-          `<option value="${i}" ${i === selectedIdx ? 'selected' : ''}>#${i + 1} · Step ${m.stepIndex} · ${escapeHtml(m.label || m.mediaId)}</option>`,
+          `<option value="${i}" ${i === selectedIdx ? 'selected' : ''}>#${i + 1} · Step ${m.stepIndex} · ${escapeHtml(m.label || m.mediaId || '图片')}</option>`,
       )
       .join('');
 
-  const leftErr = leftM?.mediaId ? state.mediaMap[leftM.mediaId]?.error : null;
-  const rightErr = rightM?.mediaId ? state.mediaMap[rightM.mediaId]?.error : null;
-  const leftCap = `左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${leftM.label || leftM.mediaId}`;
-  const rightCap = `右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${rightM.label || rightM.mediaId}`;
+  const leftErrState = getMediaErrorState(leftM);
+  const rightErrState = getMediaErrorState(rightM);
+  const leftCap = `左图 · #${leftIdx + 1} · Step ${leftM.stepIndex} · ${leftM.label || leftM.mediaId || '图片'}`;
+  const rightCap = `右图 · #${rightIdx + 1} · Step ${rightM.stepIndex} · ${rightM.label || rightM.mediaId || '图片'}`;
+  const leftSignedMid = leftM?.mediaId && !getDirectMediaUrl(leftM) ? leftM.mediaId : '';
+  const rightSignedMid = rightM?.mediaId && !getDirectMediaUrl(rightM) ? rightM.mediaId : '';
+  const leftPlaceholder = leftErrState.error
+    ? `❌ ${escapeHtml(leftErrState.error)}${leftErrState.canRetry ? '<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>' : ''}`
+    : '🖼 加载中…';
+  const rightPlaceholder = rightErrState.error
+    ? `❌ ${escapeHtml(rightErrState.error)}${rightErrState.canRetry ? '<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>' : ''}`
+    : '🖼 加载中…';
 
   stage.innerHTML = `
     <div class="gallery-wrap">
@@ -2257,15 +4319,15 @@ function renderGalleryView() {
           <button type="button" id="btn-cmp-reset" class="mini-link" title="重置为首图与最终交付图">↺ 首图 / 交付图</button>
         </div>
         <div class="compare-grid">
-          <div class="compare-pane"${!leftUrl && leftM?.mediaId ? ` data-compare-slot="${escapeHtml(leftM.mediaId)}" data-compare-cap="${escapeHtml(leftCap)}" data-compare-pos="0"` : ''}${!leftUrl && leftErr && leftM?.mediaId ? ` data-retry-media="${escapeHtml(leftM.mediaId)}" title="点击重新加载图片"` : ''}>
-            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="${escapeHtml(leftCap)}" data-lightbox-group="compare" data-lightbox-pos="0"${leftM.mediaId && !leftM.url ? ` data-media-id="${escapeHtml(leftM.mediaId)}"` : ''} />` : `<div class="media-placeholder">${leftErr ? `❌ ${escapeHtml(leftErr)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载中…'}</div>`}
+          <div class="compare-pane" data-compare-key="${escapeHtml(mediaKeys[leftIdx] || '')}"${leftSignedMid ? ` data-media-id="${escapeHtml(leftSignedMid)}"` : ''}${!leftUrl && leftM?.mediaId ? ` data-compare-slot="${escapeHtml(leftM.mediaId)}" data-compare-cap="${escapeHtml(leftCap)}" data-compare-pos="0"` : ''}${!leftUrl && leftErrState.canRetry && leftM?.mediaId ? ` data-retry-media="${escapeHtml(leftM.mediaId)}" title="点击重新加载图片"` : ''}>
+            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="${escapeHtml(leftCap)}" data-lightbox-key="${escapeHtml(mediaKeys[leftIdx] || '')}" data-lightbox-group="compare" data-lightbox-pos="0"${leftSignedMid ? ` data-media-id="${escapeHtml(leftSignedMid)}" data-lightbox-media-id="${escapeHtml(leftSignedMid)}"` : ''} />` : `<div class="media-placeholder">${leftPlaceholder}</div>`}
             <div class="compare-pane-cap">${escapeHtml(leftCap)}</div>
-            ${leftUrl ? renderMediaMetaBadge(leftUrl) : ''}
+            ${leftUrl ? renderMediaMetaBadge(leftUrl, getMediaDigest(leftM)) : ''}
           </div>
-          <div class="compare-pane"${!rightUrl && rightM?.mediaId ? ` data-compare-slot="${escapeHtml(rightM.mediaId)}" data-compare-cap="${escapeHtml(rightCap)}" data-compare-pos="1"` : ''}${!rightUrl && rightErr && rightM?.mediaId ? ` data-retry-media="${escapeHtml(rightM.mediaId)}" title="点击重新加载图片"` : ''}>
-            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="${escapeHtml(rightCap)}" data-lightbox-group="compare" data-lightbox-pos="1"${rightM.mediaId && !rightM.url ? ` data-media-id="${escapeHtml(rightM.mediaId)}"` : ''} />` : `<div class="media-placeholder">${rightErr ? `❌ ${escapeHtml(rightErr)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载中…'}</div>`}
+          <div class="compare-pane" data-compare-key="${escapeHtml(mediaKeys[rightIdx] || '')}"${rightSignedMid ? ` data-media-id="${escapeHtml(rightSignedMid)}"` : ''}${!rightUrl && rightM?.mediaId ? ` data-compare-slot="${escapeHtml(rightM.mediaId)}" data-compare-cap="${escapeHtml(rightCap)}" data-compare-pos="1"` : ''}${!rightUrl && rightErrState.canRetry && rightM?.mediaId ? ` data-retry-media="${escapeHtml(rightM.mediaId)}" title="点击重新加载图片"` : ''}>
+            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="${escapeHtml(rightCap)}" data-lightbox-key="${escapeHtml(mediaKeys[rightIdx] || '')}" data-lightbox-group="compare" data-lightbox-pos="1"${rightSignedMid ? ` data-media-id="${escapeHtml(rightSignedMid)}" data-lightbox-media-id="${escapeHtml(rightSignedMid)}"` : ''} />` : `<div class="media-placeholder">${rightPlaceholder}</div>`}
             <div class="compare-pane-cap">${escapeHtml(rightCap)}</div>
-            ${rightUrl ? renderMediaMetaBadge(rightUrl) : ''}
+            ${rightUrl ? renderMediaMetaBadge(rightUrl, getMediaDigest(rightM)) : ''}
           </div>
         </div>
       </div>` : ''}
@@ -2276,17 +4338,22 @@ function renderGalleryView() {
           ${media
             .map((m, i) => {
               const url = getMediaUrl(m);
-              const res = state.mediaMap[m.mediaId];
-              const cap = `#${i + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId}`;
+              const errState = getMediaErrorState(m);
+              const cap = `#${i + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId || '图片'}`;
+              const itemKey = mediaKeys[i] || '';
               const tagBadge = m.tag
                 ? `<span class="media-tag media-tag-${escapeHtml(m.tagKind || 'artifact')}">${escapeHtml(m.tag)}</span>`
                 : '';
+              const signedMid = m.mediaId && !getDirectMediaUrl(m) ? m.mediaId : '';
+              const placeholderHtml = errState.error
+                ? `❌ ${escapeHtml(errState.error)}${errState.canRetry ? '<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>' : ''}`
+                : '🖼 加载中…';
               return `
-                <div class="media-thumb" ${url ? `data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}"` : `${m.mediaId ? `data-media-slot="${escapeHtml(m.mediaId)}" data-media-cap="${escapeHtml(cap)}"` : ''}${res?.error && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}`}>
+                <div class="media-thumb"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} ${url ? `data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" data-lightbox-key="${escapeHtml(itemKey)}"${signedMid ? ` data-lightbox-media-id="${escapeHtml(signedMid)}"` : ''}` : `${m.mediaId ? `data-media-slot="${escapeHtml(m.mediaId)}" data-media-cap="${escapeHtml(cap)}" data-media-key="${escapeHtml(itemKey)}"` : ''}${errState.canRetry && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}`}>
                   ${tagBadge}
-                  ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${m.mediaId && !m.url ? ` data-media-id="${escapeHtml(m.mediaId)}"` : ''} />` : `<div class="media-placeholder">${res?.error ? `❌ ${escapeHtml(res.error)}<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>` : '🖼 加载中…'}</div>`}
+                  ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} />` : `<div class="media-placeholder">${placeholderHtml}</div>`}
                   <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
-                  ${url ? renderMediaMetaBadge(url) : ''}
+                  ${url ? renderMediaMetaBadge(url, getMediaDigest(m)) : ''}
                 </div>`;
             })
             .join('')}
@@ -2295,27 +4362,82 @@ function renderGalleryView() {
     </div>`;
 
   document.getElementById('sel-cmp-left')?.addEventListener('change', (e) => {
+    const nextIdx = Number(e.target.value);
     state.compareUserTouched = true;
-    state.compareLeftIdx = Number(e.target.value);
+    state.compareLeftIdx = nextIdx;
+    state.compareLeftKey = mediaKeys[nextIdx] || '';
     renderGalleryView();
   });
   document.getElementById('sel-cmp-right')?.addEventListener('change', (e) => {
+    const nextIdx = Number(e.target.value);
     state.compareUserTouched = true;
-    state.compareRightIdx = Number(e.target.value);
+    state.compareRightIdx = nextIdx;
+    state.compareRightKey = mediaKeys[nextIdx] || '';
     renderGalleryView();
   });
   document.getElementById('btn-cmp-reset')?.addEventListener('click', () => {
     state.compareUserTouched = false;
+    state.compareLeftKey = '';
+    state.compareRightKey = '';
     renderGalleryView();
   });
   bindStageEvents();
 }
 
+function renderStageLoadingBox(text) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  stage.innerHTML = `<div class="state-box"><div class="spinner"></div><div id="loading-progress-text">${escapeHtml(text || '正在加载 Trace 数据…')}</div></div>`;
+}
+
+function renderStageErrorBox() {
+  const stage = document.getElementById('stage');
+  const err = state.stageError;
+  if (!stage || !err) return;
+  stage.innerHTML = `
+    <div class="state-box error">
+      <strong>${escapeHtml(err.title || '加载失败')}</strong>
+      <div>${escapeHtml(err.message || '未知错误')}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+        ${err.reloadLatestConfig ? `<button class="tool-btn accent" id="btn-reload-latest-cfg">🔄 使用最新配置重新加载</button>` : ''}
+        <button class="tool-btn" id="btn-retry-stage">↻ 重试</button>
+        ${err.showOptions ? `<button class="tool-btn" id="btn-err-options">⚙ 检查设置</button>` : ''}
+      </div>
+    </div>`;
+  document.getElementById('btn-reload-latest-cfg')?.addEventListener('click', () => {
+    if (typeof err.reloadLatestConfig === 'function') err.reloadLatestConfig();
+  });
+  document.getElementById('btn-retry-stage')?.addEventListener('click', () => {
+    if (typeof err.retry === 'function') err.retry();
+  });
+  document.getElementById('btn-err-options')?.addEventListener('click', () =>
+    sendMsg({ type: 'OPEN_OPTIONS' }).catch(() => {}),
+  );
+}
+
 function renderActiveView() {
+  if (state.stageStatus === 'loading') {
+    document.getElementById('filter-bar').hidden = true;
+    renderStageLoadingBox(state.stageLoadingText);
+    return;
+  }
+  if (state.stageStatus === 'error' && state.stageError) {
+    document.getElementById('filter-bar').hidden = true;
+    renderStageErrorBox();
+    return;
+  }
+  if (state.stageStatus === 'idle') {
+    document.getElementById('filter-bar').hidden = true;
+    return;
+  }
   document.getElementById('filter-bar').hidden = state.activeView !== 'conversation';
   if (state.activeView === 'conversation') renderConversationView();
   else if (state.activeView === 'raw') renderRawTreeView();
   else renderGalleryView();
+  const lb = document.getElementById('lightbox');
+  if (lb && !lb.hidden) {
+    syncOpenLightboxItems();
+  }
 }
 
 function bindFormatSwitch(rootEl, defaultMode = 'md') {
@@ -2338,13 +4460,29 @@ function bindFormatSwitch(rootEl, defaultMode = 'md') {
   applyMode(defaultMode);
 }
 
-function openSystemPromptInspector(convs) {
+function buildSystemInspectorSignature(convs) {
+  return (convs || [])
+    .map((c) => `${c?.traceId || ''}|${c?.systemPrompt || ''}|${(c?.toolSchemaNames || []).join(',')}`)
+    .join('\n---\n');
+}
+
+function openSystemPromptInspector(convs, { preserveMode = false, preserveTraceId = '' } = {}) {
   if (!convs || convs.length === 0) return;
+  state.inspectorSeq++;
   let activeIdx = 0;
-  let activeMode = 'md'; // default: Markdown view
+  if (preserveTraceId) {
+    const matchedIdx = convs.findIndex((c) => c?.traceId === preserveTraceId);
+    if (matchedIdx >= 0) activeIdx = matchedIdx;
+  }
+  let activeMode = preserveMode && (state.inspectorSystemMode === 'md' || state.inspectorSystemMode === 'raw')
+    ? state.inspectorSystemMode
+    : 'md';
+  state.inspectorSystemSig = buildSystemInspectorSignature(convs);
 
   const renderPanel = () => {
     const conv = convs[activeIdx] || convs[0];
+    state.inspectorSystemMode = activeMode;
+    state.inspectorSystemTraceId = conv?.traceId || '';
     const hasPrompt = Boolean(conv?.systemPrompt);
     const text = conv?.systemPrompt || '(当前 Trace 未捕获到 System Prompt)';
     const lineCount = text.split(/\r?\n/).length;
@@ -2395,12 +4533,16 @@ function openSystemPromptInspector(convs) {
       ? `${conv.opening?.roleLabel || ''} · 工具 ${tools.length} 个`
       : (tools.length ? `工具 ${tools.length} 个` : '');
 
-    openInspector('System Prompt 与可用工具', subtitle, bodyHtml, text);
+    openInspector('System Prompt 与可用工具', subtitle, bodyHtml, text, {
+      kind: 'system',
+      ownerTraceIds: convs.map((c) => c?.traceId).filter(Boolean),
+    });
 
     const root = document.getElementById('sys-prompt-viewer');
     root?.querySelectorAll('[data-fmt-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         activeMode = btn.dataset.fmtMode;
+        state.inspectorSystemMode = activeMode;
         root.querySelectorAll('[data-fmt-mode]').forEach((b) => b.classList.toggle('active', b.dataset.fmtMode === activeMode));
         root.querySelectorAll('[data-fmt-pane]').forEach((p) => { p.hidden = p.dataset.fmtPane !== activeMode; });
       });
@@ -2417,6 +4559,7 @@ function openSystemPromptInspector(convs) {
 }
 
 function openCostBreakdownInspector(summary) {
+  state.inspectorSeq++;
   const ptsLbl = summary.pointsLabel || '点数';
   const matchLabel = (m) => {
     const map = {
@@ -2452,7 +4595,7 @@ function openCostBreakdownInspector(summary) {
     const modelRows = summary.byModel
       .map((m) => {
         const ruleTxt = m.rule
-          ? `${m.rule.provider ? `${m.rule.provider}/` : ''}${m.rule.model} (in ${m.rule.inputPer1k} / out ${m.rule.outputPer1k} · ×${m.profitMultiplier})`
+          ? `${m.rule.provider ? `${m.rule.provider}/` : ''}${m.rule.model} (in ${m.rule.inputPer1k ?? '-'} / out ${m.rule.outputPer1k ?? '-'} · ×${m.profitMultiplier})`
           : matchLabel(m.matchedBy);
         const primary = m.source !== 'none'
           ? formatCostByMode(m, mode, { isTotal: true, pointsLabel: ptsLbl })
@@ -2584,6 +4727,7 @@ function openCostBreakdownInspector(summary) {
         : '未配置单价',
       html,
       JSON.stringify(summary, null, 2),
+      { kind: 'cost' },
     );
     document.getElementById('btn-cost-open-options')?.addEventListener('click', () => {
       sendMsg({ type: 'OPEN_OPTIONS' });
@@ -2604,29 +4748,500 @@ function openCostBreakdownInspector(summary) {
   renderDrawer();
 }
 
-function openInspector(title, subtitle, bodyHtml, copyText) {
+function syncModalInert() {
+  const app = document.getElementById('app');
+  const ins = document.getElementById('inspector-backdrop');
+  const lb = document.getElementById('lightbox');
+  const insOpen = Boolean(ins && !ins.hidden);
+  const lbOpen = Boolean(lb && !lb.hidden);
+  if (app) app.inert = insOpen || lbOpen;
+  if (ins) ins.inert = lbOpen;
+}
+
+function openInspector(title, subtitle, bodyHtml, copyText, { kind = '', ownerTraceId = '', ownerTraceIds = [] } = {}) {
+  const ins = document.getElementById('inspector-backdrop');
+  const wasHidden = ins ? ins.hidden : true;
+  if (wasHidden) {
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    state.inspectorReturnFocusEl = activeEl;
+    state.inspectorReturnFocusId = activeEl?.id || '';
+  }
+  state.inspectorKind = kind || '';
+  state.inspectorOwnerTraceId = ownerTraceId || '';
+  state.inspectorOwnerTraceIds = Array.isArray(ownerTraceIds) ? ownerTraceIds : [];
   state.inspectorText = copyText || '';
   document.getElementById('inspector-title').textContent = title;
   document.getElementById('inspector-subtitle').textContent = subtitle || '';
   document.getElementById('inspector-body').innerHTML = bodyHtml;
-  document.getElementById('inspector-backdrop').hidden = false;
+  if (ins) ins.hidden = false;
+  syncModalInert();
+  if (wasHidden) {
+    document.getElementById('btn-close-inspector')?.focus({ preventScroll: true });
+  }
 }
 
-function buildResolvedAllLightboxItems() {
+function closeInspector() {
+  state.inspectorSeq++;
+  state.inspectorKind = '';
+  state.inspectorOwnerTraceId = '';
+  state.inspectorOwnerTraceIds = [];
+  state.inspectorSystemSig = '';
+  state.inspectorSystemTraceId = '';
+  state.inspectorPendingTraceId = '';
+  const ins = document.getElementById('inspector-backdrop');
+  if (!ins || ins.hidden) return;
+  ins.hidden = true;
+  syncModalInert();
+  const lbOpen = Boolean(document.getElementById('lightbox') && !document.getElementById('lightbox').hidden);
+  const ret = state.inspectorReturnFocusEl;
+  const retId = state.inspectorReturnFocusId;
+  state.inspectorReturnFocusEl = null;
+  state.inspectorReturnFocusId = '';
+  if (!lbOpen) {
+    const targetEl = (ret && ret.isConnected) ? ret : (retId ? document.getElementById(retId) : null);
+    if (targetEl && targetEl.isConnected) {
+      try { targetEl.focus({ preventScroll: true }); } catch {}
+    }
+  }
+}
+
+function lightboxItemIdentityKey(it) {
+  if (!it) return '';
+  if (it.key) return it.key;
+  if (it.mediaId) return `id:${it.mediaId}`;
+  const safe = safeHttpHref(it.url);
+  return safe ? `url:${safe}` : '';
+}
+
+function buildResolvedAllLightboxItems({ keepKey = '', keepMediaId = '' } = {}) {
   const media = getAllActiveMedia();
   const out = [];
   media.forEach((m, i) => {
+    const itemKey = getMediaStableKey(m, i);
+    const directSafe = getDirectMediaUrl(m);
+    const signedMid = m.mediaId && !directSafe ? m.mediaId : '';
     const url = getMediaUrl(m);
-    if (!url) return;
+    const isKeptCurrent = Boolean(
+      (keepKey && itemKey === keepKey) ||
+      (!keepKey && keepMediaId && signedMid && signedMid === keepMediaId),
+    );
+    if (!url && !isKeptCurrent) return;
+    const errState = !url ? getMediaErrorState(m) : { error: null };
     out.push({
-      url,
-      caption: `#${i + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId}`,
+      key: itemKey,
+      url: url || '',
+      mediaId: signedMid,
+      caption: `#${i + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId || '图片'}`,
+      ...(!url ? { pending: !errState.error, error: errState.error || '' } : {}),
     });
   });
   return out;
 }
 
-function renderLightboxCurrent() {
+function buildCompareLightboxSlots() {
+  const media = getAllActiveMedia();
+  if (media.length < 2) return null;
+  const mediaKeys = media.map((m, i) => getMediaStableKey(m, i));
+  const def = pickDefaultComparePair(media);
+  let leftIdx = def.leftIdx;
+  let rightIdx = def.rightIdx;
+  if (state.compareUserTouched) {
+    const foundLeft = state.compareLeftKey ? mediaKeys.indexOf(state.compareLeftKey) : -1;
+    const foundRight = state.compareRightKey ? mediaKeys.indexOf(state.compareRightKey) : -1;
+    leftIdx = foundLeft >= 0 ? foundLeft : Math.min(state.compareLeftIdx, media.length - 1);
+    rightIdx = foundRight >= 0 ? foundRight : Math.min(state.compareRightIdx, media.length - 1);
+  }
+  const makeSlot = (m, idx, sideLabel) => {
+    const directSafe = getDirectMediaUrl(m);
+    const url = getMediaUrl(m);
+    const errState = getMediaErrorState(m);
+    return {
+      key: mediaKeys[idx] || getMediaStableKey(m, idx),
+      url: url || '',
+      mediaId: m.mediaId && !directSafe ? m.mediaId : '',
+      caption: `${sideLabel} · #${idx + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId || '图片'}`,
+      pending: !url && !errState.error,
+      error: errState.error || '',
+    };
+  };
+  return [makeSlot(media[leftIdx], leftIdx, '左图'), makeSlot(media[rightIdx], rightIdx, '右图')];
+}
+
+function findUniqueIndex(list, pred) {
+  let found = -1;
+  for (let i = 0; i < list.length; i++) {
+    if (pred(list[i], i)) {
+      if (found >= 0) return -1;
+      found = i;
+    }
+  }
+  return found;
+}
+
+function findCurrentOpeningStandaloneItem(standaloneKey, resolvedMap = {}) {
+  if (!standaloneKey) return null;
+  for (const conv of activeConversations()) {
+    const op = conv.opening;
+    const traceScope = conv.traceId || '';
+    const candidates = [];
+    // 1. Opening display media strip (includes multi-version op.media items!)
+    const openingMediaList = collectOpeningDisplayMedia(conv);
+    openingMediaList.forEach((m, mIdx) => {
+      candidates.push({
+        refObj: m,
+        itemKey: getMediaStableKey(m, mIdx, traceScope),
+        cap: m.label || m.pathHint || m.mediaId || '图片',
+      });
+    });
+    // 2. Uploaded image pills
+    (op?.uploadedImages || []).forEach((im, imIdx) => {
+      const matched = findOpeningMediaForRef(im, conv);
+      const refObj = matched || im;
+      candidates.push({
+        refObj,
+        itemKey: getMediaStableKey(refObj, imIdx, traceScope),
+        cap: `[输入原图] 图${im.index}: ${im.name}`,
+      });
+    });
+    // 3. Attached image file pills
+    (op?.attachedFiles || []).forEach((f, fIdx) => {
+      if (!f?.isImage) return;
+      const matched = findOpeningMediaForRef(f, conv);
+      const refObj = matched || f;
+      candidates.push({
+        refObj,
+        itemKey: getMediaStableKey(refObj, fIdx, traceScope),
+        cap: `[输入原图] ${f.name}`,
+      });
+    });
+    // 4. Step generation.newMedia & tool.media thumbnails (including nested subagent conversations)
+    //    using the EXACT same outer `mediaScope` (`conv.traceId || ''`) passed by renderStepCard / renderToolCard!
+    const walkStepMedia = (c, mediaScope) => {
+      if (!c) return;
+      const cScope = mediaScope;
+      for (const st of c.steps || []) {
+        const genNewMedia = st.generation?.newMedia || [];
+        if (genNewMedia.length > 0) {
+          const genMbCounts = new Map();
+          genNewMedia.forEach((m, mIdx) => {
+            let occIdx = null;
+            if (!m?._stableKey && !hasReliableMediaId(m) && !(m?.sha256 || m?.contentHash) && (safeHttpHref(m?.url) || m?.url)) {
+              const base = getMutableMediaBaseKey(m, cScope);
+              occIdx = genMbCounts.get(base) || 0;
+              genMbCounts.set(base, occIdx + 1);
+            }
+            candidates.push({
+              refObj: m,
+              itemKey: getMediaStableKey(m, mIdx, cScope, occIdx),
+              cap: m.label || m.pathHint || m.mediaId || '图片',
+            });
+          });
+        }
+        for (const tool of st.tools || []) {
+          const tMedia = (tool.media || []).map((m) => ({
+            ...m,
+            obsId: m.obsId || tool.id || '',
+            stepIndex: m.stepIndex ?? st.stepIndex,
+            pathHint: m.pathHint || m.path || tool.pathHint,
+            label: m.label || (tool.pathHint ? `${tool.name} · ${tool.pathHint}` : tool.summary),
+          }));
+          const mbCounts = new Map();
+          tMedia.forEach((m, mIdx) => {
+            let occIdx = null;
+            if (!m._stableKey && !hasReliableMediaId(m) && !(m.sha256 || m.contentHash) && (safeHttpHref(m.url) || m.url)) {
+              const base = getMutableMediaBaseKey(m, cScope);
+              occIdx = mbCounts.get(base) || 0;
+              mbCounts.set(base, occIdx + 1);
+            }
+            candidates.push({
+              refObj: m,
+              itemKey: getMediaStableKey(m, mIdx, cScope, occIdx),
+              cap: m.label || m.pathHint || m.mediaId || '图片',
+            });
+          });
+          if (tool.subagentConversation) {
+            walkStepMedia(tool.subagentConversation, mediaScope);
+          }
+        }
+      }
+    };
+    walkStepMedia(conv, traceScope);
+
+    for (const { refObj, itemKey, cap } of candidates) {
+      if (keysHaveConflictingVersion(standaloneKey, itemKey)) continue;
+      const signedMid = !getDirectMediaUrl(refObj) && refObj?.mediaId ? refObj.mediaId : '';
+      const resolvedEntry = signedMid ? resolvedMap?.[signedMid] : null;
+      const liveUrl =
+        (resolvedEntry && domKeyMatchesVersionHash(itemKey, resolvedEntry.versionHash) && safeHttpHref(resolvedEntry.url)) ||
+        getMediaUrl(refObj);
+      const matchesKey =
+        itemKey === standaloneKey ||
+        (signedMid && `id:${signedMid}` === standaloneKey) ||
+        (liveUrl && `url:${liveUrl}` === standaloneKey);
+      if (!matchesKey) continue;
+      if (liveUrl) {
+        return { key: itemKey, url: liveUrl, mediaId: signedMid, caption: cap };
+      }
+      if (signedMid) {
+        const errState = getMediaErrorState(refObj);
+        return {
+          key: itemKey,
+          url: '',
+          mediaId: signedMid,
+          caption: cap,
+          pending: !errState.error,
+          error: errState.error || '',
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function syncOpenLightboxItems(resolvedMap = {}) {
+  const lb = state.lightbox;
+  const prevIdx = lb.index;
+  const prevItem = lb.items?.[prevIdx] || null;
+  const allItems = buildResolvedAllLightboxItems({
+    keepKey: lb.scope !== 'compare' ? (prevItem?.key || '') : '',
+    keepMediaId: lb.scope !== 'compare' ? (prevItem?.mediaId || '') : '',
+  });
+  const compareItems = buildCompareLightboxSlots();
+  lb.allItems = allItems;
+  lb.compareItems = compareItems;
+
+  let nextScope = lb.scope;
+  let nextItems;
+  if (nextScope === 'compare' && compareItems?.length >= 2) {
+    nextItems = [...compareItems];
+  } else {
+    nextScope = 'all';
+    nextItems = [...allItems];
+  }
+
+  let nextIdx = -1;
+  if (prevItem) {
+    const prevResolved = prevItem.mediaId ? resolvedMap?.[prevItem.mediaId] : null;
+    const renewedUrl =
+      (prevResolved && domKeyMatchesVersionHash(prevItem.key, prevResolved.versionHash) && safeHttpHref(prevResolved.url)) ||
+      safeHttpHref(prevItem.url);
+    if (nextScope === 'compare') {
+      // P2-H: Compare mode ALWAYS syncs strictly by selected side (0 = left, 1 = right);
+      // never jump across compare slots by mediaId when one side is replaced!
+      nextIdx = prevIdx === 0 || prevIdx === 1 ? prevIdx : 0;
+    } else {
+      // 1. Match by exact versioned stable key FIRST so same-URL versions never collapse onto item #1!
+      if (prevItem.key) {
+        nextIdx = nextItems.findIndex((it) => it.key === prevItem.key);
+      }
+      // 2. BEFORE bare mediaId/URL fallback: verify whether an active standalone opening item still exists in the fresh snapshot!
+      const prevKey = lightboxItemIdentityKey(prevItem);
+      if (nextIdx < 0 && lb.standaloneKey && prevKey === lb.standaloneKey) {
+        const liveStandalone = findCurrentOpeningStandaloneItem(lb.standaloneKey, resolvedMap);
+        if (liveStandalone) {
+          nextItems.push(liveStandalone);
+          nextIdx = nextItems.length - 1;
+        } else {
+          lb.standaloneKey = '';
+        }
+      }
+      // 3. Fallback by bare mediaId or URL ONLY when match is unambiguous (single non-conflicting candidate)!
+      if (nextIdx < 0 && prevItem.mediaId) {
+        nextIdx = findUniqueIndex(
+          nextItems,
+          (it) => it.mediaId === prevItem.mediaId && !keysHaveConflictingVersion(prevItem.key, it.key),
+        );
+      }
+      if (nextIdx < 0 && renewedUrl) {
+        nextIdx = findUniqueIndex(
+          nextItems,
+          (it) => (it.url === renewedUrl || it.url === prevItem.url) && !keysHaveConflictingVersion(prevItem.key, it.key),
+        );
+      }
+    }
+    if (nextIdx >= 0 && nextItems[nextIdx]) {
+      const target = nextItems[nextIdx];
+      if (lightboxItemIdentityKey(prevItem) === lightboxItemIdentityKey(target)) {
+        const sameSignedBinding = Boolean(prevItem.mediaId) === Boolean(target.mediaId) && (prevItem.mediaId || '') === (target.mediaId || '');
+        if (sameSignedBinding && prevItem.renewing && !target.url && !target.error && prevItem.mediaId) {
+          target.renewing = true;
+        }
+        if (sameSignedBinding && prevItem.loadError && prevItem.loadErrorUrl && target.url === prevItem.loadErrorUrl) {
+          target.loadError = prevItem.loadError;
+          target.loadErrorUrl = prevItem.loadErrorUrl;
+        }
+      }
+    }
+  }
+
+  if (nextItems.length === 0) {
+    closeLightbox();
+    return;
+  }
+
+  lb.scope = nextScope;
+  lb.items = nextItems;
+  lb.index = nextIdx >= 0 ? nextIdx : Math.min(Math.max(0, prevIdx), nextItems.length - 1);
+  renderLightboxCurrent();
+}
+
+async function retryLightboxCurrentImage() {
+  const lb = state.lightbox;
+  const cur = lb.items?.[lb.index];
+  if (!cur) return;
+  const myOpenSeq = state.lightboxOpenSeq;
+  const budgetKey = lightboxItemIdentityKey(cur) || cur.mediaId;
+  const expectedKey = lightboxItemIdentityKey(cur);
+  const targetMid = cur.mediaId;
+  cur.loadError = '';
+  cur.loadErrorUrl = '';
+  if (targetMid) {
+    // Keep auto-renew budget marked as spent during explicit manual retry so a second broken URL never loops!
+    if (budgetKey) state.lightboxAutoRenewTried.add(budgetKey);
+    cur.renewing = true;
+    cur.error = '';
+    renderLightboxCurrent();
+    await resolveMediaForActive([targetMid]);
+    const lbEl = document.getElementById('lightbox');
+    const liveCur = state.lightbox.items?.[state.lightbox.index];
+    if (myOpenSeq !== state.lightboxOpenSeq || !lbEl || lbEl.hidden || !liveCur) return;
+    if (lightboxItemIdentityKey(liveCur) !== expectedKey) return;
+    // Guard against signed->direct URL transitions during in-flight renewal: only mutate if still bound to this signed mediaId
+    if (!liveCur.mediaId || liveCur.mediaId !== targetMid) return;
+    liveCur.renewing = false;
+    const rawLatest = state.mediaMap[targetMid];
+    const latest = rawLatest && domKeyMatchesVersionHash(liveCur.key || '', rawLatest.versionHash) ? rawLatest : null;
+    if (latest?.url) {
+      liveCur.url = latest.url;
+      liveCur.error = '';
+    } else if (latest?.error) {
+      liveCur.url = '';
+      liveCur.error = latest.error;
+    } else if (state.mediaConflictingIds?.has(targetMid) && !safeHttpHref(liveCur.url)) {
+      liveCur.url = '';
+      liveCur.error = '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析';
+    }
+    renderLightboxCurrent();
+    return;
+  }
+  const safeRawUrl = safeHttpHref(cur.url);
+  if (safeRawUrl) {
+    cur.versionUnconfirmed = '';
+    const curDigest = extractKeyHash(lightboxItemIdentityKey(cur));
+    const blobCacheKey = curDigest ? `${safeRawUrl}|${curDigest}` : '';
+    if (blobCacheKey && state.lightboxBlobUrlByKey.has(blobCacheKey)) {
+      try { URL.revokeObjectURL(state.lightboxBlobUrlByKey.get(blobCacheKey)); } catch {}
+      state.lightboxBlobUrlByKey.delete(blobCacheKey);
+    }
+    renderLightboxCurrent({ forceReload: true });
+  }
+}
+
+function revokeAllLightboxBlobUrls() {
+  for (const blobUrl of state.lightboxBlobUrlByKey.values()) {
+    try { URL.revokeObjectURL(blobUrl); } catch {}
+  }
+  state.lightboxBlobUrlByKey.clear();
+}
+
+async function computeBlobSha256Forms(blob) {
+  if (!blob || !crypto?.subtle?.digest) return null;
+  try {
+    const buf = await blob.arrayBuffer();
+    const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+    const bytes = new Uint8Array(hashBuf);
+    let hex = '';
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return { hex, b64: btoa(bin) };
+  } catch {
+    return null;
+  }
+}
+
+function isStandardSha256Digest(d) {
+  if (!d) return false;
+  return /^[0-9a-f]{64}$/i.test(d) || /^[A-Za-z0-9+/]{43}=$/.test(d);
+}
+
+function fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDigest) {
+  const myOpenSeq = state.lightboxOpenSeq;
+  const blobCacheKey = `${safeRawUrl}|${curDigest}`;
+  cur.verifyingVersion = true;
+  cur.versionUnconfirmed = '';
+  void (async () => {
+    try {
+      // Bypass browser HTTP cache (e.g. Cache-Control: max-age=3600) while sending the EXACT unmodified URL!
+      const resp = await fetch(safeRawUrl, { cache: 'reload' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      if (isStandardSha256Digest(curDigest)) {
+        const forms = await computeBlobSha256Forms(blob);
+        const matches = Boolean(
+          forms &&
+          (forms.hex.toLowerCase() === curDigest.toLowerCase() || forms.b64 === curDigest),
+        );
+        if (!matches) {
+          throw new Error('远端图片摘要与当前版本不一致（可能仍返回旧版缓存）');
+        }
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      const lbEl = document.getElementById('lightbox');
+      const liveCur = state.lightbox.items?.[state.lightbox.index];
+      if (
+        myOpenSeq !== state.lightboxOpenSeq ||
+        !lbEl ||
+        lbEl.hidden ||
+        !liveCur ||
+        lightboxItemIdentityKey(liveCur) !== curRenderKey ||
+        safeHttpHref(liveCur.url) !== safeRawUrl
+      ) {
+        try { URL.revokeObjectURL(blobUrl); } catch {}
+        return;
+      }
+      const prevBlob = state.lightboxBlobUrlByKey.get(blobCacheKey);
+      if (prevBlob && prevBlob !== blobUrl) {
+        try { URL.revokeObjectURL(prevBlob); } catch {}
+      }
+      state.lightboxBlobUrlByKey.set(blobCacheKey, blobUrl);
+      state.lightboxUrlLastHash.set(safeRawUrl, curDigest);
+      liveCur.verifyingVersion = false;
+      liveCur.versionUnconfirmed = '';
+      renderLightboxCurrent();
+    } catch (err) {
+      const lbEl = document.getElementById('lightbox');
+      const liveCur = state.lightbox.items?.[state.lightbox.index];
+      if (
+        myOpenSeq !== state.lightboxOpenSeq ||
+        !lbEl ||
+        lbEl.hidden ||
+        !liveCur ||
+        lightboxItemIdentityKey(liveCur) !== curRenderKey ||
+        safeHttpHref(liveCur.url) !== safeRawUrl
+      ) {
+        return;
+      }
+      liveCur.verifyingVersion = false;
+      liveCur.versionUnconfirmed = err?.message || '无法绕过缓存确认新版图片内容';
+      renderLightboxCurrent();
+    }
+  })();
+}
+
+function replaceLightboxImageElement(imgEl) {
+  if (!imgEl || !imgEl.parentNode) return imgEl;
+  const freshImg = document.createElement('img');
+  freshImg.id = 'lightbox-img';
+  freshImg.alt = imgEl.alt || '';
+  bindLightboxImgEvents(freshImg);
+  imgEl.replaceWith(freshImg);
+  return freshImg;
+}
+
+function renderLightboxCurrent({ forceReload = false } = {}) {
   const lb = state.lightbox;
   const items = lb.items || [];
   if (items.length === 0) return;
@@ -2634,11 +5249,95 @@ function renderLightboxCurrent() {
   lb.index = idx;
   const cur = items[idx];
 
-  document.getElementById('lightbox-img').src = cur.url;
-  const lbMeta = getMediaMetaForUrl(cur.url);
+  const safeRawUrl = safeHttpHref(cur.url);
+  const curRenderKey = lightboxItemIdentityKey(cur);
+  const curDigest = extractKeyHash(curRenderKey);
+  let imgEl = document.getElementById('lightbox-img');
+  const hasLoadErr = Boolean(cur.loadError && cur.loadErrorUrl === safeRawUrl);
+  const hasVersionErr = Boolean(cur.versionUnconfirmed);
+  const prevSeenHash = safeRawUrl ? (state.lightboxUrlLastHash.get(safeRawUrl) || '') : '';
+  const sameUrlDigestChanged = Boolean(safeRawUrl && curDigest && prevSeenHash && prevSeenHash !== curDigest);
+  const blobCacheKey = safeRawUrl && curDigest ? `${safeRawUrl}|${curDigest}` : '';
+  const verifiedBlobUrl = blobCacheKey ? (state.lightboxBlobUrlByKey.get(blobCacheKey) || '') : '';
+  const needVerifiedBypass = Boolean(
+    safeRawUrl &&
+    !hasLoadErr &&
+    !cur.renewing &&
+    !hasVersionErr &&
+    sameUrlDigestChanged &&
+    !verifiedBlobUrl,
+  );
+  if (needVerifiedBypass && !cur.verifyingVersion) {
+    fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDigest);
+  }
+  const displaySrc = verifiedBlobUrl || safeRawUrl;
+  const canShowImg = Boolean(displaySrc && !hasLoadErr && !cur.renewing && !cur.verifyingVersion && !hasVersionErr);
+  if (canShowImg) {
+    const prevSrc = imgEl.getAttribute('src') || '';
+    const prevRenderKey = imgEl.dataset.renderedKey || '';
+    const needReload = forceReload || prevSrc !== displaySrc || prevRenderKey !== curRenderKey;
+    if (needReload) {
+      if (prevSrc === displaySrc) {
+        // Same URL for a new version key (or manual reload): replace the <img> element so the browser reloads without mutating signed URLs
+        imgEl = replaceLightboxImageElement(imgEl);
+      }
+      imgEl.dataset.renderedKey = curRenderKey;
+      imgEl.src = displaySrc;
+    }
+    if (safeRawUrl && curDigest) {
+      state.lightboxUrlLastHash.set(safeRawUrl, curDigest);
+    }
+    imgEl.hidden = false;
+  } else {
+    imgEl.removeAttribute('src');
+    delete imgEl.dataset.renderedKey;
+    imgEl.hidden = true;
+  }
+  const lbMeta = getMediaMetaForUrl(safeRawUrl, curDigest);
   const lbMetaTxt = lbMeta?.displayShort ? `  ·  ${lbMeta.displayKind === 'workflow' ? '⚙' : '🧩'} ${lbMeta.displayShort}` : '';
-  document.getElementById('lightbox-caption').textContent = `${cur.caption || ''}${lbMetaTxt}`;
-  document.getElementById('lightbox-open-raw').href = cur.url;
+  const stateSuffix = cur.renewing
+    ? '  ·  ⏳ 正在重新获取图片签名…'
+    : cur.verifyingVersion
+      ? '  ·  ⏳ 正在绕过缓存加载新版图片…'
+      : hasVersionErr
+        ? `  ·  ⚠ 版本未确认：${cur.versionUnconfirmed}`
+        : hasLoadErr
+          ? `  ·  ❌ ${cur.loadError}`
+          : !safeRawUrl
+            ? (cur.error ? `  ·  ❌ ${cur.error}` : '  ·  ⏳ 正在加载图片…')
+            : '';
+  const capEl = document.getElementById('lightbox-caption');
+  capEl.textContent = '';
+  capEl.appendChild(document.createTextNode(`${cur.caption || ''}${lbMetaTxt}${stateSuffix}`));
+  const canRetryLb = Boolean(
+    (hasLoadErr && (cur.mediaId || safeRawUrl)) ||
+    (hasVersionErr && safeRawUrl) ||
+    (!safeRawUrl && cur.error && cur.mediaId),
+  );
+  if (canRetryLb) {
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.id = 'btn-lightbox-retry';
+    retryBtn.className = 'tool-btn';
+    retryBtn.style.cssText = 'margin-left:8px;padding:2px 8px;font-size:11.5px;vertical-align:middle;';
+    retryBtn.textContent = '↻ 重新加载';
+    retryBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void retryLightboxCurrentImage();
+    });
+    capEl.appendChild(retryBtn);
+  }
+
+  const openRawEl = document.getElementById('lightbox-open-raw');
+  if (openRawEl) {
+    if (safeRawUrl) {
+      openRawEl.href = safeRawUrl;
+      openRawEl.hidden = false;
+    } else {
+      openRawEl.removeAttribute('href');
+      openRawEl.hidden = true;
+    }
+  }
 
   const counter = document.getElementById('lightbox-counter');
   const prevBtn = document.getElementById('btn-lightbox-prev');
@@ -2670,66 +5369,162 @@ function stepLightbox(delta) {
 function toggleLightboxScope() {
   const lb = state.lightbox;
   if (!lb.compareItems?.length || !lb.allItems?.length) return;
-  const curUrl = lb.items[lb.index]?.url || '';
+  const cur = lb.items[lb.index] || null;
+  lb.standaloneKey = '';
   if (lb.scope === 'compare') {
     lb.scope = 'all';
     lb.items = lb.allItems;
-    const found = lb.items.findIndex((it) => it.url === curUrl);
-    lb.index = found >= 0 ? found : 0;
   } else {
     lb.scope = 'compare';
     lb.items = lb.compareItems;
-    const found = lb.items.findIndex((it) => it.url === curUrl);
-    lb.index = found >= 0 ? found : 0;
   }
+  let found = cur?.key ? lb.items.findIndex((it) => it.key === cur.key) : -1;
+  if (found < 0 && cur?.mediaId) {
+    found = findUniqueIndex(lb.items, (it) => it.mediaId === cur.mediaId && !keysHaveConflictingVersion(cur?.key, it.key));
+  }
+  if (found < 0 && cur?.url) {
+    found = findUniqueIndex(lb.items, (it) => it.url === cur.url && !keysHaveConflictingVersion(cur?.key, it.key));
+  }
+  lb.index = found >= 0 ? found : 0;
   renderLightboxCurrent();
 }
 
-function openLightbox(url, caption, { group = 'all', pos = -1 } = {}) {
+function openLightbox(url, caption, { group = 'all', pos = -1, mediaId = '', key = '', triggerEl = null } = {}) {
+  const safeUrl = safeHttpHref(url);
+  if (!safeUrl) return;
+  const lbEl = document.getElementById('lightbox');
+  const wasHidden = lbEl ? lbEl.hidden : true;
+  if (wasHidden) {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusOrigin = triggerEl instanceof HTMLElement ? triggerEl : active;
+    state.lightboxReturnFocusEl = active || focusOrigin;
+    state.lightboxReturnFocusId = active?.id || '';
+    if (group === 'compare' && pos >= 0) {
+      state.lightboxReturnFocusSelector = `#stage [data-lightbox-group="compare"][data-lightbox-pos="${pos}"]`;
+    } else {
+      const regionSel = focusOrigin?.closest?.('.gallery-grid')
+        ? '#stage .gallery-grid'
+        : focusOrigin?.closest?.('.scene-row')
+          ? '#stage .scene-row'
+          : focusOrigin?.closest?.('.media-strip')
+            ? '#stage .media-strip'
+            : '#stage';
+      if (key) {
+        state.lightboxReturnFocusSelector = `${regionSel} [data-lightbox-key="${CSS.escape(key)}"]`;
+      } else if (mediaId) {
+        state.lightboxReturnFocusSelector = `${regionSel} [data-lightbox-media-id="${CSS.escape(mediaId)}"]`;
+      } else {
+        state.lightboxReturnFocusSelector = `${regionSel} [data-lightbox-url="${CSS.escape(safeUrl)}"]`;
+      }
+    }
+  }
   const allItems = buildResolvedAllLightboxItems();
+  const compareItems = buildCompareLightboxSlots();
   let items = allItems;
   let index = -1;
-  let compareItems = null;
   let scope = 'all';
+  let standaloneKey = '';
 
-  if (group === 'compare') {
-    const cmpEls = Array.from(document.querySelectorAll('#stage [data-lightbox-group="compare"][data-lightbox-url]'));
-    const cmpList = cmpEls.map((el) => ({
-      url: el.dataset.lightboxUrl,
-      caption: el.dataset.lightboxCap || '',
-    }));
-    if (cmpList.length >= 2) {
-      compareItems = cmpList;
-      items = cmpList;
-      scope = 'compare';
-      index = pos >= 0 && pos < cmpList.length ? pos : cmpList.findIndex((it) => it.url === url);
+  if (group === 'compare' && compareItems?.length >= 2) {
+    items = [...compareItems];
+    scope = 'compare';
+    index = pos >= 0 && pos < compareItems.length
+      ? pos
+      : compareItems.findIndex((it) => (key && it.key === key) || (mediaId && it.mediaId === mediaId) || it.url === safeUrl);
+    if (index < 0) index = 0;
+  } else {
+    if (key) {
+      index = items.findIndex((it) => it.key === key);
+    }
+    if (index < 0 && mediaId) {
+      index = findUniqueIndex(
+        items,
+        (it) => it.mediaId === mediaId && (!caption || it.caption === caption) && !keysHaveConflictingVersion(key, it.key),
+      );
+    }
+    if (index < 0) {
+      index = findUniqueIndex(
+        items,
+        (it) => it.url === safeUrl && (!caption || it.caption === caption) && !keysHaveConflictingVersion(key, it.key),
+      );
+    }
+    if (index < 0 && mediaId) {
+      index = findUniqueIndex(items, (it) => it.mediaId === mediaId && !keysHaveConflictingVersion(key, it.key));
+    }
+    if (index < 0) {
+      index = findUniqueIndex(items, (it) => it.url === safeUrl && !keysHaveConflictingVersion(key, it.key));
+    }
+    if (index < 0) {
+      const standaloneItem = {
+        key: key || lightboxItemIdentityKey({ url: safeUrl, mediaId }),
+        url: safeUrl,
+        mediaId,
+        caption: caption || '',
+      };
+      items = [...items, standaloneItem];
+      index = items.length - 1;
+      standaloneKey = lightboxItemIdentityKey(standaloneItem);
     }
   }
 
-  if (index < 0) {
-    index = items.findIndex((it) => it.url === url && (!caption || it.caption === caption));
-  }
-  if (index < 0) {
-    index = items.findIndex((it) => it.url === url);
-  }
-  if (index < 0) {
-    items = [...items, { url, caption: caption || '' }];
-    index = items.length - 1;
-  }
-
-  state.lightbox = { items, index, scope, compareItems, allItems };
+  state.lightboxOpenSeq++;
+  state.lightbox = { items, index, scope, standaloneKey, compareItems, allItems };
   renderLightboxCurrent();
-  document.getElementById('lightbox').hidden = false;
+  if (lbEl) lbEl.hidden = false;
+  syncModalInert();
+  if (wasHidden) {
+    document.getElementById('btn-close-lightbox')?.focus({ preventScroll: true });
+  }
+}
+
+function closeLightbox() {
+  const lbEl = document.getElementById('lightbox');
+  if (!lbEl || lbEl.hidden) return;
+  state.lightboxOpenSeq++;
+  lbEl.hidden = true;
+  const imgEl = document.getElementById('lightbox-img');
+  if (imgEl) {
+    imgEl.removeAttribute('src');
+    delete imgEl.dataset.renderedKey;
+    imgEl.hidden = true;
+  }
+  revokeAllLightboxBlobUrls();
+  state.lightboxAutoRenewTried.clear();
+  syncModalInert();
+  const insOpen = Boolean(document.getElementById('inspector-backdrop') && !document.getElementById('inspector-backdrop').hidden);
+  const ret = state.lightboxReturnFocusEl;
+  const retId = state.lightboxReturnFocusId;
+  const retSel = state.lightboxReturnFocusSelector;
+  state.lightboxReturnFocusEl = null;
+  state.lightboxReturnFocusId = '';
+  state.lightboxReturnFocusSelector = '';
+  if (insOpen) {
+    document.getElementById('btn-close-inspector')?.focus({ preventScroll: true });
+  } else {
+    let targetEl = (ret && ret.isConnected) ? ret : (retId ? document.getElementById(retId) : null);
+    if (!targetEl && retSel) {
+      try { targetEl = document.querySelector(retSel); } catch {}
+    }
+    if (targetEl && targetEl.isConnected) {
+      try { targetEl.focus({ preventScroll: true }); } catch {}
+    }
+  }
 }
 
 async function fetchObservationDetailForInspector(traceId, obsId) {
-  const conv = state.loadedTraces.get(traceId)?.conversation;
+  const entry = state.loadedTraces.get(traceId);
+  const conv = entry?.conversation;
   const local = conv?.observationsById?.[obsId];
   if (local) return local;
+  const cfgVer = entry?.configVersion ?? state.activeConfigVersion;
+  const slotIdx = entry?.projectSlotIdx !== undefined ? entry.projectSlotIdx : state.activeProjectSlotIdx;
   return await sendMsg({
     type: 'GET_OBSERVATION_DETAIL',
-    baseUrl: state.baseUrl,
-    projectId: state.projectId,
+    envId: (entry?.envId || state.envId) || undefined,
+    baseUrl: entry?.baseUrl || state.baseUrl,
+    projectId: entry?.project?.id || state.projectId,
+    ...(slotIdx != null ? { projectSlotIdx: slotIdx } : {}),
+    ...(cfgVer != null ? { configVersion: cfgVer } : {}),
     traceId,
     obsId,
   });
@@ -2789,20 +5584,27 @@ function bindStageEvents() {
       e.stopPropagation();
       const traceId = el.dataset.traceId;
       const obsId = el.dataset.inspectObs;
+      const reqSeq = ++state.inspectorSeq;
+      const reqTargetGen = state.targetGen;
+      state.inspectorPendingTraceId = traceId || '';
       let obs;
       try {
         obs = await fetchObservationDetailForInspector(traceId, obsId);
       } catch (err) {
+        if (reqSeq !== state.inspectorSeq || reqTargetGen !== state.targetGen) return;
+        state.inspectorPendingTraceId = '';
         showToast(`加载原始 Span 失败：${err.message}`);
         return;
       }
-      if (!obs) return;
+      if (!obs || reqSeq !== state.inspectorSeq || reqTargetGen !== state.targetGen) return;
+      state.inspectorPendingTraceId = '';
       const pretty = JSON.stringify(obs, null, 2);
       openInspector(
         `${obs.type} · ${obs.name}`,
         `id=${obs.id} · ${formatDuration(obs.latency)}`,
         `<pre class="code-block standalone">${escapeHtml(pretty)}</pre>`,
         pretty,
+        { kind: 'obs', ownerTraceId: traceId || '' },
       );
     });
   });
@@ -2813,14 +5615,20 @@ function bindStageEvents() {
       e.stopPropagation();
       const traceId = btn.dataset.traceId;
       const obsId = btn.dataset.inspectContext;
+      const reqSeq = ++state.inspectorSeq;
+      const reqTargetGen = state.targetGen;
+      state.inspectorPendingTraceId = traceId || '';
       let obs;
       try {
         obs = await fetchObservationDetailForInspector(traceId, obsId);
       } catch (err) {
+        if (reqSeq !== state.inspectorSeq || reqTargetGen !== state.targetGen) return;
+        state.inspectorPendingTraceId = '';
         showToast(`加载完整上下文失败：${err.message}`);
         return;
       }
-      if (!obs) return;
+      if (!obs || reqSeq !== state.inspectorSeq || reqTargetGen !== state.targetGen) return;
+      state.inspectorPendingTraceId = '';
       const { systemMessages, conversationMessages, toolSchemas } = splitGenerationInput(obs.input);
       const rawStr = JSON.stringify({ systemMessages, conversationMessages, toolSchemas, output: obs.output }, null, 2);
       const msgCards = conversationMessages
@@ -2861,6 +5669,7 @@ function bindStageEvents() {
           ${msgCards}
         `,
         rawStr,
+        { kind: 'context', ownerTraceId: traceId || '' },
       );
       bindFormatSwitch(document.getElementById('ctx-sys-prompt-box'), 'md');
     });
@@ -2873,25 +5682,104 @@ function switchView(view) {
   renderActiveView();
 }
 
-function toggleAutoRefresh() {
-  state.autoRefresh = !state.autoRefresh;
+function stopAutoRefresh() {
+  state.autoRefresh = false;
+  state.autoRefreshGen++;
+  clearTimeout(state.autoRefreshTimer);
+  state.autoRefreshTimer = null;
   const btn = document.getElementById('btn-auto-refresh');
-  btn.classList.toggle('active', state.autoRefresh);
-  btn.textContent = state.autoRefresh ? `🟢 刷新中 (${state.autoRefreshIntervalSec}s)` : '🔄 自动刷新';
-  clearInterval(state.autoRefreshTimer);
-  if (state.autoRefresh) {
-    state.autoRefreshTimer = setInterval(() => {
-      loadTarget({
-        baseUrl: state.baseUrl,
-        projectId: state.projectId,
-        sessionId: state.sessionId,
-        traceId: (state.combineSessionMode || state.combineTurnMode) ? undefined : state.selectedTraceId,
-        turnId: (!state.combineSessionMode && state.combineTurnMode) ? state.selectedTurnId : undefined,
+  if (btn) {
+    btn.classList.remove('active');
+    btn.textContent = '🔄 自动刷新';
+  }
+}
+
+function scheduleNextAutoRefresh(gen) {
+  // Check generation BEFORE clearing any timer so an older finishing request never cancels a newer timer!
+  if (!state.autoRefresh || gen !== state.autoRefreshGen) return;
+  clearTimeout(state.autoRefreshTimer);
+  state.autoRefreshTimer = null;
+  const delayMs = Math.max(2, Number(state.autoRefreshIntervalSec) || 5) * 1000;
+  state.autoRefreshTimer = setTimeout(async () => {
+    if (!state.autoRefresh || gen !== state.autoRefreshGen) return;
+    // Wait until initial/foreground target load finishes and commits before running silent auto-refresh
+    if (state.foregroundLoading || !state.hasCommittedTarget) {
+      scheduleNextAutoRefresh(gen);
+      return;
+    }
+    // P2-C: While an ambiguous UUID lookup has NEVER been confirmed as a real Session and is still unresolved,
+    // replay the original lastReqTarget so auto-refresh preserves whether projectId was explicitly specified!
+    if (
+      state.lastReqTarget?.allowTraceFallback &&
+      !state.confirmedSessionUuid &&
+      !state.selectedTraceId &&
+      state.turns.length === 0
+    ) {
+      await loadTarget({
+        ...state.lastReqTarget,
         forceRefresh: true,
         silent: true,
       });
-    }, state.autoRefreshIntervalSec * 1000);
+    } else {
+      const isSingleTraceRefresh = Boolean(
+        !state.combineSessionMode && !state.combineTurnMode && !state.turnSelectionPinned && state.traceSelectionPinned,
+      );
+      const confirmed =
+        !isSingleTraceRefresh &&
+        state.confirmedSessionTarget &&
+        (!state.sessionId || state.confirmedSessionTarget.sessionId === state.sessionId)
+          ? state.confirmedSessionTarget
+          : null;
+      const matchingPendingHint =
+        isSingleTraceRefresh &&
+        !state.sessionId &&
+        state.pendingSessionHint &&
+        isPendingSessionHintMatch(state.pendingSessionHint, {
+          envId: state.envId,
+          baseUrl: state.baseUrl,
+          projectId: state.projectId,
+          traceId: state.selectedTraceId,
+          sessionId: state.pendingSessionHint.sessionId,
+        })
+          ? state.pendingSessionHint
+          : null;
+      await loadTarget({
+        envId: state.envId || confirmed?.envId || '',
+        baseUrl: state.baseUrl || confirmed?.baseUrl || '',
+        projectId: state.projectId || confirmed?.projectId || '',
+        projectSlotIdx: state.activeProjectSlotIdx ?? confirmed?.projectSlotIdx ?? null,
+        preferredProjectId: state.preferredProjectId,
+        sessionId: isSingleTraceRefresh
+          ? (state.sessionId || matchingPendingHint?.sessionId || '')
+          : (state.sessionId || confirmed?.sessionId || ''),
+        traceId: isSingleTraceRefresh ? state.selectedTraceId : undefined,
+        turnId: (!state.combineSessionMode && state.turnSelectionPinned)
+          ? state.selectedTurnId
+          : (matchingPendingHint?.turnId || undefined),
+        combineSessionMode: state.combineSessionMode,
+        allowTraceFallback: false,
+        configVersion: state.activeConfigVersion ?? confirmed?.configVersion ?? null,
+        forceRefresh: true,
+        silent: true,
+      });
+    }
+    scheduleNextAutoRefresh(gen);
+  }, delayMs);
+}
+
+function toggleAutoRefresh() {
+  if (state.autoRefresh) {
+    stopAutoRefresh();
+    return;
   }
+  state.autoRefresh = true;
+  const gen = ++state.autoRefreshGen;
+  const btn = document.getElementById('btn-auto-refresh');
+  if (btn) {
+    btn.classList.add('active');
+    btn.textContent = `🟢 刷新中 (${state.autoRefreshIntervalSec}s)`;
+  }
+  scheduleNextAutoRefresh(gen);
 }
 
 function downloadFile(filename, content, mime) {
@@ -2925,6 +5813,10 @@ function bindGlobalUiEvents() {
     if (val === 'combine-session') {
       state.combineSessionMode = true;
       state.combineTurnMode = false;
+      state.selectedTurnId = '';
+      state.selectedTraceId = '';
+      state.traceSelectionPinned = false;
+      state.turnSelectionPinned = false;
       await selectAndRenderTraces(getAllSessionTraceIds(), { sessionWide: true });
     } else if (val.startsWith('combine:')) {
       const turnId = val.slice('combine:'.length);
@@ -2932,8 +5824,10 @@ function bindGlobalUiEvents() {
       if (turn) {
         state.selectedTurnId = turnId;
         state.combineSessionMode = false;
-        state.combineTurnMode = true;
+        state.combineTurnMode = turn.traces.length > 1;
         state.selectedTraceId = turn.traces[0].traceId;
+        state.traceSelectionPinned = false;
+        state.turnSelectionPinned = true;
         await selectAndRenderTraces(turn.traces.map((t) => t.traceId));
       }
     } else if (val.startsWith('trace|')) {
@@ -2945,6 +5839,8 @@ function bindGlobalUiEvents() {
       state.combineSessionMode = false;
       state.combineTurnMode = false;
       state.selectedTraceId = traceId;
+      state.traceSelectionPinned = true;
+      state.turnSelectionPinned = false;
       await selectAndRenderTraces([traceId]);
     }
   });
@@ -2955,12 +5851,56 @@ function bindGlobalUiEvents() {
   });
 
   document.getElementById('btn-refresh').addEventListener('click', () => {
+    if (
+      (!state.hasCommittedTarget ||
+        state.foregroundLoading ||
+        (state.lastReqTarget?.allowTraceFallback && !state.confirmedSessionUuid && !state.selectedTraceId && state.turns.length === 0)) &&
+      state.lastReqTarget
+    ) {
+      loadTarget({ ...state.lastReqTarget, forceRefresh: true });
+      return;
+    }
+    if (!state.selectedTraceId && !state.sessionId && state.lastReqTarget) {
+      loadTarget({ ...state.lastReqTarget, forceRefresh: true });
+      return;
+    }
+    const isSingleTraceRefresh = Boolean(
+      !state.combineSessionMode && !state.combineTurnMode && !state.turnSelectionPinned && state.traceSelectionPinned,
+    );
+    const confirmed =
+      !isSingleTraceRefresh &&
+      state.confirmedSessionTarget &&
+      (!state.sessionId || state.confirmedSessionTarget.sessionId === state.sessionId)
+        ? state.confirmedSessionTarget
+        : null;
+    const matchingPendingHint =
+      isSingleTraceRefresh &&
+      !state.sessionId &&
+      state.pendingSessionHint &&
+      isPendingSessionHintMatch(state.pendingSessionHint, {
+        envId: state.envId,
+        baseUrl: state.baseUrl,
+        projectId: state.projectId,
+        traceId: state.selectedTraceId,
+        sessionId: state.pendingSessionHint.sessionId,
+      })
+        ? state.pendingSessionHint
+        : null;
     loadTarget({
-      baseUrl: state.baseUrl,
-      projectId: state.projectId,
-      sessionId: state.sessionId,
-      traceId: (state.combineSessionMode || state.combineTurnMode) ? undefined : state.selectedTraceId,
-      turnId: (!state.combineSessionMode && state.combineTurnMode) ? state.selectedTurnId : undefined,
+      envId: state.envId || confirmed?.envId || '',
+      baseUrl: state.baseUrl || confirmed?.baseUrl || '',
+      projectId: state.projectId || confirmed?.projectId || '',
+      projectSlotIdx: state.activeProjectSlotIdx ?? confirmed?.projectSlotIdx ?? null,
+      preferredProjectId: state.preferredProjectId,
+      sessionId: isSingleTraceRefresh
+        ? (state.sessionId || matchingPendingHint?.sessionId || '')
+        : (state.sessionId || confirmed?.sessionId || ''),
+      traceId: isSingleTraceRefresh ? state.selectedTraceId : undefined,
+      turnId: (!state.combineSessionMode && state.turnSelectionPinned)
+        ? state.selectedTurnId
+        : (matchingPendingHint?.turnId || undefined),
+      combineSessionMode: state.combineSessionMode,
+      configVersion: state.activeConfigVersion ?? confirmed?.configVersion ?? null,
       forceRefresh: true,
     });
   });
@@ -2972,12 +5912,16 @@ function bindGlobalUiEvents() {
   });
 
   document.getElementById('btn-export-md').addEventListener('click', () => {
+    if (!areExpectedTracesLoaded()) {
+      showToast('Trace 仍在加载中，请稍候再导出');
+      return;
+    }
     const convs = activeConversations();
     if (!convs.length) return;
     const md = exportConversationToMarkdown(convs, {
       projectName: state.project?.name || '',
       sessionId: state.sessionId,
-      langfuseUrl: document.getElementById('btn-open-lf').href,
+      langfuseUrl: safeHttpHref(document.getElementById('btn-open-lf')?.getAttribute('href')),
       pricing: state.pricing,
       costDisplayMode: state.costDisplayMode,
     });
@@ -2987,12 +5931,16 @@ function bindGlobalUiEvents() {
   });
 
   document.getElementById('btn-export-html').addEventListener('click', () => {
+    if (!areExpectedTracesLoaded()) {
+      showToast('Trace 仍在加载中，请稍候再导出');
+      return;
+    }
     const convs = activeConversations();
     if (!convs.length) return;
     const html = exportConversationToHtml(convs, {
       projectName: state.project?.name || '',
       sessionId: state.sessionId,
-      langfuseUrl: document.getElementById('btn-open-lf').href,
+      langfuseUrl: safeHttpHref(document.getElementById('btn-open-lf')?.getAttribute('href')),
       mediaMap: state.mediaMap,
       pricing: state.pricing,
       costDisplayMode: state.costDisplayMode,
@@ -3012,54 +5960,83 @@ function bindGlobalUiEvents() {
   document.getElementById('btn-check-update')?.addEventListener('click', async () => {
     const btn = document.getElementById('btn-check-update');
     btn.disabled = true;
+    const reqSeq = ++state.inspectorSeq;
     showToast('正在连接 GitHub 检查更新…');
     try {
       const res = await sendMsg({ type: 'CHECK_GITHUB_UPDATE' });
+      if (reqSeq !== state.inspectorSeq) return;
+      const remoteVerText = res.remoteVersion ? `v${res.remoteVersion}` : '未知版本';
+      const checkedRepo = res.repo || '';
+      const checkedBranch = res.branch || 'main';
+      const isReleaseTarget = res.versionSource === 'release';
+      const isUnknownStatus = !res.hasUpdate && Boolean(res.versionUnknown);
+      const isPartialReleaseOnly = isUnknownStatus && res.versionSource === 'release_only' && Boolean(res.remoteVersion);
+      const isCommitOrReleaseUnknown =
+        isUnknownStatus && !isPartialReleaseOnly && !res.branchVersionUnknown && Boolean(res.commitStatusUnknown || res.releaseStatusUnknown);
       const commitInfo = res.latestCommit
         ? `${res.latestCommit.shortSha} · ${res.latestCommit.message || ''}`
-        : '无 commit 信息';
+        : (isReleaseTarget && res.release?.tag ? `Release ${res.release.tag}` : '无 commit 信息');
       const statusHtml = res.hasUpdate
-        ? `<div style="padding:10px 12px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-weight:700;margin-bottom:12px">⬆ 发现 GitHub 新版本：当前 v${escapeHtml(res.currentVersion)} → 远端 v${escapeHtml(res.remoteVersion)}</div>`
-        : `<div style="padding:10px 12px;border-radius:8px;background:var(--green-soft);color:var(--green);font-weight:700;margin-bottom:12px">✅ 已是最新 (v${escapeHtml(res.currentVersion)})</div>`;
+        ? `<div style="padding:10px 12px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-weight:700;margin-bottom:12px">⬆ 发现 GitHub 新版本：当前 v${escapeHtml(res.currentVersion)} → 远端 ${escapeHtml(remoteVerText)}${isReleaseTarget ? ' (Release)' : ''}</div>`
+        : isPartialReleaseOnly
+          ? `<div style="padding:10px 12px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-weight:700;margin-bottom:12px">⚠ 最新 Release 为 ${escapeHtml(remoteVerText)}，但 ${escapeHtml(checkedBranch)} 分支版本未能确认（请稍后重试）</div>`
+          : isCommitOrReleaseUnknown
+            ? `<div style="padding:10px 12px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-weight:700;margin-bottom:12px">⚠ ${escapeHtml(checkedBranch)} 分支版本号相同 (${escapeHtml(remoteVerText)})，但提交或 Release 状态未能确认（请稍后重试）</div>`
+            : isUnknownStatus
+              ? `<div style="padding:10px 12px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-weight:700;margin-bottom:12px">⚠ 未能确认远端版本（GitHub 限流或暂不可达，请稍后重试）</div>`
+              : `<div style="padding:10px 12px;border-radius:8px;background:var(--green-soft);color:var(--green);font-weight:700;margin-bottom:12px">✅ 已是最新 (v${escapeHtml(res.currentVersion)})</div>`;
       const hasNative = Boolean(res.nativeUpdater?.installed);
       const nativeHint = hasNative
         ? `<span style="color:var(--green);font-weight:700">🟢 本地更新助手已就绪（${escapeHtml(res.nativeUpdater.mode === 'git' ? 'Git 模式' : 'ZIP 模式')}）</span>`
         : `<span style="color:var(--amber)">⚪ 未注册本地更新助手（双击插件目录内 <code>install-updater.bat</code> / <code>install-updater.command</code> 即可启用一键直更）</span>`;
+      const safeRepoUrl = safeHttpHref(res.repoUrl);
+      const safeReleaseUrl = safeHttpHref(res.release?.url);
+      const safeZipUrl = safeHttpHref(res.downloadZipUrl);
+      const nativeBtnLabel = `⚡ 同步 ${checkedBranch} 分支并重载`;
       const html = `
         ${statusHtml}
         <div style="font-size:13px;line-height:1.7;margin-bottom:12px">
-          <div><strong>GitHub 仓库：</strong><a href="${escapeHtml(res.repoUrl)}" target="_blank" rel="noopener">${escapeHtml(res.repo)}</a></div>
-          <div><strong>最新提交：</strong><code>${escapeHtml(commitInfo)}</code></div>
+          <div><strong>GitHub 仓库：</strong>${safeRepoUrl ? `<a href="${escapeHtml(safeRepoUrl)}" target="_blank" rel="noopener">${escapeHtml(res.repo)}</a>` : escapeHtml(res.repo)}</div>
+          <div><strong>${isReleaseTarget ? '目标 Release' : '最新提交'}：</strong><code>${escapeHtml(commitInfo)}</code></div>
           <div><strong>本地一键助手：</strong>${nativeHint}</div>
+          ${res.downloadTargetUnavailable ? `<div style="color:var(--amber)"><strong>下载提示：</strong>暂未取得精确提交 SHA，已暂停 ZIP 下载以避免版本漂移；请稍后重试或用 <code>git pull</code> 更新。</div>` : ''}
+          ${isReleaseTarget ? `<div style="color:var(--muted)"><strong>说明：</strong>当前版本来自 Release；一键助手仅同步 <code>${escapeHtml(checkedBranch)}</code> 分支最新代码，如需精准安装该 Release 请点击下方 Release ZIP。</div>` : ''}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="tool-btn accent" id="btn-ins-native-upd">⚡ 一键更新并重载</button>
-          <a class="tool-btn" href="${escapeHtml(res.downloadZipUrl)}" target="_blank" rel="noopener">⬇ 下载最新 ZIP</a>
-          <button class="tool-btn" id="btn-ins-copy-pull">📋 复制 git pull</button>
-          <a class="tool-btn" href="${escapeHtml(res.repoUrl)}" target="_blank" rel="noopener">↗ 打开 GitHub</a>
-          ${res.hasUpdate && res.latestCommit?.sha ? `<button class="tool-btn" id="btn-ins-mark-seen">✓ 标记已知</button>` : ''}
+          ${!isReleaseTarget ? `<button class="tool-btn accent" id="btn-ins-native-upd">${escapeHtml(nativeBtnLabel)}</button>` : ''}
+          ${safeZipUrl ? `<a class="tool-btn${isReleaseTarget ? ' accent' : ''}" href="${escapeHtml(safeZipUrl)}" target="_blank" rel="noopener">⬇ 下载${isReleaseTarget ? ' Release' : '最新'} ZIP</a>` : ''}
+          ${isReleaseTarget && safeReleaseUrl ? `<a class="tool-btn" href="${escapeHtml(safeReleaseUrl)}" target="_blank" rel="noopener">↗ 查看 Release</a>` : ''}
+          ${!isReleaseTarget ? `<button class="tool-btn" id="btn-ins-copy-pull">📋 复制 git pull</button>` : ''}
+          ${safeRepoUrl ? `<a class="tool-btn" href="${escapeHtml(safeRepoUrl)}" target="_blank" rel="noopener">↗ 打开 GitHub</a>` : ''}
+          ${res.hasUpdate && res.latestCommit?.sha && !isReleaseTarget ? `<button class="tool-btn" id="btn-ins-mark-seen">✓ 标记已知</button>` : ''}
           <button class="tool-btn" id="btn-ins-reload">🔄 重载插件</button>
         </div>
         <div id="ins-upd-msg" style="margin-top:12px;font-size:12.5px;color:var(--muted)">
-          已注册本地助手时，点击「⚡ 一键更新并重载」会自动同步最新代码并重载插件；浏览器内已导入的 JSON 配置会完整保留。
+          已注册本地助手时，点击「${escapeHtml(nativeBtnLabel)}」会同步该分支最新代码并重载插件；浏览器内已导入的 JSON 配置会完整保留。
         </div>`;
-      openInspector('GitHub 一键更新', res.repo, html, res.gitPullCommand);
+      openInspector('GitHub 一键更新', res.repo, html, res.gitPullCommand, { kind: 'update' });
       document.getElementById('btn-ins-native-upd')?.addEventListener('click', async () => {
         const uBtn = document.getElementById('btn-ins-native-upd');
         const msgBox = document.getElementById('ins-upd-msg');
         uBtn.disabled = true;
         uBtn.textContent = '⏳ 正在更新…';
-        msgBox.textContent = '正在从 GitHub 同步最新代码到本地插件目录…';
+        msgBox.textContent = `正在从 GitHub ${checkedBranch} 分支同步最新代码到本地插件目录…`;
         try {
-          const upd = await sendMsg({ type: 'RUN_NATIVE_UPDATE', targetSha: res.latestCommit?.sha || '' });
+          const upd = await sendMsg({
+            type: 'RUN_NATIVE_UPDATE',
+            githubRepo: checkedRepo || undefined,
+            branch: checkedBranch,
+            expectedConfigRepo: checkedRepo || undefined,
+            ...(res.configVersion != null ? { expectedConfigVersion: res.configVersion } : {}),
+          });
           msgBox.style.color = 'var(--green)';
-          msgBox.textContent = `✅ 更新成功（v${upd.previousVersion || res.currentVersion} → v${upd.newVersion || res.remoteVersion}），正在自动重载插件…`;
+          msgBox.textContent = `✅ 更新成功（v${upd.previousVersion || res.currentVersion} → ${upd.newVersion ? `v${upd.newVersion}` : remoteVerText}），正在自动重载插件…`;
           showToast('更新成功，正在重载插件…');
         } catch (err) {
           msgBox.style.color = 'var(--red)';
           msgBox.textContent = `❌ ${err.message}`;
           uBtn.disabled = false;
-          uBtn.textContent = '⚡ 一键更新并重载';
+          uBtn.textContent = nativeBtnLabel;
         }
       });
       document.getElementById('btn-ins-copy-pull')?.addEventListener('click', async () => {
@@ -3067,7 +6044,12 @@ function bindGlobalUiEvents() {
         showToast(`已复制: ${res.gitPullCommand}`);
       });
       document.getElementById('btn-ins-mark-seen')?.addEventListener('click', async () => {
-        await sendMsg({ type: 'MARK_UPDATE_SEEN', sha: res.latestCommit.sha });
+        await sendMsg({
+          type: 'MARK_UPDATE_SEEN',
+          sha: res.latestCommit.sha,
+          githubRepo: checkedRepo || undefined,
+          branch: checkedBranch,
+        });
         showToast('已标记当前远端提交为已知');
       });
       document.getElementById('btn-ins-reload')?.addEventListener('click', async () => {
@@ -3086,36 +6068,34 @@ function bindGlobalUiEvents() {
   // Filters
   document.getElementById('search-input').addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
-    renderConversationView();
+    renderStepsOutline();
+    renderActiveView();
   });
   document.getElementById('chk-thinking').addEventListener('change', (e) => {
     state.showThinking = e.target.checked;
-    renderConversationView();
+    renderActiveView();
   });
   document.getElementById('chk-expand-tools').addEventListener('change', (e) => {
     state.expandAllTools = e.target.checked;
-    renderConversationView();
+    renderActiveView();
   });
   document.getElementById('chk-only-issues').addEventListener('change', (e) => {
     state.onlyIssues = e.target.checked;
-    renderConversationView();
+    renderStepsOutline();
+    renderActiveView();
   });
 
   // Inspector & Lightbox close
-  document.getElementById('btn-close-inspector').addEventListener('click', () => {
-    document.getElementById('inspector-backdrop').hidden = true;
-  });
+  document.getElementById('btn-close-inspector').addEventListener('click', closeInspector);
   document.getElementById('inspector-backdrop').addEventListener('click', (e) => {
-    if (e.target.id === 'inspector-backdrop') e.target.hidden = true;
+    if (e.target.id === 'inspector-backdrop') closeInspector();
   });
   document.getElementById('btn-copy-inspector').addEventListener('click', async () => {
     await navigator.clipboard.writeText(state.inspectorText || '');
     showToast('已复制');
   });
 
-  document.getElementById('btn-close-lightbox').addEventListener('click', () => {
-    document.getElementById('lightbox').hidden = true;
-  });
+  document.getElementById('btn-close-lightbox').addEventListener('click', closeLightbox);
   document.getElementById('btn-lightbox-prev')?.addEventListener('click', (e) => {
     e.stopPropagation();
     stepLightbox(-1);
@@ -3129,8 +6109,12 @@ function bindGlobalUiEvents() {
     toggleLightboxScope();
   });
   document.getElementById('lightbox').addEventListener('click', (e) => {
-    if (e.target.id === 'lightbox') e.target.hidden = true;
+    if (e.target.id === 'lightbox') closeLightbox();
   });
+  // P2-J: Handle broken/expired #lightbox-img (including opening-pill-only signed images):
+  // bind one auto-renew attempt per opened logical media item (persisted across item rebuilds),
+  // reset budget on real load, and show a stable manual retry button if the renewed URL also fails.
+  bindLightboxImgEvents(document.getElementById('lightbox-img'));
 
   document.addEventListener('keydown', (e) => {
     const lb = document.getElementById('lightbox');
@@ -3149,9 +6133,9 @@ function bindGlobalUiEvents() {
     if (e.key === 'Escape') {
       const ins = document.getElementById('inspector-backdrop');
       if (lb && !lb.hidden) {
-        lb.hidden = true;
+        closeLightbox();
       } else if (!ins.hidden) {
-        ins.hidden = true;
+        closeInspector();
       } else if (state.mode === 'drawer' && window.parent !== window) {
         window.parent.postMessage({ type: 'ZLF_CLOSE_DRAWER' }, '*');
       }
@@ -3159,8 +6143,182 @@ function bindGlobalUiEvents() {
   });
 }
 
+function bindLightboxImgEvents(imgEl) {
+  if (!imgEl || imgEl.dataset.lbImgBound === '1') return;
+  imgEl.dataset.lbImgBound = '1';
+  imgEl.addEventListener('load', () => {
+    if (imgEl !== document.getElementById('lightbox-img')) return;
+    const lbEl = document.getElementById('lightbox');
+    if (!lbEl || lbEl.hidden) return;
+    const cur = state.lightbox.items?.[state.lightbox.index];
+    if (!cur) return;
+    const budgetKey = lightboxItemIdentityKey(cur) || cur.mediaId;
+    if (budgetKey) state.lightboxAutoRenewTried.delete(budgetKey);
+  });
+  imgEl.addEventListener('error', () => {
+    if (imgEl !== document.getElementById('lightbox-img')) return;
+    const lbEl = document.getElementById('lightbox');
+    if (!lbEl || lbEl.hidden) return;
+    const lb = state.lightbox;
+    const cur = lb.items?.[lb.index];
+    if (!cur) return;
+    const failedSrc = safeHttpHref(imgEl.getAttribute('src') || '');
+    const curUrl = safeHttpHref(cur.url);
+    if (!failedSrc || failedSrc !== curUrl) return;
+    const myOpenSeq = state.lightboxOpenSeq;
+    const expectedKey = lightboxItemIdentityKey(cur);
+    const budgetKey = expectedKey || cur.mediaId;
+    if (cur.mediaId && budgetKey && !state.lightboxAutoRenewTried.has(budgetKey)) {
+      state.lightboxAutoRenewTried.add(budgetKey);
+      cur.renewing = true;
+      cur.loadError = '';
+      cur.loadErrorUrl = '';
+      renderLightboxCurrent();
+      const targetMid = cur.mediaId;
+      void resolveMediaForActive([targetMid]).then(() => {
+        if (myOpenSeq !== state.lightboxOpenSeq || lbEl.hidden) return;
+        const liveCur = state.lightbox.items?.[state.lightbox.index];
+        if (!liveCur) return;
+        if (lightboxItemIdentityKey(liveCur) !== expectedKey) return;
+        // Guard against signed->direct URL transitions during in-flight renewal: only mutate if still bound to this signed mediaId
+        if (!liveCur.mediaId || liveCur.mediaId !== targetMid) return;
+        liveCur.renewing = false;
+        const rawLatest = state.mediaMap[targetMid];
+        const latest = rawLatest && domKeyMatchesVersionHash(liveCur.key || '', rawLatest.versionHash) ? rawLatest : null;
+        if (latest?.url && latest.url !== failedSrc) {
+          liveCur.url = latest.url;
+          liveCur.error = '';
+          liveCur.loadError = '';
+          liveCur.loadErrorUrl = '';
+        } else if (latest?.error) {
+          liveCur.url = '';
+          liveCur.error = latest.error;
+          liveCur.loadError = '';
+          liveCur.loadErrorUrl = '';
+        } else if (state.mediaConflictingIds?.has(targetMid) && !safeHttpHref(liveCur.url)) {
+          liveCur.url = '';
+          liveCur.error = '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析';
+          liveCur.loadError = '';
+          liveCur.loadErrorUrl = '';
+        } else {
+          liveCur.loadError = '图片加载失败（签名可能已过期）';
+          liveCur.loadErrorUrl = latest?.url || curUrl;
+        }
+        if (myOpenSeq === state.lightboxOpenSeq && !lbEl.hidden && state.lightbox.items?.[state.lightbox.index] === liveCur) {
+          renderLightboxCurrent();
+        }
+      });
+      return;
+    }
+    cur.loadError = cur.mediaId ? '图片加载失败（签名可能已过期）' : '图片加载失败';
+    cur.loadErrorUrl = curUrl;
+    renderLightboxCurrent();
+  });
+}
+
+function applyTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.body.dataset.theme = next;
+  const btn = document.getElementById('btn-theme');
+  if (btn) btn.textContent = next === 'dark' ? '☀' : '🌙';
+}
+
+function resetTargetStateForReplacement() {
+  stopAutoRefresh();
+  closeLightbox();
+  closeInspector();
+  state.loadSeq++;
+  state.targetGen++;
+  state.metaSeq++;
+  state.inspectorSeq++;
+  state.hasCommittedTarget = false;
+  state.foregroundLoading = false;
+  state.stageStatus = 'idle';
+  state.stageLoadingText = '';
+  state.stageError = null;
+  state.lastReqTarget = null;
+  state.envId = '';
+  state.baseUrl = '';
+  state.projectId = '';
+  state.preferredProjectId = '';
+  state.project = null;
+  state.activeConfigVersion = null;
+  state.activeProjectSlotIdx = null;
+  state.auxNavInFlight = null;
+  state.auxNavEpoch++;
+  state.auxNavLastConditionSig = '';
+  state.pendingSessionHint = null;
+  revokeAllLightboxBlobUrls();
+  state.lightboxUrlLastHash.clear();
+  state.sessionId = '';
+  state.confirmedSessionUuid = false;
+  state.confirmedSessionTarget = null;
+  state.sessionUrl = '';
+  state.turns = [];
+  state.loadedTraces.clear();
+  state.mediaMap = {};
+  state.mediaVersionById = new Map();
+  state.mediaDirectUrlByVersion = new Map();
+  state.mediaConflictingIds = new Set();
+  state.mediaReqSeqById.clear();
+  state.mediaInFlightById = new Map();
+  state.mediaMetaMap = {};
+  state.mediaMetaInFlight = new Set();
+  state.lightboxAutoRenewTried = new Set();
+  state.selectedTraceId = '';
+  state.selectedTurnId = '';
+  state.traceSelectionPinned = false;
+  state.turnSelectionPinned = false;
+  state.combineTurnMode = false;
+  state.combineSessionMode = false;
+  state.inspectorKind = '';
+  state.inspectorOwnerTraceId = '';
+  state.inspectorOwnerTraceIds = [];
+  state.inspectorSystemSig = '';
+  state.inspectorSystemMode = 'md';
+  state.inspectorSystemTraceId = '';
+  state.inspectorPendingTraceId = '';
+  state.compareUserTouched = false;
+  state.compareLeftKey = '';
+  state.compareRightKey = '';
+  state.compareLeftIdx = 0;
+  state.compareRightIdx = 1;
+  syncExportButtons(true);
+
+  // Immediately clear stale chrome/navigation from previous target while new target loads or if it fails
+  const sub = document.getElementById('project-subtitle');
+  if (sub) sub.textContent = '正在切换目标…';
+  const turnsNav = document.getElementById('turns-nav');
+  if (turnsNav) turnsNav.innerHTML = '';
+  const stepsOut = document.getElementById('steps-outline');
+  if (stepsOut) stepsOut.innerHTML = '';
+  const stepsWrap = document.getElementById('steps-outline-wrap');
+  if (stepsWrap) stepsWrap.hidden = true;
+  const compactSel = document.getElementById('compact-trace-select');
+  if (compactSel) compactSel.innerHTML = '';
+  const sessBox = document.getElementById('session-box');
+  if (sessBox) sessBox.hidden = true;
+  const strip = document.getElementById('metrics-strip');
+  if (strip) { strip.innerHTML = ''; strip.hidden = true; }
+  const filterBar = document.getElementById('filter-bar');
+  if (filterBar) filterBar.hidden = true;
+  const mediaPill = document.getElementById('media-count-pill');
+  if (mediaPill) mediaPill.hidden = true;
+  const openLfBtn = document.getElementById('btn-open-lf');
+  if (openLfBtn) { openLfBtn.removeAttribute('href'); openLfBtn.hidden = true; }
+  const sysBtn = document.getElementById('btn-sys-prompt');
+  if (sysBtn) sysBtn.disabled = true;
+}
+
 async function init() {
+  // Apply locally persisted theme immediately before any async config call
+  const savedTheme = (() => { try { return localStorage.getItem(THEME_STORAGE_KEY); } catch { return null; } })();
+  if (savedTheme) applyTheme(savedTheme);
+  const savedCostMode = (() => { try { return localStorage.getItem(COST_MODE_STORAGE_KEY); } catch { return null; } })();
+  if (savedCostMode) state.costDisplayMode = savedCostMode;
+
   bindGlobalUiEvents();
+  syncExportButtons(true);
 
   const params = new URLSearchParams(location.search);
   state.mode = params.get('mode') || 'tab';
@@ -3168,40 +6326,57 @@ async function init() {
     document.body.classList.add('narrow-mode');
   }
 
+  // Resolve Side Panel windowId & register SIDEPANEL_LOAD_TARGET BEFORE first await so live updates never get dropped or overwritten
+  const hasWindowsApi = Boolean(chrome.windows?.getCurrent);
+  const winIdPromise =
+    state.mode === 'sidepanel' && hasWindowsApi
+      ? chrome.windows.getCurrent().then((w) => w?.id ?? null).catch(() => null)
+      : Promise.resolve(null);
+
+  if (state.mode === 'sidepanel') {
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg?.type !== 'SIDEPANEL_LOAD_TARGET' || !msg.payload) return;
+      const targetWinId = msg.windowId ?? msg.payload?.windowId ?? null;
+      void (async () => {
+        const myWinId = state.myWindowId ?? (await winIdPromise);
+        state.myWindowId = myWinId;
+        // Strict window isolation: ALWAYS require both window IDs to be known and identical
+        if (myWinId == null || targetWinId == null || targetWinId !== myWinId) return;
+        state.liveTargetReceived = true;
+        if (!state.initReady) {
+          // Buffer until config & pricing are loaded so first render has full pricing/chatSites/mediaMeta
+          state.pendingLiveTarget = msg.payload;
+          return;
+        }
+        resetTargetStateForReplacement();
+        await loadTarget(msg.payload);
+      })();
+    });
+  }
+
   try {
-    const [cfg, pricing] = await Promise.all([
+    const [cfg, pricing, myWinId] = await Promise.all([
       sendMsg({ type: 'GET_CONFIG' }),
       sendMsg({ type: 'GET_PRICING' }).catch(() => null),
+      winIdPromise,
     ]);
+    state.myWindowId = myWinId;
     state.chatSites = Array.isArray(cfg?.chatSites) ? cfg.chatSites : [];
     state.mediaMetaConfig = cfg?.mediaMeta || null;
     state.pricing = pricing;
     if (cfg?.preferences) {
       state.jumpMode = cfg.preferences.defaultLangfuseJump || 'peek';
       state.autoRefreshIntervalSec = cfg.preferences.autoRefreshIntervalSec || 5;
-      const savedMode = (() => { try { return localStorage.getItem(COST_MODE_STORAGE_KEY); } catch { return null; } })();
-      state.costDisplayMode = savedMode || cfg.preferences.costDisplayMode || 'points';
-      const savedTheme = (() => { try { return localStorage.getItem(THEME_STORAGE_KEY); } catch { return null; } })();
-      const theme = savedTheme || cfg.preferences.theme || 'light';
-      document.body.dataset.theme = theme;
-      document.getElementById('btn-theme').textContent = theme === 'dark' ? '☀' : '🌙';
+      state.costDisplayMode = savedCostMode || cfg.preferences.costDisplayMode || 'points';
+      if (!savedTheme) {
+        applyTheme(cfg.preferences.theme || 'light');
+      }
     }
   } catch {
-    // ignore
+    state.myWindowId = await winIdPromise;
+  } finally {
+    state.initReady = true;
   }
-
-  // Listen for live target updates when running in Chrome Side Panel
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg?.type === 'SIDEPANEL_LOAD_TARGET' && msg.payload) {
-      state.loadedTraces.clear();
-      state.selectedTraceId = '';
-      state.selectedTurnId = '';
-      state.combineTurnMode = false;
-      state.combineSessionMode = false;
-      state.compareUserTouched = false;
-      loadTarget(msg.payload);
-    }
-  });
 
   // Live-update displayed costs / mediaMeta whenever local config changes in Options
   if (chrome.storage?.onChanged) {
@@ -3210,32 +6385,70 @@ async function init() {
         state.pricing = changes.lf_agent_trace_ext_pricing_v1.newValue || null;
         renderHeaderAndMetrics();
         renderActiveView();
+        const ins = document.getElementById('inspector-backdrop');
+        if (ins && !ins.hidden && state.inspectorKind === 'cost') {
+          if (state.stageStatus === 'ready' && areExpectedTracesLoaded()) {
+            openCostBreakdownInspector(calculateConversationsCost(activeConversations(), state.pricing));
+          } else {
+            closeInspector();
+          }
+        }
       }
       if (areaName === 'local' && changes.lf_agent_trace_ext_config_v1) {
         const nextCfg = changes.lf_agent_trace_ext_config_v1.newValue || null;
+        state.chatSites = Array.isArray(nextCfg?.chatSites) ? nextCfg.chatSites : [];
         state.mediaMetaConfig = nextCfg?.mediaMeta || null;
+        state.metaSeq++;
         state.mediaMetaMap = {};
+        state.mediaMetaInFlight = new Set();
+        renderSidebar();
         renderActiveView();
-        void resolveMediaMetaForActive();
+        if (state.stageStatus === 'ready' && areExpectedTracesLoaded()) {
+          void resolveMediaMetaForActive();
+        }
       }
     });
   }
 
+  // If a live Side Panel target arrived during cold-start config loading, load it now with full config/pricing!
+  if (state.pendingLiveTarget) {
+    const pending = state.pendingLiveTarget;
+    state.pendingLiveTarget = null;
+    resetTargetStateForReplacement();
+    await loadTarget(pending);
+    return;
+  }
+  if (state.liveTargetReceived) return;
+
   let target = {
+    envId: params.get('envId') || '',
     baseUrl: params.get('baseUrl') || '',
     projectId: params.get('projectId') || '',
+    projectSlotIdx: parseOptionalSlotIdx(params.get('projectSlotIdx')),
+    preferredProjectId: params.get('preferredProjectId') || '',
     sessionId: params.get('sessionId') || '',
     traceId: params.get('traceId') || '',
     turnId: params.get('turnId') || '',
     observationId: params.get('observationId') || '',
+    allowTraceFallback: params.get('allowTraceFallback') === '1',
+    configVersion: parseOptionalConfigVersion(params.get('configVersion')),
   };
 
   if (!target.sessionId && !target.traceId && state.mode === 'sidepanel' && chrome.storage?.session) {
-    const saved = await chrome.storage.session.get('lf_ext_sidepanel_target');
-    if (saved?.lf_ext_sidepanel_target) {
-      target = { ...target, ...saved.lf_ext_sidepanel_target };
+    // Strict per-window storage isolation: only load when windowId is known; migrate legacy key ONLY if owned by this window
+    if (state.myWindowId != null) {
+      const winKey = `lf_ext_sidepanel_target_${state.myWindowId}`;
+      const saved = await chrome.storage.session.get([winKey, 'lf_ext_sidepanel_target']);
+      if (state.liveTargetReceived) return;
+      if (saved?.[winKey]) {
+        target = { ...target, ...saved[winKey] };
+      } else if (saved?.lf_ext_sidepanel_target && saved.lf_ext_sidepanel_target.windowId === state.myWindowId) {
+        target = { ...target, ...saved.lf_ext_sidepanel_target };
+      }
     }
   }
+
+  if (state.liveTargetReceived) return;
 
   if (!target.sessionId && !target.traceId) {
     document.getElementById('stage').innerHTML = `

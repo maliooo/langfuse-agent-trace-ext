@@ -31,6 +31,11 @@
 
     <footer class="foot">
       <div class="manual-lookup">
+        <select id="manual-kind" class="manual-kind" title="查询类型" aria-label="查询类型">
+          <option value="auto" selected>自动</option>
+          <option value="trace">Trace</option>
+          <option value="session">Session</option>
+        </select>
         <input id="manual-id" type="text" placeholder="输入 chatId 或 traceId 直接打开…" />
         <button id="btn-manual-go" class="btn-mini">查看</button>
       </div>

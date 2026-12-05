@@ -19,7 +19,7 @@ export class LangfuseApiError extends Error {
 }
 
 export async function langfuseFetchJson(
-  { baseUrl, publicKey, secretKey, path, timeoutMs = 25000, networkRetries = 1, fetchImpl = globalThis.fetch },
+  { baseUrl, publicKey, secretKey, path, timeoutMs = 25000, networkRetries = 2, fetchImpl = globalThis.fetch },
 ) {
   const host = normalizeBaseUrl(baseUrl);
   if (!host) throw new LangfuseApiError('Langfuse Base URL 未配置');
@@ -35,6 +35,7 @@ export async function langfuseFetchJson(
     try {
       const resp = await fetchImpl(url, {
         method: 'GET',
+        credentials: 'omit',
         headers: {
           Authorization: `Basic ${encodeBasicAuth(publicKey, secretKey)}`,
           Accept: 'application/json',
@@ -121,12 +122,16 @@ export async function fetchSessionRootTraces({
   secretKey,
   sessionId,
   includeIo = true,
-  maxPages = 5,
+  maxPages = 10,
   fetchImpl,
 }) {
   const fields = includeIo
     ? 'core,basic,time,io,metadata,model,usage,metrics'
     : 'core,basic,time,metadata,metrics';
+
+  const filter = JSON.stringify([
+    { column: 'isRootObservation', operator: '=', value: true, type: 'boolean' },
+  ]);
 
   const seenTraceIds = new Set();
   const roots = [];
@@ -135,6 +140,7 @@ export async function fetchSessionRootTraces({
   for (let page = 0; page < maxPages; page++) {
     const params = new URLSearchParams({
       sessionId,
+      filter,
       limit: '100',
       fields,
     });
@@ -148,7 +154,10 @@ export async function fetchSessionRootTraces({
       fetchImpl,
     });
 
-    const rows = Array.isArray(res?.data) ? res.data : [];
+    if (!Array.isArray(res?.data)) {
+      throw new LangfuseApiError('Langfuse 会话列表返回格式异常（缺少 data 数组）');
+    }
+    const rows = res.data;
     for (const row of rows) {
       if (!row?.traceId || seenTraceIds.has(row.traceId)) continue;
       seenTraceIds.add(row.traceId);
@@ -160,7 +169,10 @@ export async function fetchSessionRootTraces({
   }
 
   roots.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
-  return roots;
+  return {
+    roots,
+    truncated: Boolean(cursor),
+  };
 }
 
 /**
@@ -182,7 +194,10 @@ export async function probeTraceExists({ baseUrl, publicKey, secretKey, traceId,
     networkRetries: 0,
     fetchImpl,
   });
-  return Array.isArray(res?.data) && res.data.length > 0;
+  if (!Array.isArray(res?.data)) {
+    throw new LangfuseApiError('Langfuse Trace 探测返回格式异常（缺少 data 数组）');
+  }
+  return res.data.length > 0;
 }
 
 /**
@@ -216,7 +231,10 @@ export async function fetchTraceObservations({
       fetchImpl,
     });
 
-    const rows = Array.isArray(res?.data) ? res.data : [];
+    if (!Array.isArray(res?.data)) {
+      throw new LangfuseApiError('Langfuse Trace 明细返回格式异常（缺少 data 数组）');
+    }
+    const rows = res.data;
     for (const row of rows) {
       if (row?.id && !byId.has(row.id)) {
         byId.set(row.id, row);
@@ -275,7 +293,10 @@ export async function fetchRecentRootTraces({
     path: `/api/public/v2/observations?${params.toString()}`,
     fetchImpl,
   });
-  return Array.isArray(res?.data) ? res.data : [];
+  if (!Array.isArray(res?.data)) {
+    throw new LangfuseApiError('Langfuse 最近 Trace 返回格式异常（缺少 data 数组）');
+  }
+  return res.data;
 }
 
 /**
@@ -312,8 +333,8 @@ export async function resolveMediaBatch({
   fetchImpl,
 }) {
   const unique = Array.from(new Set((mediaIds || []).filter(Boolean)));
-  const results = {};
-  if (unique.length === 0) return results;
+  const results = Object.create(null);
+  if (unique.length === 0) return {};
 
   let index = 0;
   async function worker() {
@@ -323,9 +344,24 @@ export async function resolveMediaBatch({
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
           const detail = await fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId, fetchImpl });
+          const rawUrl = String(detail?.url || '').trim();
+          let safeMediaUrl = '';
+          if (rawUrl) {
+            try {
+              const parsedUrl = new URL(rawUrl);
+              if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+                safeMediaUrl = parsedUrl.toString();
+              }
+            } catch {
+              safeMediaUrl = '';
+            }
+          }
+          if (!safeMediaUrl) {
+            throw new LangfuseApiError(rawUrl ? '媒体返回非法协议地址' : '未返回有效媒体地址', { status: 400 });
+          }
           results[mediaId] = {
             mediaId,
-            url: detail?.url || '',
+            url: safeMediaUrl,
             contentType: detail?.contentType || 'image/jpeg',
             contentLength: detail?.contentLength || 0,
             uploadedAt: detail?.uploadedAt || null,
@@ -357,5 +393,5 @@ export async function resolveMediaBatch({
 
   const workers = Array.from({ length: Math.min(concurrency, unique.length) }, () => worker());
   await Promise.all(workers);
-  return results;
+  return Object.fromEntries(Object.entries(results));
 }

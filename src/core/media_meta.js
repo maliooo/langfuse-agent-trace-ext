@@ -44,9 +44,23 @@ function normalizeHeaders(raw) {
   return out;
 }
 
+function sanitizeHttpBaseUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    if (u.username || u.password || u.search || u.hash) return '';
+    const normPath = u.pathname.replace(/\/+$/, '');
+    return `${u.origin}${normPath === '/' ? '' : normPath}`;
+  } catch {
+    return '';
+  }
+}
+
 export function normalizeMediaMetaConfig(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const baseUrl = String(raw.baseUrl || '').trim().replace(/\/+$/, '');
+  const baseUrl = sanitizeHttpBaseUrl(raw.baseUrl);
   const primaryEndpoint = String(raw.primaryEndpoint || '').trim();
   const taskEndpoint = String(raw.taskEndpoint || '').trim();
   const metaEndpoint = String(raw.metaEndpoint || '').trim();
@@ -90,6 +104,8 @@ export function cleanMediaMetaUrl(rawUrl, stripQuery = true) {
   try {
     const u = new URL(s);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    // Never forward URLs carrying embedded credentials to external metadata endpoints
+    if (u.username || u.password) return '';
     if (stripQuery) {
       u.search = '';
       u.hash = '';
@@ -169,7 +185,8 @@ export function pickFirstByPaths(obj, paths) {
 }
 
 function buildEndpointUrl(baseUrl, template, vars) {
-  if (!baseUrl || !template) return '';
+  const safeBase = sanitizeHttpBaseUrl(baseUrl);
+  if (!safeBase || !template) return '';
   let path = String(template).replace(/\{(\w+)\}/g, (_, k) => {
     const v = vars[k];
     return v == null ? '' : encodeURIComponent(String(v));
@@ -179,8 +196,23 @@ function buildEndpointUrl(baseUrl, template, vars) {
     .replace(/([?&])[^=&]+=(?=&|$)/g, '$1')
     .replace(/\?&/, '?')
     .replace(/[?&]+$/, '');
-  if (/^https?:\/\//i.test(path)) return path;
-  return `${baseUrl.replace(/\/+$/, '')}${path.startsWith('/') ? path : `/${path}`}`;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^https?:\/\//i.test(path)) {
+    return '';
+  }
+  if (/^\/\//.test(path)) {
+    return '';
+  }
+  const candidate = /^https?:\/\//i.test(path)
+    ? path
+    : `${safeBase}${path.startsWith('/') ? path : `/${path}`}`;
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    if (u.username || u.password) return '';
+    return u.toString();
+  } catch {
+    return '';
+  }
 }
 
 export function formatShortWorkflowName(name) {
@@ -190,12 +222,26 @@ export function formatShortWorkflowName(name) {
 }
 
 async function fetchJsonWithTimeout(url, { headers = {}, timeoutMs = 20000, retries = 1, fetchImpl = globalThis.fetch } = {}) {
+  const safeUrl = (() => {
+    const s = String(url || '').trim();
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) return '';
+      return u.toString();
+    } catch {
+      return '';
+    }
+  })();
+  if (!safeUrl) {
+    throw new Error('无效的元数据请求地址');
+  }
   const maxAttempts = Math.max(1, 1 + Number(retries || 0));
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
-      const resp = await fetchImpl(url, {
+      const resp = await fetchImpl(safeUrl, {
         method: 'GET',
         headers: { Accept: 'application/json', ...headers },
         ...(controller ? { signal: controller.signal } : {}),
@@ -223,7 +269,7 @@ async function fetchJsonWithTimeout(url, { headers = {}, timeoutMs = 20000, retr
 
 export async function fetchSingleMediaMeta(item, cfg, { fetchImpl = globalThis.fetch, taskPromiseCache = null } = {}) {
   const normCfg = normalizeMediaMetaConfig(cfg);
-  if (!isMediaMetaEnabled(normCfg)) return null;
+  if (!isEligibleForMediaMeta(item, normCfg)) return null;
 
   const rawUrl = typeof item === 'string' ? item : item?.url;
   const traceTaskId = typeof item === 'object' && item?.taskId ? String(item.taskId).trim() : '';
@@ -427,8 +473,9 @@ export async function resolveMediaMetaBatch({ items, config, fetchImpl = globalT
     if (!clean) continue;
     const existing = uniqueMap.get(clean);
     const taskId = typeof item === 'object' && item?.taskId ? String(item.taskId).trim() : '';
+    const tagKind = typeof item === 'object' && item?.tagKind ? String(item.tagKind).trim() : '';
     if (!existing) {
-      uniqueMap.set(clean, { url: clean, taskId });
+      uniqueMap.set(clean, { url: clean, taskId, ...(tagKind ? { tagKind } : {}) });
     } else if (!existing.taskId && taskId) {
       existing.taskId = taskId;
     }
