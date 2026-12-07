@@ -37,6 +37,7 @@ import {
   VERIFIER_STAGE2_LABELS,
   parseVerifierResponseJson,
   extractVerifierVerdict,
+  normalizeEvaluatorObservation,
 } from './plugins/index.js';
 import { parseStrictNonNegNumber } from './pricing.js';
 
@@ -61,6 +62,7 @@ export {
   VERIFIER_PLUGIN_LABELS,
   VERIFIER_STAGE2_LABELS,
   parseVerifierResponseJson,
+  normalizeEvaluatorObservation,
 };
 
 /**
@@ -519,10 +521,15 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     errorReason,
     media,
     primaryJson,
+    jsonLines,
     unwrappedOut,
     outputText,
     extraPrefixes,
   });
+
+  if (enriched.statusOverride && status !== 'error') {
+    status = enriched.statusOverride;
+  }
 
   if (Array.isArray(enriched.extraMedia) && enriched.extraMedia.length > 0) {
     for (const em of enriched.extraMedia) {
@@ -531,9 +538,27 @@ export function parseToolObservation(toolObs, parentChainObs, matchedCallArgs = 
     media = Array.from(mediaMap.values());
   }
 
+  // Ensure read_file visual-loaded media carry clean path & tag metadata so gallery and compare pickers stay tidy
+  // (linkOpeningInputMedia will still promote uploads/* from '视觉看图' to '输入原图')
+  if (name === 'read_file' && media.length > 0) {
+    const rfPath = String(args?.file_path || args?.path || '').trim();
+    const rfShort = rfPath ? shortenWorkspacePath(rfPath, extraPrefixes) : '';
+    media = media.map((m) => {
+      if (m.tag && m.tagKind) return m;
+      return {
+        ...m,
+        path: m.path || rfPath || null,
+        tag: m.tag || '视觉看图',
+        tagKind: m.tagKind || 'view',
+        label: m.label || (rfShort ? `[视觉看图] ${rfShort}` : '视觉看图'),
+      };
+    });
+  }
+
   return {
     id: toolObs.id,
     parentChainId: parentChainObs?.id || null,
+    synthesizedFromToolsWrapper: Boolean(meta._synthesizedFromToolsWrapper),
     name,
     toolCallId,
     startTime: toolObs.startTime,
@@ -585,10 +610,31 @@ function buildTree(observations) {
     list.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
   }
 
+  // Prefer primary execution root spans (CHAIN / AGENT / SPAN) over auxiliary EVALUATOR / EVENT spans
+  // sharing the same traceId (e.g. inline quality-gate evaluators flagged isRootObservation=true).
+  const isAuxiliaryRoot = (o) => {
+    const t = String(o?.type || '').toUpperCase();
+    return t === 'EVALUATOR' || t === 'EVENT';
+  };
+  const explicitRoots = deduped.filter((o) => o.isRootObservation);
+  const topNoParent = deduped.filter((o) => !o.parentObservationId);
+  const primaryCandidates = [
+    ...explicitRoots.filter((o) => !isAuxiliaryRoot(o)),
+    ...topNoParent.filter((o) => !o.isRootObservation && !isAuxiliaryRoot(o)),
+  ];
+  const pickBestPrimary = (list) => {
+    if (list.length === 0) return null;
+    return (
+      list.find((o) => (rawChildrenByParent.get(o.id)?.length || 0) > 0 && normalizeMetadata(o.metadata)?.is_langchain_root) ||
+      list.find((o) => (rawChildrenByParent.get(o.id)?.length || 0) > 0) ||
+      list.find((o) => normalizeMetadata(o.metadata)?.is_langchain_root) ||
+      list[0]
+    );
+  };
+  const nonAuxCount = deduped.filter((o) => !isAuxiliaryRoot(o)).length;
   const explicitRoot =
-    deduped.find((o) => o.isRootObservation) ||
-    deduped.find((o) => !o.parentObservationId) ||
-    null;
+    pickBestPrimary(primaryCandidates) ||
+    (nonAuxCount === 0 ? (explicitRoots[0] || topNoParent[0] || null) : null);
 
   // Detect orphan forest (e.g. live running trace or partially flushed trace)
   const orphans = deduped.filter((o) => !o.parentObservationId || !byId.has(o.parentObservationId) || o.parentObservationId === o.id);
@@ -978,7 +1024,7 @@ function linkOpeningInputMedia(opening, allMedia, extraPrefixes = []) {
       matched.tag = '输入原图';
       matched.tagKind = 'input';
     }
-    if (!matched.label || !matched.label.startsWith('[')) {
+    if (!matched.label || !matched.label.startsWith('[') || matched.label.startsWith('[视觉看图]')) {
       matched.label = label;
     }
     promotedInputIds.add(matched.mediaId);
@@ -1090,6 +1136,14 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
 
   const steps = [];
   const allMedia = [];
+  const evaluatorObsList = [];
+  const seenEvaluatorIds = new Set();
+  const recordEvaluatorObs = (obs) => {
+    if (!obs?.id || seenEvaluatorIds.has(obs.id)) return;
+    seenEvaluatorIds.add(obs.id);
+    evaluatorObsList.push(obs);
+    signalCount++;
+  };
   let systemPrompt = '';
   let toolSchemaNames = [];
   let currentStep = null;
@@ -1860,7 +1914,7 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     return targetStep;
   }
 
-  // Standalone single-LLM or root-TOOL trace
+  // Standalone single-LLM, root-TOOL, or standalone EVALUATOR trace
   let rootInitialStep = null;
   let rootAlreadyHandledChildren = false;
   if (scopeRoot.type === 'GENERATION') {
@@ -1870,6 +1924,8 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     rootInitialStep = handleTool(scopeRoot, null);
     // handleTool already traversed scopeRoot's children into tool.subagentConversation
     rootAlreadyHandledChildren = true;
+  } else if (scopeRoot.type === 'EVALUATOR') {
+    recordEvaluatorObs(scopeRoot);
   }
 
   // Collect all scope-level GENERATION & TOOL events (continuing below GENERATION so nested TOOLs aren't lost;
@@ -1900,6 +1956,71 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     }
   }
 
+  function synthesizeToolsFromChildlessWrapper(wrapObs) {
+    if (!wrapObs?.output) return [];
+    const parsedOut = parseAndUnwrap(wrapObs.output);
+    const wrapMsgs = extractOutputMessages(parsedOut);
+    if (!wrapMsgs || wrapMsgs.length === 0) return [];
+
+    // Parse wrapper input tool_call descriptors (e.g. `[{"name":"deliver","args":{...},"id":"call_...","type":"tool_call"}]`)
+    const parsedIn = wrapObs.input ? parseAndUnwrap(wrapObs.input) : null;
+    const rawInList = Array.isArray(parsedIn)
+      ? parsedIn
+      : (Array.isArray(parsedIn?.tool_calls) ? parsedIn.tool_calls : (parsedIn && typeof parsedIn === 'object' ? [parsedIn] : []));
+    const inputCalls = rawInList.filter(
+      (c) => c && typeof c === 'object' && typeof c.name === 'string' && c.name.trim(),
+    );
+
+    const namedToolMsgs = wrapMsgs.filter((m) => {
+      if (!m || typeof m !== 'object') return false;
+      const role = getMessageSemanticRole(m);
+      if (role !== 'tool') return false;
+      if (typeof m.name !== 'string' || !m.name.trim()) return false;
+      const artKind = String(m.artifact?.kind || '');
+      return (
+        inputCalls.length > 0 ||
+        artKind === 'deliver_deferred' ||
+        artKind === 'delivery_receipt'
+      );
+    });
+    if (namedToolMsgs.length === 0) return [];
+
+    const baseMeta = normalizeMetadata(wrapObs.metadata);
+    const perLatency = namedToolMsgs.length === 1
+      ? Number(wrapObs.latency || 0)
+      : Number(wrapObs.latency || 0) / namedToolMsgs.length;
+
+    return namedToolMsgs.map((m, idx) => {
+      const matchedCall =
+        (m.tool_call_id ? inputCalls.find((c) => c.id === m.tool_call_id) : null) ||
+        inputCalls.find((c) => c.name === m.name) ||
+        null;
+      const callArgs =
+        matchedCall && matchedCall.args && typeof matchedCall.args === 'object' && !Array.isArray(matchedCall.args)
+          ? matchedCall.args
+          : null;
+      return {
+        id: namedToolMsgs.length === 1 ? wrapObs.id : `${wrapObs.id}#${idx}`,
+        traceId: wrapObs.traceId,
+        parentObservationId: wrapObs.parentObservationId || null,
+        type: 'TOOL',
+        name: m.name,
+        startTime: wrapObs.startTime,
+        endTime: wrapObs.endTime,
+        latency: perLatency,
+        level: wrapObs.level || 'DEFAULT',
+        statusMessage: wrapObs.statusMessage || '',
+        input: callArgs,
+        output: m,
+        metadata: {
+          ...baseMeta,
+          ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+          _synthesizedFromToolsWrapper: true,
+        },
+      };
+    });
+  }
+
   function collectScopeSignals(wrapperNode, { defaultParent = null } = {}) {
     const found = [];
     const stack = [...(childrenByParent.get(wrapperNode.id) || [])];
@@ -1916,11 +2037,21 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
         stack.push(...(childrenByParent.get(cur.id) || []));
       } else if (cur.type === 'TOOL') {
         found.push({ kind: 'tool', obs: cur, parent: actualParent });
+      } else if (cur.type === 'EVALUATOR') {
+        recordEvaluatorObs(cur);
+        stack.push(...(childrenByParent.get(cur.id) || []));
       } else {
         noiseCount++;
         if (isToolsWrapperObservation(cur)) {
           if (!hasDescendantTool(cur)) {
-            found.push({ kind: 'media_wrapper', obs: cur, parent: null });
+            const synthTools = synthesizeToolsFromChildlessWrapper(cur);
+            if (synthTools.length > 0) {
+              for (const st of synthTools) {
+                found.push({ kind: 'tool', obs: st, parent: cur });
+              }
+            } else {
+              found.push({ kind: 'media_wrapper', obs: cur, parent: null });
+            }
           } else if (cur.output) {
             registerToolsWrapperWithToolDesc(cur);
           }
@@ -1991,6 +2122,13 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
         continue;
       }
 
+      if (child.type === 'EVALUATOR') {
+        handledObsIds.add(child.id);
+        recordEvaluatorObs(child);
+        pushCollectedEvents(collectScopeSignals(child));
+        continue;
+      }
+
       if (isModelWrapperObservation(child)) {
         noiseCount++;
         pushCollectedEvents(collectScopeSignals(child, { defaultParent: child }));
@@ -2004,14 +2142,18 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
         if (found.length > 0) {
           pushCollectedEvents(found);
         }
-        // If tools wrapper has NO TOOL child (even if it contains a GENERATION), preserve its wrapper media output;
-        // if it DOES have TOOL children, record it so any unowned tool-role result messages (e.g. missing TOOL span)
-        // can still be salvaged into allMedia after TOOL attribution completes!
+        // If tools wrapper has NO TOOL child: first check for middleware-intercepted named tool results
+        // (e.g. deferred deliver returning quality-gate feedback), otherwise preserve wrapper media output.
         if (!hasToolChild) {
-          const mwKey = `mw:${child.id}`;
-          if (!handledObsIds.has(mwKey)) {
-            handledObsIds.add(mwKey);
-            scopeEvents.push({ kind: 'media_wrapper', obs: child, parent: null, siblingToolCount: 1 });
+          const synthTools = synthesizeToolsFromChildlessWrapper(child);
+          if (synthTools.length > 0) {
+            pushCollectedEvents(synthTools.map((st) => ({ kind: 'tool', obs: st, parent: child })));
+          } else {
+            const mwKey = `mw:${child.id}`;
+            if (!handledObsIds.has(mwKey)) {
+              handledObsIds.add(mwKey);
+              scopeEvents.push({ kind: 'media_wrapper', obs: child, parent: null, siblingToolCount: 1 });
+            }
           }
         } else if (child.output) {
           registerToolsWrapperWithToolDesc(child);
@@ -2560,9 +2702,69 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     }
   }
 
-  const verdict = opening.role === 'verifier' ? extractVerifierVerdict(steps, finalAnswer) : null;
-  const totalLatency = Number(scopeRoot.latency || 0) || llmLatency + toolLatency;
-  const overheadLatency = Math.max(0, totalLatency - llmLatency - toolLatency);
+  const legacyVerdict = opening.role === 'verifier' ? extractVerifierVerdict(steps, finalAnswer) : null;
+  const inlineVerdicts = evaluatorObsList
+    .map((evObs) => normalizeEvaluatorObservation(evObs))
+    .filter(Boolean)
+    .sort((a, b) => {
+      if (a.verifyRound != null && b.verifyRound != null && a.verifyRound !== b.verifyRound) {
+        return a.verifyRound - b.verifyRound;
+      }
+      return String(a.startTime || '').localeCompare(String(b.startTime || ''));
+    });
+
+  // Link each inline EVALUATOR verdict to its enclosing deliver / tools step by time overlap
+  const usedToolIdsForEval = new Set();
+  let unaccountedEvaluatorLatency = 0;
+  let embeddedEvalLatency = 0;
+  inlineVerdicts.forEach((ev, vIdx) => {
+    ev.verdictIndex = vIdx;
+    const evStart = ev.startTime ? Date.parse(ev.startTime) : NaN;
+    const evEnd = ev.endTime ? Date.parse(ev.endTime) : evStart;
+    let bestMatch = null;
+    if (Number.isFinite(evStart)) {
+      const candidates = [];
+      for (const s of steps) {
+        for (const t of s.tools || []) {
+          if (usedToolIdsForEval.has(t.id)) continue;
+          const wrap = t.parentChainId ? tree.byId.get(t.parentChainId) : null;
+          const spanStart = wrap?.startTime ? Date.parse(wrap.startTime) : (t.startTime ? Date.parse(t.startTime) : NaN);
+          const spanEnd = wrap?.endTime ? Date.parse(wrap.endTime) : (t.endTime ? Date.parse(t.endTime) : spanStart);
+          if (!Number.isFinite(spanStart) || !Number.isFinite(spanEnd)) continue;
+          if (evStart >= spanStart - 2000 && evEnd <= spanEnd + 2000) {
+            const isDeliver = t.semanticKind === 'deliver' || t.semanticKind === 'deliver_deferred' || t.name === 'deliver';
+            candidates.push({ step: s, tool: t, isDeliver, spanDur: Math.max(0, spanEnd - spanStart) });
+          }
+        }
+      }
+      candidates.sort((a, b) => {
+        if (a.isDeliver !== b.isDeliver) return a.isDeliver ? -1 : 1;
+        return a.spanDur - b.spanDur;
+      });
+      bestMatch = candidates[0] || null;
+    }
+    if (bestMatch) {
+      usedToolIdsForEval.add(bestMatch.tool.id);
+      bestMatch.tool.evaluatorVerdict = ev;
+      ev.linkedStepIndex = bestMatch.step.stepIndex;
+      ev.linkedToolId = bestMatch.tool.id;
+      if (bestMatch.tool.synthesizedFromToolsWrapper) {
+        embeddedEvalLatency += Math.min(Number(bestMatch.tool.latency || 0), Number(ev.latency || 0));
+      } else {
+        unaccountedEvaluatorLatency += Number(ev.latency || 0);
+      }
+    } else {
+      unaccountedEvaluatorLatency += Number(ev.latency || 0);
+    }
+  });
+
+  const verdicts = inlineVerdicts.length > 0 ? inlineVerdicts : (legacyVerdict ? [legacyVerdict] : []);
+  const verdict = verdicts.length > 0 ? verdicts[verdicts.length - 1] : null;
+  const evaluatorCount = inlineVerdicts.length;
+  const evaluatorLatency = inlineVerdicts.reduce((acc, ev) => acc + (Number(ev.latency) || 0), 0);
+
+  const totalLatency = Number(scopeRoot.latency || 0) || llmLatency + toolLatency + unaccountedEvaluatorLatency;
+  const overheadLatency = Math.max(0, totalLatency - llmLatency - toolLatency - unaccountedEvaluatorLatency);
   const localPromptWithCache = tokenTotals.input + tokenTotals.cacheRead;
   const localCacheHitRate = localPromptWithCache > 0 ? tokenTotals.cacheRead / localPromptWithCache : 0;
   const localGenerationCount = steps.filter((s) => s.generation).length;
@@ -2602,12 +2804,15 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
     steps,
     finalAnswer,
     verdict,
+    verdicts,
     traceError,
     allMedia,
     localMetrics: {
       tokens: { ...tokenTotals, cacheHitRate: localCacheHitRate },
       generationCount: localGenerationCount,
       toolCount: localToolCount,
+      evaluatorCount,
+      evaluatorLatency,
       noiseCount,
       signalCount,
       errorCount: localErrorObsIds.size,
@@ -2618,7 +2823,9 @@ function buildConversationForScope(scopeRoot, tree, globalSeenMedia, depth = 0, 
       llmLatencyKnown,
       toolLatency,
       executeLatency,
-      otherToolLatency: Math.max(0, toolLatency - executeLatency),
+      otherToolLatency: Math.max(0, toolLatency - executeLatency - embeddedEvalLatency),
+      evaluatorCount,
+      evaluatorLatency,
       overheadLatency,
       tokens: { ...combinedTokens, cacheHitRate: combinedCacheHitRate },
       generationCount: localGenerationCount + subGenerationCount,
@@ -2695,7 +2902,53 @@ export function summarizeRootTrace(rootObs) {
   const meta = normalizeMetadata(rootObs?.metadata);
   const turnId = extractTurnIdFromMetadata(meta);
   const turnNum = parseTurnNumFromTurnId(turnId);
+  const isStandaloneEval = String(rootObs?.type || '').toUpperCase() === 'EVALUATOR';
+
+  if (isStandaloneEval) {
+    const ev = normalizeEvaluatorObservation(rootObs);
+    const roundSuffix = ev?.verifyRound ? ` (第 ${ev.verifyRound} 轮)` : '';
+    const previewParts = [
+      ev?.decision || '',
+      ev?.grade ? `${ev.grade}档` : '',
+      ev?.score != null ? `${ev.score}分` : '',
+      ev?.summary || '',
+    ].filter(Boolean);
+    return {
+      traceId: rootObs.traceId,
+      rootObsId: rootObs.id,
+      projectId: rootObs.projectId,
+      sessionId: rootObs.sessionId || meta.thread_id || '',
+      userId: rootObs.userId || '',
+      turnId,
+      turnNum,
+      name: rootObs.name || 'evaluator',
+      startTime: rootObs.startTime,
+      endTime: rootObs.endTime,
+      latency: Number(rootObs.latency || 0),
+      role: 'verifier',
+      roleLabel: `质量验收 Evaluator${roundSuffix}`,
+      preview: previewParts.join(' · ').slice(0, 100),
+      scene: null,
+      verifierFeedback: null,
+      inlineVerdicts: ev
+        ? [{ round: ev.verifyRound, decision: ev.decision, grade: ev.grade, score: ev.score, pass: ev.pass, latency: ev.latency }]
+        : [],
+    };
+  }
+
   const opening = rootObs?.input ? parseOpeningMessage(rootObs.input) : null;
+  const siblingEvals = Array.isArray(rootObs?._siblingEvaluators) ? rootObs._siblingEvaluators : [];
+  const inlineVerdicts = siblingEvals
+    .map((evObs) => normalizeEvaluatorObservation(evObs))
+    .filter(Boolean)
+    .map((ev) => ({
+      round: ev.verifyRound,
+      decision: ev.decision,
+      grade: ev.grade,
+      score: ev.score,
+      pass: ev.pass,
+      latency: ev.latency,
+    }));
 
   return {
     traceId: rootObs.traceId,
@@ -2714,6 +2967,7 @@ export function summarizeRootTrace(rootObs) {
     preview: opening?.displayText ? opening.displayText.slice(0, 100) : '',
     scene: opening?.scene || null,
     verifierFeedback: opening?.verifierFeedback || null,
+    inlineVerdicts,
   };
 }
 

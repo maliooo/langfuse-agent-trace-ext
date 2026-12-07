@@ -604,6 +604,7 @@ body {
 .wf-llm { background: #6366f1; }
 .wf-exec { background: #f59e0b; }
 .wf-tool { background: #14b8a6; }
+.wf-eval { background: #8b5cf6; }
 .wf-other { background: #94a3b8; }
 .waterfall-legend {
   display: flex;
@@ -925,6 +926,10 @@ body {
 .tool-card.status-ok { border-left-color: #64748b; }
 .tool-card.status-visual_loaded { border-left-color: var(--teal); }
 .tool-card.status-running { border-left-color: var(--amber); }
+.tool-card.status-deferred {
+  border-left-color: var(--amber);
+  background: rgba(217, 119, 6, 0.045);
+}
 .tool-card.status-error {
   border-left-color: var(--red);
   background: rgba(220, 38, 38, 0.04);
@@ -1385,6 +1390,7 @@ body[data-theme="dark"] .v-sc-dot.sc-0 { color: #f87171; }
 .raw-type-TOOL { background: var(--amber-soft); color: var(--amber); }
 .raw-type-CHAIN { background: var(--surface-3); color: var(--text-2); }
 .raw-type-AGENT { background: var(--purple-soft); color: var(--purple); }
+.raw-type-EVALUATOR { background: rgba(139, 92, 246, 0.16); color: var(--purple); }
 
 /* Image Gallery & Comparator View */
 .gallery-wrap {
@@ -1905,3 +1911,104 @@ body.narrow-mode .compare-grid { grid-template-columns: 1fr; }
 }
 
 .media-tag-search { background: #64748b; color: #fff; }
+.media-tag-view { background: rgba(15, 118, 110, 0.9); color: #fff; }
+
+.deliver-deferred-box {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.05);
+}
+.deliver-deferred-summary {
+  font-size: 12.5px;
+  color: var(--text-1);
+  line-height: 1.55;
+  margin-top: 6px;
+}
+.deliver-deferred-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.goal-plan-box {
+  border-color: rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.03);
+}
+.goal-plan-deliverable {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  margin: 6px 0 8px;
+}
+.goal-plan-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.goal-plan-col-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.goal-plan-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.struct-check-box {
+  border-color: rgba(13, 148, 136, 0.35);
+  background: rgba(13, 148, 136, 0.04);
+}
+.struct-check-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.inline-verdict-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(139, 92, 246, 0.35);
+  background: rgba(139, 92, 246, 0.06);
+  font-size: 12px;
+}
+.inline-verdict-strip.is-pass {
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.06);
+}
+.inline-verdict-strip.is-fail {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.07);
+}
+.inline-verdict-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.inline-verdict-summary {
+  width: 100%;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  margin-top: 2px;
+}
+.v-s1-pass-note {
+  font-size: 12px;
+  color: var(--green);
+  background: rgba(22, 163, 74, 0.07);
+  border: 1px solid rgba(22, 163, 74, 0.25);
+  border-radius: 8px;
+  padding: 8px 10px;
+}

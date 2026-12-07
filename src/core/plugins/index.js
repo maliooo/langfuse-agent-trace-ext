@@ -13,6 +13,7 @@ import {
   VERIFIER_STAGE2_LABELS,
   parseVerifierResponseJson,
   extractVerifierVerdict,
+  normalizeEvaluatorObservation,
 } from './verifier.js';
 
 export const TOOL_PLUGINS = [
@@ -40,4 +41,5 @@ export {
   VERIFIER_STAGE2_LABELS,
   parseVerifierResponseJson,
   extractVerifierVerdict,
+  normalizeEvaluatorObservation,
 };

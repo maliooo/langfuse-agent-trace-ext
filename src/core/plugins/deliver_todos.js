@@ -31,11 +31,70 @@ export const deliverTodosPlugin = {
     ) {
       return true;
     }
-    return unwrappedOut?.artifact?.kind === 'delivery_receipt';
+    return (
+      unwrappedOut?.artifact?.kind === 'delivery_receipt' ||
+      unwrappedOut?.artifact?.kind === 'deliver_deferred'
+    );
   },
 
-  enrich({ name, args, unwrappedOut, extraPrefixes }) {
-    // 1. deliver (schemaVersion 2 multi-item delivery receipt + legacy single-path)
+  enrich({ name, args, unwrappedOut, outputText, extraPrefixes }) {
+    // 1a. deliver intercepted & deferred by an inline quality-gate verifier middleware
+    const rawOutTxt = String(outputText || unwrappedOut?.content || '').trim();
+    const isDeferredDeliver =
+      unwrappedOut?.artifact?.kind === 'deliver_deferred' ||
+      ((name === 'deliver' || name === 'deliver_example') && rawOutTxt.startsWith('[校验器退回意见'));
+    if (isDeferredDeliver) {
+      const deliverables = extractDeliveryArtifacts(unwrappedOut, args, extraPrefixes);
+      const firstTitle = deliverables[0]?.title || shortenWorkspacePath(args?.path || '', extraPrefixes);
+      const roundM = rawOutTxt.match(/第\s*(\d+)\s*轮验收未通过/);
+      const decisionM = rawOutTxt.match(/决策码[：:]\s*([A-Z0-9_]+)/);
+      const gradeM = rawOutTxt.match(/档位[：:]\s*([A-Z+-]+)/);
+      const scoreM = rawOutTxt.match(/综合分[：:]\s*(\d+(?:\.\d+)?)/);
+      const s1M = rawOutTxt.match(/Stage1\s*=\s*(\d+(?:\.\d+)?)/i);
+      const s2M = rawOutTxt.match(/Stage2\s*=\s*(\d+(?:\.\d+)?)/i);
+      const summaryM = rawOutTxt.match(/总体意见[：:]\s*(.+)/);
+      const quotaM = rawOutTxt.match(/剩余生图配额[：:]\s*([^\r\n。]+)/);
+      const deltaLabel = String(unwrappedOut?.artifact?.delta || '待精修重交').trim();
+      const round = roundM ? Number(roundM[1]) : null;
+      const decision = decisionM ? decisionM[1] : null;
+      const grade = gradeM ? gradeM[1] : null;
+      const score = scoreM ? Number(scoreM[1]) : null;
+      const stage1Score = s1M ? Number(s1M[1]) : null;
+      const stage2Score = s2M ? Number(s2M[1]) : null;
+      const feedbackSummary = summaryM ? summaryM[1].trim() : '';
+      const remainingQuota = quotaM ? quotaM[1].trim() : '';
+
+      const roundTxt = round ? `第 ${round} 轮` : '';
+      const badgeParts = [
+        `🔁 ${roundTxt ? `${roundTxt}验收退回` : '验收退回'}`,
+        decision || deltaLabel,
+        score != null ? `${score}分${grade ? `·${grade}` : ''}` : (grade ? `${grade}档` : ''),
+      ].filter(Boolean);
+
+      return {
+        semanticKind: 'deliver_deferred',
+        statusOverride: 'deferred',
+        summary: `尝试交付 ${firstTitle || '成品'}${roundTxt ? `（${roundTxt}验收退回）` : '（验收退回）'}`,
+        badge: { text: badgeParts.join(' · '), tone: 'amber' },
+        deliverables,
+        structuredView: {
+          kind: 'deliver_deferred',
+          round,
+          decision,
+          grade,
+          score,
+          stage1Score,
+          stage2Score,
+          delta: deltaLabel,
+          summary: feedbackSummary,
+          remainingQuota,
+          items: deliverables,
+        },
+        pathHint: deliverables[0]?.path || args?.path || null,
+      };
+    }
+
+    // 1b. deliver (schemaVersion 2 multi-item delivery receipt + legacy single-path)
     if (name === 'deliver' || name === 'deliver_example' || unwrappedOut?.artifact?.kind === 'delivery_receipt') {
       const deliverables = extractDeliveryArtifacts(unwrappedOut, args, extraPrefixes);
       const groupTitle = args?.groupTitle ? `「${args.groupTitle}」` : '';

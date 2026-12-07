@@ -360,3 +360,177 @@ export function extractVerifierVerdict(steps, finalAnswerText) {
   }
   return null;
 }
+
+/**
+ * Normalize an inline Langfuse `EVALUATOR` observation (e.g. an in-turn quality gate
+ * emitting JSON `{ pass, decision, tier, score, stage1_score, stage2_score, feedback,
+ * issues, rewrite_hints, diag }` into the unified Verdict schema used by Viewer & Exporter.
+ */
+export function normalizeEvaluatorObservation(evalObs) {
+  if (!evalObs || typeof evalObs !== 'object') return null;
+  const rawOut = safeJsonParse(evalObs.output);
+  const out = rawOut && typeof rawOut === 'object' && !Array.isArray(rawOut) ? rawOut : null;
+  const rawIn = safeJsonParse(evalObs.input);
+  const inp = rawIn && typeof rawIn === 'object' && !Array.isArray(rawIn) ? rawIn : {};
+  const meta =
+    evalObs.metadata && typeof evalObs.metadata === 'object' && !Array.isArray(evalObs.metadata)
+      ? evalObs.metadata
+      : (safeJsonParse(evalObs.metadata) || {});
+
+  if (!out && !evalObs.output && evalObs.type !== 'EVALUATOR') return null;
+  const v = out || {};
+  const diag = v.diag && typeof v.diag === 'object' && !Array.isArray(v.diag) ? v.diag : {};
+
+  const roundRaw = meta.verify_round ?? inp.verify_round ?? v.verify_round ?? null;
+  const verifyRound = Number.isFinite(Number(roundRaw)) && Number(roundRaw) > 0 ? Number(roundRaw) : null;
+
+  const decision =
+    v.decision ||
+    v.action ||
+    v.verdict ||
+    (v.pass === true ? 'PASS' : v.pass === false ? 'REJECT' : null);
+  const isPass = typeof v.pass === 'boolean' ? v.pass : /PASS|ACCEPT|OK/i.test(String(decision || ''));
+  const grade = v.tier || v.grade || null;
+  const stage1Score = v.stage1_score != null && Number.isFinite(Number(v.stage1_score)) ? Number(v.stage1_score) : null;
+  const stage2Score = v.stage2_score != null && Number.isFinite(Number(v.stage2_score)) ? Number(v.stage2_score) : null;
+  const score =
+    v.score != null && Number.isFinite(Number(v.score))
+      ? Number(v.score)
+      : (stage2Score ?? stage1Score ?? null);
+
+  const rawIssues = Array.isArray(v.issues) ? v.issues : (Array.isArray(v.defects) ? v.defects : []);
+  const scoredItems = rawIssues
+    .filter((it) => it && typeof it === 'object')
+    .map((it) => {
+      const d = String(it.dim || it.d || '?');
+      const role = it.role === 'imp' ? 'imp' : 'req';
+      const scNum = it.score != null ? Number(it.score) : (it.sc != null ? Number(it.sc) : NaN);
+      return {
+        d,
+        name: VERIFIER_DIM_NAMES[d] || d,
+        role,
+        weight: role === 'imp' ? 1 : 2,
+        strict2: false,
+        sc: Number.isFinite(scNum) ? scNum : null,
+        fact: String(it.fact || it.reason || ''),
+        loc: String(it.location || it.loc || ''),
+        fix: String(it.fix || it.suggestion || ''),
+      };
+    });
+
+  let stage1 = null;
+  if (stage1Score != null || scoredItems.length > 0) {
+    const s1Passed =
+      scoredItems.length === 0
+        ? (stage1Score != null ? stage1Score >= 85 : isPass)
+        : false;
+    stage1 = {
+      imageId: inp.turn_num != null ? `turn#${inp.turn_num}` : (evalObs.name || 'candidate'),
+      score: stage1Score,
+      tier: stage2Score == null ? grade : null,
+      passed: s1Passed,
+      guardrailPass: scoredItems.length === 0,
+      severeCollapse: false,
+      autoClasses: [],
+      styleMode: '',
+      lightingIntent: '',
+      anchorSceneHint: diag.anchor_slot || '',
+      pluginsActivated: [],
+      resolvedDims: {
+        req: [],
+        imp: [],
+        strict2: [],
+        pluginReq: [],
+      },
+      unloadedDims: [],
+      failReasons: [],
+      failedDims: scoredItems.map((it) => it.d),
+      rewriteHints: Array.isArray(v.rewrite_hints) ? v.rewrite_hints : [],
+      scoredItems,
+      isIssuesOnly: scoredItems.length > 0,
+      isSummaryOnly: scoredItems.length === 0,
+    };
+  }
+
+  const s2Subscores = diag.s2_subscores && typeof diag.s2_subscores === 'object' ? diag.s2_subscores : null;
+  let stage2 = null;
+  if (stage2Score != null || s2Subscores) {
+    stage2 = {
+      triggered: true,
+      skipReason: '',
+      anchorSlot: diag.anchor_slot || '',
+      imageId: inp.turn_num != null ? `turn#${inp.turn_num}` : (evalObs.name || 'candidate'),
+      score: stage2Score,
+      tier: grade,
+      decision,
+      subscores: s2Subscores,
+      vsPro95: '',
+      hardDefect: '',
+      critique: '',
+      rewriteHints: Array.isArray(v.rewrite_hints) ? v.rewrite_hints : [],
+    };
+  } else if (diag.stage2_ms === 0 || (stage1Score != null && stage2Score === null)) {
+    stage2 = {
+      triggered: false,
+      skipReason: isPass ? 'Stage 1 已达标或当前任务无需 Stage 2 写实审美专审' : 'Stage 1 未通过，跳过 Stage 2',
+      anchorSlot: '',
+      imageId: '',
+      score: null,
+      tier: null,
+      decision: null,
+      subscores: null,
+      vsPro95: '',
+      hardDefect: '',
+      critique: '',
+      rewriteHints: [],
+    };
+  }
+
+  const elapsedMs = Number(meta.elapsed_ms ?? diag.total_ms ?? (Number(evalObs.latency || 0) * 1000)) || 0;
+  const telemetry = {
+    stage1_model: diag.stage1_model || meta.s1_fast_chain || '',
+    stage2_model: diag.stage2_model || (stage2?.triggered ? meta.s2_chain : '') || '',
+    l0_ms: diag.l0_ms ?? null,
+    stage1_ms: diag.stage1_ms ?? null,
+    stage2_ms: diag.stage2_ms ?? null,
+    total_ms: diag.total_ms ?? (elapsedMs > 0 ? Math.round(elapsedMs) : null),
+    elapsed_ms: elapsedMs > 0 ? Math.round(elapsedMs) : null,
+    escalated_to_flagship: Boolean(diag.escalated_to_flagship),
+    anchor_slot: diag.anchor_slot || '',
+    missing_req_dims: Array.isArray(diag.missing_req_dims) ? diag.missing_req_dims : [],
+    missing_imp_dims: Array.isArray(diag.missing_imp_dims) ? diag.missing_imp_dims : [],
+    exit_code: meta.exit_code ?? null,
+  };
+
+  const latSec = Number(evalObs.latency || 0) || (elapsedMs > 0 ? elapsedMs / 1000 : 0);
+  const srcName = v.source ? `${evalObs.name || 'evaluator'} · ${v.source}` : (evalObs.name || 'evaluator');
+
+  return {
+    source: srcName,
+    isInlineEvaluator: true,
+    obsId: evalObs.id || '',
+    obsName: evalObs.name || 'evaluator',
+    startTime: evalObs.startTime || null,
+    endTime: evalObs.endTime || null,
+    latency: latSec,
+    verifyRound,
+    pass: isPass,
+    decision,
+    grade,
+    score,
+    stage1Score,
+    stage2Score,
+    summary: v.feedback || v.summary || v.reason || (typeof evalObs.output === 'string' && !out ? evalObs.output.slice(0, 300) : null),
+    issues: rawIssues,
+    rewriteHints: Array.isArray(v.rewrite_hints) ? v.rewrite_hints : [],
+    degraded: Boolean(v.degraded),
+    errorCode: v.error_code || null,
+    stage1,
+    stage2,
+    l0: diag.l0_ms != null ? { elapsed_ms: diag.l0_ms } : null,
+    telemetry,
+    responseTruncated: false,
+    raw: out || evalObs.output || null,
+    responseRaw: null,
+  };
+}

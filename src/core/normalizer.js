@@ -361,22 +361,26 @@ export function shortenWorkspacePath(p, extraPrefixes = []) {
   if (!p || typeof p !== 'string') return '';
   let out = p.replace(/\\/g, '/');
 
-  if (Array.isArray(extraPrefixes)) {
+  const applyExtra = (str) => {
+    if (!Array.isArray(extraPrefixes) || extraPrefixes.length === 0) return str;
     for (const pref of extraPrefixes) {
       const re = wildcardPrefixToRegex(pref);
-      if (re && re.test(out)) {
-        out = out.replace(re, '');
-        break;
+      if (re && re.test(str)) {
+        return str.replace(re, '');
       }
     }
-  }
+    return str;
+  };
 
-  return out
+  out = applyExtra(out);
+  out = out
     .replace(/^\/home\/user\/workspace\//, '')
     .replace(/^\/home\/user\/skills\/skills\//, 'skills/')
     .replace(/^\/home\/user\/skills\//, 'skills/')
     .replace(/^[A-Za-z]:\/Users\/[^/]+\/AppData\/Roaming\/[^/]+\/[^/]+\/agent-runtime\/skills\//i, 'skills/')
-    .replace(/^[A-Za-z]:\/Users\/[^/]+\/Documents\/[^/]+\/agent-workspace\/[0-9a-f-]{8,}\//i, '');
+    .replace(/^[A-Za-z]:\/Users\/[^/]+\/Documents\/[^/]+\/agent-workspace\/[0-9a-f-]{8,}\//i, '')
+    .replace(/^\.[a-z0-9_-]+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i, '');
+  return applyExtra(out);
 }
 
 export function extractMediaTokens(value) {
@@ -429,6 +433,9 @@ export function classifyArtifactImage(img, art = null, toolName = '') {
   }
   if (tName === 'read_image' || tName === 'get_file_content' || cat === 'read_image') {
     return { tag: '视觉看图', tagKind: 'input' };
+  }
+  if (tName === 'read_file') {
+    return { tag: '视觉看图', tagKind: 'view' };
   }
   if (cat === 'gen' || tName === 'generate_image' || tName === 'generate_image_draw') {
     return { tag: '生图结果', tagKind: 'gen' };

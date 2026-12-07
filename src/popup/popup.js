@@ -391,11 +391,16 @@ async function renderRecentTraces(targetEl, projectId = null, baseUrl = undefine
     let html = `<div class="section-title">最近 Trace · ${escapeHtml(res.project?.label || res.project?.name || '')}</div><div class="turn-group">`;
     for (const tr of res.traces) {
       const time = tr.startTime ? new Date(tr.startTime).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+      const evalCnt = Array.isArray(tr.inlineVerdicts) ? tr.inlineVerdicts.length : 0;
+      const evalPill = evalCnt > 0
+        ? `<span class="pill purple" title="含 ${evalCnt} 轮质量验收">⚖️ ${evalCnt}轮</span>`
+        : '';
       html += `<div class="trace-row">
         <div class="trace-info">
           <div class="trace-label">
             <span>${escapeHtml(tr.turnId ? `#${tr.turnNum ?? '?'} ` : '')}${escapeHtml(tr.sessionId ? tr.sessionId.slice(0, 8) : tr.traceId.slice(0, 10))}</span>
             <span class="pill gray">${formatDuration(tr.latency)}</span>
+            ${evalPill}
             <span style="color:#94a3b8;font-weight:400;font-size:11px">${time}</span>
           </div>
           <div class="trace-preview">trace: ${escapeHtml(tr.traceId)}</div>

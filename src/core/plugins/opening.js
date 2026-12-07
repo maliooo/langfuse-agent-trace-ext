@@ -279,6 +279,47 @@ export function parseOpeningMessage(rawInput, { extraPrefixes = [] } = {}) {
     return '';
   });
 
+  // <turn_workspace ...>...</turn_workspace> (per-turn workspace / mode / quota metadata)
+  let turnWorkspaceMode = null;
+  working = working.replace(/<turn_workspace([^>]*)>([\s\S]*?)<\/turn_workspace>/gi, (_all, _attrs, body) => {
+    const content = String(body || '').trim();
+    if (content) {
+      const modeM = content.match(/本轮执行模式[：:]\s*([a-zA-Z0-9_-]+)/);
+      if (modeM) turnWorkspaceMode = modeM[1];
+      const quotaM = content.match(/生图配额上限[：:]\s*(\d+\s*次?)/);
+      const titleSuffix = [modeM ? modeM[1].toUpperCase() : '', quotaM ? `配额 ${quotaM[1]}` : '']
+        .filter(Boolean)
+        .join(' · ');
+      contextBlocks.push({
+        kind: 'turn_workspace',
+        title: `📁 轮次工作区配置${titleSuffix ? ` · ${titleSuffix}` : ''}`,
+        content,
+      });
+    }
+    return '';
+  });
+  if (turnWorkspaceMode) {
+    if (!scene) {
+      scene = { tool: null, drawMode: turnWorkspaceMode, entry: null, params: { drawMode: turnWorkspaceMode }, raw: '', body: '' };
+    } else if (!scene.drawMode) {
+      scene.drawMode = turnWorkspaceMode;
+    }
+  }
+
+  // <previous_deliverables ...>...</previous_deliverables> (prior-turn deliverable references)
+  working = working.replace(/<previous_deliverables([^>]*)>([\s\S]*?)<\/previous_deliverables>/gi, (_all, _attrs, body) => {
+    const content = String(body || '').trim();
+    if (content) {
+      const itemCount = content.split(/\r?\n/).filter((l) => /^\s*[-*•]/.test(l)).length;
+      contextBlocks.push({
+        kind: 'previous_deliverables',
+        title: `📦 历史轮次成品${itemCount > 0 ? ` (${itemCount} 项)` : ''}`,
+        content,
+      });
+    }
+    return '';
+  });
+
   // <canvas_materials ...>...</canvas_materials>
   working = working.replace(/<canvas_materials([^>]*)>([\s\S]*?)<\/canvas_materials>/gi, (_all, _attrs, body) => {
     contextBlocks.push({
@@ -385,7 +426,7 @@ export function parseOpeningMessage(rawInput, { extraPrefixes = [] } = {}) {
   }
 
   // Design Image Agent: "用户需求：...\n本轮输入图片..."
-  let displayText = working.trim();
+  let displayText = working.replace(/\n{3,}/g, '\n\n').trim();
   let systemNotes = '';
   const reqMatch = displayText.match(/^用户需求[：:]\s*([\s\S]*?)(?=\n当前为第\s*\d+\s*轮追问修改|\n本轮输入图片|\n【本轮执行模式|$)/);
   if (reqMatch) {

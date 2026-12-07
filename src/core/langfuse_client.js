@@ -112,9 +112,78 @@ export async function testProjectConnection({ baseUrl, publicKey, secretKey, fet
 }
 
 /**
+ * Rank competing root observations sharing the same `traceId` in Langfuse v4.
+ * Modern agent traces may emit sibling `EVALUATOR` spans (e.g. inline quality gates)
+ * alongside the primary `CHAIN` / `AGENT` / `SPAN` root under the same `traceId`.
+ * Always prefer the primary execution root over auxiliary `EVALUATOR` / `EVENT` spans.
+ */
+function getRootObservationRank(row) {
+  const type = String(row?.type || '').toUpperCase();
+  const isEvalOrEvent = type === 'EVALUATOR' || type === 'EVENT';
+  const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : null;
+  const isLangChainRoot = Boolean(meta?.is_langchain_root);
+  const hasInput = row?.input !== null && row?.input !== undefined && row?.input !== '';
+  let tier = 0;
+  if (!isEvalOrEvent) {
+    tier = 20;
+    if (isLangChainRoot) tier += 5;
+    if (type === 'CHAIN' || type === 'AGENT' || type === 'SPAN') tier += 3;
+    if (hasInput) tier += 1;
+  } else if (type === 'EVALUATOR') {
+    tier = 5;
+  } else {
+    tier = 1;
+  }
+  return {
+    tier,
+    isEvalOrEvent,
+    startTime: String(row?.startTime || ''),
+    latency: Number(row?.latency || 0) || 0,
+  };
+}
+
+export function selectPrimaryRootObservation(existing, candidate) {
+  if (!existing) return candidate;
+  if (!candidate) return existing;
+  const a = getRootObservationRank(existing);
+  const b = getRootObservationRank(candidate);
+  if (b.tier !== a.tier) return b.tier > a.tier ? candidate : existing;
+  if (a.isEvalOrEvent) {
+    // When only EVALUATOR roots exist, keep the chronologically latest round
+    if (b.startTime !== a.startTime) return b.startTime > a.startTime ? candidate : existing;
+    return b.latency > a.latency ? candidate : existing;
+  }
+  // For primary execution roots, prefer the earliest-starting (outermost) span, then longer latency
+  if (a.startTime && b.startTime && b.startTime !== a.startTime) {
+    return b.startTime < a.startTime ? candidate : existing;
+  }
+  return b.latency > a.latency ? candidate : existing;
+}
+
+function attachSiblingEvaluatorsToRoots(bestByTraceId, evaluatorsByTraceId) {
+  const roots = [];
+  for (const [traceId, primary] of bestByTraceId.entries()) {
+    const evals = evaluatorsByTraceId.get(traceId);
+    if (evals && evals.length > 0 && String(primary?.type || '').toUpperCase() !== 'EVALUATOR') {
+      const sortedEvals = [...evals].sort((x, y) => {
+        const rx = Number(x?.metadata?.verify_round ?? 0) || 0;
+        const ry = Number(y?.metadata?.verify_round ?? 0) || 0;
+        if (rx !== ry && rx > 0 && ry > 0) return rx - ry;
+        return String(x?.startTime || '').localeCompare(String(y?.startTime || ''));
+      });
+      roots.push({ ...primary, _siblingEvaluators: sortedEvals });
+    } else {
+      roots.push(primary);
+    }
+  }
+  return roots;
+}
+
+/**
  * Fetch all root trace observations belonging to a Langfuse session (chatId).
  * In Langfuse v4 events_only mode, sessionId lives on the root observation of each trace,
- * so ?sessionId=<chatId> directly returns 1 row per trace in the session.
+ * so ?sessionId=<chatId> returns root spans (including any sibling EVALUATOR spans sharing a traceId).
+ * Deduplicates by traceId while always preferring primary execution roots over sibling EVALUATOR spans.
  */
 export async function fetchSessionRootTraces({
   baseUrl,
@@ -133,8 +202,9 @@ export async function fetchSessionRootTraces({
     { column: 'isRootObservation', operator: '=', value: true, type: 'boolean' },
   ]);
 
-  const seenTraceIds = new Set();
-  const roots = [];
+  const bestByTraceId = new Map();
+  const evaluatorsByTraceId = new Map();
+  const seenEvalIds = new Set();
   let cursor = null;
 
   for (let page = 0; page < maxPages; page++) {
@@ -159,15 +229,25 @@ export async function fetchSessionRootTraces({
     }
     const rows = res.data;
     for (const row of rows) {
-      if (!row?.traceId || seenTraceIds.has(row.traceId)) continue;
-      seenTraceIds.add(row.traceId);
-      roots.push(row);
+      if (!row?.traceId) continue;
+      if (String(row.type || '').toUpperCase() === 'EVALUATOR') {
+        const eid = row.id || `${row.traceId}:${row.startTime || ''}`;
+        if (!seenEvalIds.has(eid)) {
+          seenEvalIds.add(eid);
+          if (!evaluatorsByTraceId.has(row.traceId)) evaluatorsByTraceId.set(row.traceId, []);
+          evaluatorsByTraceId.get(row.traceId).push(row);
+        }
+      }
+      const prev = bestByTraceId.get(row.traceId) || null;
+      const chosen = selectPrimaryRootObservation(prev, row);
+      bestByTraceId.set(row.traceId, chosen);
     }
 
     cursor = res?.meta?.cursor || null;
     if (!cursor || rows.length === 0) break;
   }
 
+  const roots = attachSiblingEvaluatorsToRoots(bestByTraceId, evaluatorsByTraceId);
   roots.sort((a, b) => String(a.startTime || '').localeCompare(String(b.startTime || '')));
   return {
     roots,
@@ -270,6 +350,8 @@ export async function fetchObservationById({ baseUrl, publicKey, secretKey, obse
 
 /**
  * Fetch recent root traces in a project (useful for popup / quick browsing).
+ * Deduplicates sibling EVALUATOR root observations sharing a traceId so each trace appears once,
+ * preferring primary execution roots over auxiliary evaluator spans.
  */
 export async function fetchRecentRootTraces({
   baseUrl,
@@ -278,25 +360,63 @@ export async function fetchRecentRootTraces({
   limit = 20,
   fetchImpl,
 }) {
+  const targetLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+  const fetchPageLimit = Math.min(100, Math.max(targetLimit * 3, targetLimit + 20));
   const filter = JSON.stringify([
     { column: 'isRootObservation', operator: '=', value: true, type: 'boolean' },
   ]);
-  const params = new URLSearchParams({
-    filter,
-    limit: String(limit),
-    fields: 'core,basic,time,metadata,metrics',
-  });
-  const res = await langfuseFetchJson({
-    baseUrl,
-    publicKey,
-    secretKey,
-    path: `/api/public/v2/observations?${params.toString()}`,
-    fetchImpl,
-  });
-  if (!Array.isArray(res?.data)) {
-    throw new LangfuseApiError('Langfuse 最近 Trace 返回格式异常（缺少 data 数组）');
+
+  const bestByTraceId = new Map();
+  const evaluatorsByTraceId = new Map();
+  const seenEvalIds = new Set();
+  let cursor = null;
+
+  for (let page = 0; page < 3; page++) {
+    const params = new URLSearchParams({
+      filter,
+      limit: String(fetchPageLimit),
+      fields: 'core,basic,time,metadata,metrics',
+    });
+    if (cursor) params.set('cursor', cursor);
+    const res = await langfuseFetchJson({
+      baseUrl,
+      publicKey,
+      secretKey,
+      path: `/api/public/v2/observations?${params.toString()}`,
+      fetchImpl,
+    });
+    if (!Array.isArray(res?.data)) {
+      throw new LangfuseApiError('Langfuse 最近 Trace 返回格式异常（缺少 data 数组）');
+    }
+    const rows = res.data;
+    for (const row of rows) {
+      if (!row?.traceId) continue;
+      if (String(row.type || '').toUpperCase() === 'EVALUATOR') {
+        const eid = row.id || `${row.traceId}:${row.startTime || ''}`;
+        if (!seenEvalIds.has(eid)) {
+          seenEvalIds.add(eid);
+          if (!evaluatorsByTraceId.has(row.traceId)) evaluatorsByTraceId.set(row.traceId, []);
+          evaluatorsByTraceId.get(row.traceId).push(row);
+        }
+      }
+      const prev = bestByTraceId.get(row.traceId) || null;
+      bestByTraceId.set(row.traceId, selectPrimaryRootObservation(prev, row));
+    }
+
+    cursor = res?.meta?.cursor || null;
+    if (!cursor || rows.length === 0) break;
+    // Stop early once we have enough unique traces AND none of the top-N are unresolved bare evaluators
+    const allSorted = Array.from(bestByTraceId.values()).sort((a, b) =>
+      String(b.startTime || '').localeCompare(String(a.startTime || '')),
+    );
+    const topSlice = allSorted.slice(0, targetLimit);
+    const hasUnpairedEvalInTop = topSlice.some((r) => String(r?.type || '').toUpperCase() === 'EVALUATOR');
+    if (bestByTraceId.size >= targetLimit && !hasUnpairedEvalInTop) break;
   }
-  return res.data;
+
+  const roots = attachSiblingEvaluatorsToRoots(bestByTraceId, evaluatorsByTraceId);
+  roots.sort((a, b) => String(b.startTime || '').localeCompare(String(a.startTime || '')));
+  return roots.slice(0, targetLimit);
 }
 
 /**

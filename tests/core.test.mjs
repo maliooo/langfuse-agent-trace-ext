@@ -8,6 +8,7 @@ import {
   resolveMediaBatch,
   probeTraceExists,
   fetchSessionRootTraces,
+  fetchRecentRootTraces,
 } from '../src/core/langfuse_client.js';
 import {
   normalizeMediaMetaConfig,
@@ -36,7 +37,9 @@ import {
   splitGenerationInput,
   parseGenerationOutput,
   parseTraceToConversation,
+  summarizeRootTrace,
   groupSessionTracesByTurn,
+  normalizeEvaluatorObservation,
   extractProviderFromMetadata,
   pickDefaultComparePair,
   formatDuration,
@@ -5074,4 +5077,533 @@ test('v1.9.5 Round 12 fixes: ambiguous dual-bucket total, single-msg duplicate c
   assert.equal(upd404NoRel.commitChanged, true);
   assert.equal(upd404NoRel.hasUpdate, false, 'commit with 404 manifest and no newer Release must NOT be advertised as installable update');
   assert.equal(upd404NoRel.downloadZipUrl, null);
+});
+
+test('v1.9.6 inline EVALUATOR, deferred deliver, root deduplication, turn_workspace/previous_deliverables XML & multi-JSON execute scripts', async () => {
+  // 1. fetchSessionRootTraces & fetchRecentRootTraces prefer primary CHAIN root over sibling EVALUATOR root sharing traceId
+  const sessionRows = [
+    // Reverse-chronological order from Langfuse v4: EVALUATOR arrives BEFORE CHAIN:LangGraph!
+    {
+      id: 'ev-r2',
+      traceId: 'trace-inline-1',
+      sessionId: 'sess-inline-1',
+      type: 'EVALUATOR',
+      name: 'quality_verifier',
+      isRootObservation: true,
+      startTime: '2026-12-07T06:20:00Z',
+      endTime: '2026-12-07T06:20:50Z',
+      latency: 50,
+      metadata: { verify_round: 2, turnId: 'sess-inline-1#1' },
+      input: JSON.stringify({ chat_id: 'sess-inline-1', turn_num: 1, verify_round: 2 }),
+      output: JSON.stringify({ pass: true, decision: 'PASS', tier: 'A', score: 78, stage1_score: 100, stage2_score: 78, feedback: '光影自然达标' }),
+    },
+    {
+      id: 'ev-r1',
+      traceId: 'trace-inline-1',
+      sessionId: 'sess-inline-1',
+      type: 'EVALUATOR',
+      name: 'quality_verifier',
+      isRootObservation: true,
+      startTime: '2026-12-07T06:17:00Z',
+      endTime: '2026-12-07T06:17:45Z',
+      latency: 45,
+      metadata: { verify_round: 1, turnId: 'sess-inline-1#1' },
+      input: JSON.stringify({ chat_id: 'sess-inline-1', turn_num: 1, verify_round: 1 }),
+      output: JSON.stringify({ pass: false, decision: 'RETRY_AESTHETIC', tier: 'B', score: 61, stage1_score: 100, stage2_score: 61, feedback: '偏平' }),
+    },
+    {
+      id: 'lg-root-1',
+      traceId: 'trace-inline-1',
+      sessionId: 'sess-inline-1',
+      type: 'CHAIN',
+      name: 'LangGraph',
+      isRootObservation: true,
+      startTime: '2026-12-07T06:14:00Z',
+      endTime: '2026-12-07T06:21:00Z',
+      latency: 420,
+      metadata: { is_langchain_root: true, turnId: 'sess-inline-1#1' },
+      input: {
+        messages: [
+          {
+            role: 'user',
+            content:
+              '做成写实黄昏效果图\n\n<scene>\nentry: image\ndrawMode: pro\n</scene>\n\n<turn_workspace>\n当前轮次：第 1 轮\n本轮执行模式：pro\n本轮生图配额上限：10 次\n</turn_workspace>',
+          },
+        ],
+      },
+    },
+    {
+      id: 'ev-only',
+      traceId: 'trace-eval-only',
+      sessionId: 'sess-inline-1',
+      type: 'EVALUATOR',
+      name: 'quality_verifier',
+      isRootObservation: true,
+      startTime: '2026-12-07T06:25:00Z',
+      endTime: '2026-12-07T06:25:30Z',
+      latency: 30,
+      metadata: { verify_round: 1, turnId: 'sess-inline-1#2' },
+      output: JSON.stringify({ pass: true, decision: 'PASS', tier: 'S', score: 100, feedback: '通过' }),
+    },
+  ];
+
+  const sessRes = await fetchSessionRootTraces({
+    baseUrl: 'http://langfuse.example.com',
+    publicKey: 'pk-test',
+    secretKey: 'sk-test',
+    sessionId: 'sess-inline-1',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: sessionRows, meta: { cursor: null } }),
+    }),
+  });
+  assert.equal(sessRes.roots.length, 2, 'must deduplicate sibling EVALUATOR roots into 1 entry per traceId');
+  const primaryRoot = sessRes.roots.find((r) => r.traceId === 'trace-inline-1');
+  assert.equal(primaryRoot.id, 'lg-root-1', 'CHAIN:LangGraph must outrank sibling EVALUATOR spans');
+  assert.equal(primaryRoot._siblingEvaluators.length, 2, 'sibling evaluators preserved in chronological order');
+  assert.equal(primaryRoot._siblingEvaluators[0].metadata.verify_round, 1);
+  assert.equal(primaryRoot._siblingEvaluators[1].metadata.verify_round, 2);
+
+  const turns = groupSessionTracesByTurn(sessRes.roots);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].traces[0].name, 'LangGraph');
+  assert.equal(turns[0].traces[0].roleLabel, '主控 Agent (PRO)');
+  assert.equal(turns[0].traces[0].preview, '做成写实黄昏效果图', '<turn_workspace> must not leak into preview');
+  assert.equal(turns[0].traces[0].inlineVerdicts.length, 2);
+  assert.equal(turns[0].traces[0].inlineVerdicts[1].decision, 'PASS');
+  // Standalone EVALUATOR root summarizes cleanly instead of raw JSON
+  assert.equal(turns[1].traces[0].role, 'verifier');
+  assert.ok(turns[1].traces[0].preview.includes('PASS'));
+  assert.ok(turns[1].traces[0].preview.includes('100分'));
+
+  const recentRoots = await fetchRecentRootTraces({
+    baseUrl: 'http://langfuse.example.com',
+    publicKey: 'pk-test',
+    secretKey: 'sk-test',
+    limit: 2,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: sessionRows, meta: { cursor: null } }),
+    }),
+  });
+  assert.equal(recentRoots.length, 2);
+  assert.equal(recentRoots.find((r) => r.traceId === 'trace-inline-1').id, 'lg-root-1');
+
+  // 2. Opening parser folds <turn_workspace> & <previous_deliverables> and infers drawMode fallback
+  const opened = parseOpeningMessage(
+    '在左边加一只小猫\n\n<turn_workspace>\n当前轮次：第 5 轮\n本轮执行模式：flash\n本轮生图配额上限：1 次\n</turn_workspace>\n\n<previous_deliverables>\n- 第 4 轮成品（a.png）：`/home/user/workspace/outputs/a.png`\n- 第 3 轮成品（b.png）：`/home/user/workspace/outputs/b.png`\n</previous_deliverables>',
+  );
+  assert.equal(opened.displayText, '在左边加一只小猫');
+  assert.equal(opened.scene?.drawMode, 'flash');
+  assert.equal(opened.roleLabel, '主控 Agent (FLASH)');
+  assert.ok(opened.contextBlocks.some((b) => b.kind === 'turn_workspace' && b.title.includes('FLASH')));
+  assert.ok(opened.contextBlocks.some((b) => b.kind === 'previous_deliverables' && b.title.includes('2 项')));
+
+  // 3. shortenWorkspacePath strips generic dot-hidden session UUID directories & relative extraPrefixes
+  assert.equal(
+    shortenWorkspacePath('/home/user/workspace/.agent-work/40bc1820-3c68-4389-808e-281f973cb2cb/work/t1/out.png'),
+    'work/t1/out.png',
+  );
+  assert.equal(
+    shortenWorkspacePath('.agent-work/40bc1820-3c68-4389-808e-281f973cb2cb/work/t1/look.jpg'),
+    'work/t1/look.jpg',
+  );
+  assert.equal(
+    shortenWorkspacePath('/home/user/workspace/custom_ns/proj1/work/a.png', ['custom_ns/*/']),
+    'work/a.png',
+  );
+
+  // 4. Full inline EVALUATOR + intercepted deliver_deferred + multi-JSON execute + read_file media tagging + latency accounting
+  const fullObs = [
+    // Deliberately put EVALUATOR first with isRootObservation=true to verify buildTree still picks CHAIN:LangGraph!
+    {
+      id: 'ev-1',
+      parentObservationId: 'missing-middleware-span-1',
+      traceId: 'tr-inline-full',
+      type: 'EVALUATOR',
+      name: 'quality_verifier',
+      isRootObservation: true,
+      startTime: '2026-12-07T06:01:01.000Z',
+      endTime: '2026-12-07T06:01:30.000Z',
+      latency: 29,
+      metadata: { verify_round: 1, elapsed_ms: 29000, s1_fast_chain: 'prov/model-a', s2_chain: 'prov/model-a' },
+      input: JSON.stringify({ turn_num: 1, verify_round: 1 }),
+      output: JSON.stringify({
+        pass: false,
+        decision: 'RETRY_DEFECT',
+        tier: 'C',
+        score: 75,
+        stage1_score: 75,
+        stage2_score: null,
+        feedback: 'Stage 1 核验发现修补区色差明显',
+        issues: [
+          { dim: 'A4', score: 1, role: 'req', location: '底部地面', fact: '色差明显', fix: '统一色调' },
+          { dim: 'E1', score: 0, role: 'imp', location: '修补边缘', fact: '矩形硬切边', fix: '羽化融合' },
+        ],
+        rewrite_hints: ['[A4] 底部地面: 统一色调'],
+        source: 'verdict.json',
+        diag: { l0_ms: 500, stage1_ms: 24000, stage2_ms: 0, total_ms: 25000, stage1_model: 'prov/model-a', stage2_model: null },
+      }),
+    },
+    {
+      id: 'root-lg',
+      traceId: 'tr-inline-full',
+      type: 'CHAIN',
+      name: 'LangGraph',
+      isRootObservation: true,
+      startTime: '2026-12-07T06:00:00.000Z',
+      endTime: '2026-12-07T06:03:20.000Z',
+      latency: 200,
+      metadata: { is_langchain_root: true, turnId: 'chat-inline#1' },
+      input: {
+        messages: [
+          {
+            role: 'user',
+            content:
+              '去掉底部水印\n\n<files>\n{"path":"/home/user/workspace/uploads/base.png","type":"image","name":"base.png"}\n</files>\n\n<turn_workspace>\n当前轮次：第 1 轮\n本轮执行模式：pro\n</turn_workspace>',
+          },
+        ],
+      },
+      output: { messages: [{ role: 'assistant', content: '已完成去水印并交付成品。' }] },
+    },
+    // Step 1: read_file(uploads/base.png) -> visual_loaded + upgraded to 输入原图
+    { id: 'm1', parentObservationId: 'root-lg', traceId: 'tr-inline-full', type: 'CHAIN', name: 'model', startTime: '2026-12-07T06:00:01.000Z', latency: 5 },
+    {
+      id: 'g1',
+      parentObservationId: 'm1',
+      traceId: 'tr-inline-full',
+      type: 'GENERATION',
+      name: 'LLM',
+      model: 'test-model',
+      startTime: '2026-12-07T06:00:01.100Z',
+      endTime: '2026-12-07T06:00:06.100Z',
+      latency: 5,
+      output: JSON.stringify({
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'c-rf1', name: 'read_file', args: { file_path: '/home/user/workspace/uploads/base.png' } }],
+      }),
+    },
+    {
+      id: 'tw1',
+      parentObservationId: 'root-lg',
+      traceId: 'tr-inline-full',
+      type: 'CHAIN',
+      name: 'tools',
+      startTime: '2026-12-07T06:00:06.200Z',
+      endTime: '2026-12-07T06:00:07.200Z',
+      latency: 1,
+      output: JSON.stringify({
+        messages: [
+          {
+            role: 'tool',
+            name: 'read_file',
+            tool_call_id: 'c-rf1',
+            content: [
+              { type: 'text', text: '[图片已缩放]' },
+              { type: 'image_url', image_url: { url: '@@@langfuseMedia:type=image/jpeg|id=mid-base|source=base64_data_uri@@@' } },
+            ],
+          },
+        ],
+      }),
+    },
+    {
+      id: 't-rf1',
+      parentObservationId: 'tw1',
+      traceId: 'tr-inline-full',
+      type: 'TOOL',
+      name: 'read_file',
+      startTime: '2026-12-07T06:00:06.300Z',
+      endTime: '2026-12-07T06:00:07.300Z',
+      latency: 1,
+      metadata: { tool_call_id: 'c-rf1' },
+      input: "{'file_path': '/home/user/workspace/uploads/base.png'}",
+      output: JSON.stringify({ content: "Error: File '/home/user/workspace/uploads/base.png': Binary file exceeds maximum preview size of 512000 bytes", tool_call_id: 'c-rf1' }),
+    },
+    // Step 2: chained execute (goal.py set && gen.py image) + chained (psr.py structure && imgkit.py look)
+    { id: 'm2', parentObservationId: 'root-lg', traceId: 'tr-inline-full', type: 'CHAIN', name: 'model', startTime: '2026-12-07T06:00:10.000Z', latency: 10 },
+    {
+      id: 'g2',
+      parentObservationId: 'm2',
+      traceId: 'tr-inline-full',
+      type: 'GENERATION',
+      name: 'LLM',
+      model: 'test-model',
+      startTime: '2026-12-07T06:00:10.100Z',
+      endTime: '2026-12-07T06:00:20.100Z',
+      latency: 10,
+      output: JSON.stringify({
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'c-ex1', name: 'execute', args: { description: '设目标并生图', command: 'python3 goal.py set && python3 gen.py image' } },
+          { id: 'c-ex2', name: 'execute', args: { description: '结构对齐与拼图', command: 'python3 psr.py structure && python3 imgkit.py look' } },
+        ],
+      }),
+    },
+    { id: 'tw2a', parentObservationId: 'root-lg', traceId: 'tr-inline-full', type: 'CHAIN', name: 'tools', startTime: '2026-12-07T06:00:20.200Z', endTime: '2026-12-07T06:00:50.200Z', latency: 30 },
+    {
+      id: 't-ex1',
+      parentObservationId: 'tw2a',
+      traceId: 'tr-inline-full',
+      type: 'TOOL',
+      name: 'execute',
+      startTime: '2026-12-07T06:00:20.200Z',
+      endTime: '2026-12-07T06:00:50.200Z',
+      latency: 30,
+      metadata: { tool_call_id: 'c-ex1' },
+      output: JSON.stringify({
+        content:
+          '{"ok": true, "saved": "goal.json", "deliverable": "无水印效果图", "do": ["无痕去水印"], "keep": ["原地面材质"]}\n' +
+          '{"ok": true, "status": "done", "task_id": 9001, "output": "work/t1/v1.png", "quota": {"used": 1, "limit": 10, "remaining": 9}}\n[Command succeeded with exit code 0]',
+        tool_call_id: 'c-ex1',
+      }),
+    },
+    { id: 'tw2b', parentObservationId: 'root-lg', traceId: 'tr-inline-full', type: 'CHAIN', name: 'tools', startTime: '2026-12-07T06:00:51.000Z', endTime: '2026-12-07T06:00:55.000Z', latency: 4 },
+    {
+      id: 't-ex2',
+      parentObservationId: 'tw2b',
+      traceId: 'tr-inline-full',
+      type: 'TOOL',
+      name: 'execute',
+      startTime: '2026-12-07T06:00:51.000Z',
+      endTime: '2026-12-07T06:00:55.000Z',
+      latency: 4,
+      metadata: { tool_call_id: 'c-ex2' },
+      output: JSON.stringify({
+        content:
+          '{"recall": 0.89, "precision": 0.85, "scale": 1.0, "dx": 0, "dy": 0, "aligned_recall": 0.89, "hints": []}\n' +
+          '{"out": "work/t1/look_compare.jpg", "size": [3000, 1200]}\n[Command succeeded with exit code 0]',
+        tool_call_id: 'c-ex2',
+      }),
+    },
+    // Step 3: first deliver -> intercepted by middleware (childless CHAIN:tools with deliver_deferred + ev-1!)
+    { id: 'm3', parentObservationId: 'root-lg', traceId: 'tr-inline-full', type: 'CHAIN', name: 'model', startTime: '2026-12-07T06:00:56.000Z', latency: 4 },
+    {
+      id: 'g3',
+      parentObservationId: 'm3',
+      traceId: 'tr-inline-full',
+      type: 'GENERATION',
+      name: 'LLM',
+      model: 'test-model',
+      startTime: '2026-12-07T06:00:56.100Z',
+      endTime: '2026-12-07T06:01:00.100Z',
+      latency: 4,
+      output: JSON.stringify({
+        role: 'assistant',
+        content: '提交首版成品',
+        tool_calls: [{ id: 'c-del1', name: 'deliver', args: { items: [{ path: 'work/t1/v1.png' }] } }],
+      }),
+    },
+    {
+      id: 'tw-deferred',
+      parentObservationId: 'root-lg',
+      traceId: 'tr-inline-full',
+      type: 'CHAIN',
+      name: 'tools',
+      startTime: '2026-12-07T06:01:00.500Z',
+      endTime: '2026-12-07T06:01:30.500Z',
+      latency: 30,
+      input: JSON.stringify([{ name: 'deliver', args: { items: [{ path: 'work/t1/v1.png' }] }, id: 'c-del1', type: 'tool_call' }]),
+      output: JSON.stringify({
+        messages: [
+          {
+            type: 'tool',
+            name: 'deliver',
+            tool_call_id: 'c-del1',
+            content:
+              '[校验器退回意见（第 1 轮验收未通过）]\n- 决策码：RETRY_DEFECT（档位：C，综合分：75，Stage1=75）\n- 总体意见：修补区色差明显\n- 当前本轮剩余生图配额：9/10 次。',
+            artifact: { kind: 'deliver_deferred', delta: '待精修重交' },
+            status: 'success',
+          },
+        ],
+      }),
+    },
+    // Step 4: second deliver -> passes Round 2 evaluator (ev-2) and calls inner TOOL:deliver
+    { id: 'm4', parentObservationId: 'root-lg', traceId: 'tr-inline-full', type: 'CHAIN', name: 'model', startTime: '2026-12-07T06:01:35.000Z', latency: 6 },
+    {
+      id: 'g4',
+      parentObservationId: 'm4',
+      traceId: 'tr-inline-full',
+      type: 'GENERATION',
+      name: 'LLM',
+      model: 'test-model',
+      startTime: '2026-12-07T06:01:35.100Z',
+      endTime: '2026-12-07T06:01:41.100Z',
+      latency: 6,
+      output: JSON.stringify({
+        role: 'assistant',
+        content: '重新交付定稿',
+        tool_calls: [{ id: 'c-del2', name: 'deliver', args: { items: [{ path: 'work/t1/v2.png' }] } }],
+      }),
+    },
+    {
+      id: 'tw-pass',
+      parentObservationId: 'root-lg',
+      traceId: 'tr-inline-full',
+      type: 'CHAIN',
+      name: 'tools',
+      startTime: '2026-12-07T06:01:41.500Z',
+      endTime: '2026-12-07T06:02:22.000Z',
+      latency: 40.5,
+    },
+    {
+      id: 'ev-2',
+      parentObservationId: 'missing-middleware-span-2',
+      traceId: 'tr-inline-full',
+      type: 'EVALUATOR',
+      name: 'quality_verifier',
+      isRootObservation: true,
+      startTime: '2026-12-07T06:01:41.700Z',
+      endTime: '2026-12-07T06:02:21.700Z',
+      latency: 40,
+      metadata: { verify_round: 2, elapsed_ms: 40000, s1_fast_chain: 'prov/model-a', s2_chain: 'prov/model-b' },
+      input: JSON.stringify({ turn_num: 1, verify_round: 2 }),
+      output: JSON.stringify({
+        pass: true,
+        decision: 'PASS',
+        tier: 'A',
+        score: 82,
+        stage1_score: 100,
+        stage2_score: 82,
+        feedback: '整体自然协调，达到交付标准',
+        issues: [],
+        rewrite_hints: ['可微调细节锐度'],
+        source: 'verdict.json',
+        diag: {
+          l0_ms: 400,
+          stage1_ms: 20000,
+          stage2_ms: 19000,
+          total_ms: 39400,
+          stage1_model: 'prov/model-a',
+          stage2_model: 'prov/model-b',
+          escalated_to_flagship: true,
+          anchor_slot: 'int_day',
+          s2_subscores: { lighting: 21, material: 20, environment: 20, harmony: 21 },
+        },
+      }),
+    },
+    {
+      id: 't-del2',
+      parentObservationId: 'tw-pass',
+      traceId: 'tr-inline-full',
+      type: 'TOOL',
+      name: 'deliver',
+      startTime: '2026-12-07T06:02:21.750Z',
+      endTime: '2026-12-07T06:02:22.050Z',
+      latency: 0.3,
+      metadata: { tool_call_id: 'c-del2' },
+      input: "{'items': [{'path': 'work/t1/v2.png'}]}",
+      output: JSON.stringify({
+        content: '已把 1 项成品交付给用户。',
+        tool_call_id: 'c-del2',
+        artifact: {
+          kind: 'delivery_receipt',
+          schemaVersion: 2,
+          artifacts: [
+            {
+              path: '/home/user/workspace/outputs/v1_final.png',
+              title: 'v1_final.png',
+              kind: 'png',
+              size: 123456,
+              url: 'https://cdn.example.com/outputs/v1_final.png',
+            },
+          ],
+        },
+      }),
+    },
+  ];
+
+  const conv = parseTraceToConversation(fullObs);
+  assert.equal(conv.rootObsId, 'root-lg', 'CHAIN:LangGraph must win over earlier EVALUATOR root');
+  assert.equal(conv.verdicts.length, 2);
+  assert.equal(conv.verdicts[0].verifyRound, 1);
+  assert.equal(conv.verdicts[0].decision, 'RETRY_DEFECT');
+  assert.equal(conv.verdicts[0].stage1.scoredItems.length, 2);
+  assert.equal(conv.verdicts[0].stage1.isIssuesOnly, true);
+  assert.equal(conv.verdicts[1].verifyRound, 2);
+  assert.equal(conv.verdicts[1].decision, 'PASS');
+  assert.equal(conv.verdicts[1].stage1.isSummaryOnly, true);
+  assert.equal(conv.verdicts[1].stage2.triggered, true);
+  assert.deepEqual(conv.verdicts[1].stage2.subscores, { lighting: 21, material: 20, environment: 20, harmony: 21 });
+  assert.equal(conv.verdict.verifyRound, 2, 'conv.verdict aliases latest verdict');
+
+  // Step 1 read_file opening image promoted to 输入原图
+  assert.equal(conv.allMedia[0].tagKind, 'input');
+  assert.ok(conv.allMedia[0].label.startsWith('[输入原图]'), 'linked uploads image label must upgrade from [视觉看图] to [输入原图]');
+
+  // Step 2 chained execute tools preserve goal_plan, quota badge, and structure_check
+  assert.ok(conv.steps[1].tools[0].badge.text.includes('配额 1/10'));
+  assert.equal(conv.steps[1].tools[0].structuredView.kind, 'goal_plan');
+  assert.equal(conv.steps[1].tools[0].structuredView.deliverable, '无水印效果图');
+  assert.ok(conv.steps[1].tools[1].badge.text.includes('对齐 89%'));
+  assert.equal(conv.steps[1].tools[1].structuredView.kind, 'structure_check');
+
+  // Step 3 intercepted childless CHAIN:tools synthesized as deliver_deferred linked to Round 1 evaluator!
+  assert.equal(conv.steps[2].tools.length, 1);
+  const deferredTool = conv.steps[2].tools[0];
+  assert.equal(deferredTool.name, 'deliver');
+  assert.equal(deferredTool.status, 'deferred');
+  assert.equal(deferredTool.semanticKind, 'deliver_deferred');
+  assert.equal(deferredTool.structuredView.kind, 'deliver_deferred');
+  assert.equal(deferredTool.structuredView.round, 1);
+  assert.equal(deferredTool.evaluatorVerdict?.verifyRound, 1);
+  assert.equal(conv.metrics.errorCount, 0, 'deferred quality-gate retry must NOT be counted as tool crash error');
+
+  // Step 4 inner TOOL:deliver linked to Round 2 evaluator!
+  assert.equal(conv.steps[3].tools[0].name, 'deliver');
+  assert.equal(conv.steps[3].tools[0].evaluatorVerdict?.verifyRound, 2);
+
+  // Latency breakdown sums cleanly to totalLatency without double-counting embedded evaluator latency
+  const m = conv.metrics;
+  assert.equal(m.evaluatorCount, 2);
+  assert.equal(m.evaluatorLatency, 69);
+  const sumBar = m.llmLatency + m.executeLatency + m.otherToolLatency + m.evaluatorLatency + m.overheadLatency;
+  assert.ok(Math.abs(sumBar - m.totalLatency) < 0.01, `expected latency breakdown sum (${sumBar}) === totalLatency (${m.totalLatency})`);
+
+  // Markdown export includes both verifier rounds, issues table, Stage 2 subscores, and deferred icon
+  const md = exportConversationToMarkdown([conv]);
+  assert.ok(md.includes('Verifier 验收结果（第 1 轮）'));
+  assert.ok(md.includes('Verifier 验收结果（第 2 轮）'));
+  assert.ok(md.includes('Stage 1 扣分问题明细'));
+  assert.ok(md.includes('Stage 2 写实审美专审'));
+  assert.ok(md.includes('🔁 **deliver**'));
+  assert.ok(md.includes('验收 1m 9s (2 轮)'));
+
+  // 5. Missing CHAIN:LangGraph root + present EVALUATOR(isRootObservation=true) still builds synthetic root & keeps evaluator!
+  const missingRootConv = parseTraceToConversation([
+    {
+      id: 'orphan-g1',
+      parentObservationId: 'unflushed-root',
+      traceId: 'tr-missing-root-eval',
+      type: 'GENERATION',
+      name: 'LLM',
+      startTime: '2026-12-07T07:00:01Z',
+      endTime: '2026-12-07T07:00:05Z',
+      latency: 4,
+      input: JSON.stringify([{ role: 'user', content: '渲染效果图\n<turn_workspace>\n本轮执行模式：pro\n</turn_workspace>' }]),
+      output: JSON.stringify({ role: 'assistant', content: '正在生成' }),
+    },
+    {
+      id: 'orphan-ev',
+      parentObservationId: 'unflushed-mw',
+      traceId: 'tr-missing-root-eval',
+      type: 'EVALUATOR',
+      name: 'quality_verifier',
+      isRootObservation: true,
+      startTime: '2026-12-07T07:00:06Z',
+      endTime: '2026-12-07T07:00:36Z',
+      latency: 30,
+      metadata: { verify_round: 1 },
+      output: JSON.stringify({ pass: true, decision: 'PASS', tier: 'A', score: 74 }),
+    },
+  ]);
+  assert.equal(missingRootConv.isSyntheticRoot, true);
+  assert.equal(missingRootConv.opening.displayText, '渲染效果图');
+  assert.equal(missingRootConv.steps.length, 1);
+  assert.equal(missingRootConv.verdicts.length, 1);
+  assert.equal(missingRootConv.verdicts[0].decision, 'PASS');
+  assert.ok(normalizeEvaluatorObservation({ id: 'e', type: 'EVALUATOR', output: '{"pass":true}' })?.pass === true);
 });

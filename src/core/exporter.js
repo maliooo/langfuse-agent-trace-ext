@@ -80,7 +80,14 @@ function renderStepsToMarkdown(lines, conv, { pricing, costDisplayMode, headingL
     }
 
     for (const tool of step.tools || []) {
-      const icon = tool.status === 'error' ? '❌' : tool.status === 'visual_loaded' ? '👁' : '🔧';
+      const icon =
+        tool.status === 'error'
+          ? '❌'
+          : tool.status === 'deferred'
+            ? '🔁'
+            : tool.status === 'visual_loaded'
+              ? '👁'
+              : '🔧';
       lines.push(`${indent}- ${icon} **${tool.name}**: ${tool.summary} (${formatDuration(tool.latency)})`);
       if (tool.name === 'execute' && tool.args?.command) {
         pushFencedBlock(lines, tool.args.command, 'bash', `${indent}  `);
@@ -235,9 +242,10 @@ export function exportConversationToMarkdown(
     lines.push(`## Trace ${idx + 1}: ${conv.opening?.roleLabel || 'Agent'} (${conv.turnId || conv.traceId})`);
     lines.push('');
     const llmDurLabel = m.llmLatencyKnown === false ? '未知' : formatDuration(m.llmLatency);
+    const evalDurSeg = m.evaluatorCount > 0 ? ` / 验收 ${formatDuration(m.evaluatorLatency || 0)} (${m.evaluatorCount} 轮)` : '';
     lines.push(
       `- **Trace ID**: \`${conv.traceId}\` | **总耗时**: ${formatDuration(m.totalLatency)} ` +
-      `(LLM ${llmDurLabel} / 工具 ${formatDuration(m.toolLatency)})`,
+      `(LLM ${llmDurLabel} / 工具 ${formatDuration(m.toolLatency)}${evalDurSeg})`,
     );
     lines.push(
       `- **Tokens**: total=${formatNumber(m.tokens.total)}, input=${formatNumber(m.tokens.input)}, ` +
@@ -256,23 +264,41 @@ export function exportConversationToMarkdown(
 
     renderStepsToMarkdown(lines, conv, { pricing, costDisplayMode, headingLevel: 3 });
 
-    if (conv.verdict) {
-      lines.push(`### Verifier 验收结果`);
+    const verdictList = Array.isArray(conv.verdicts) && conv.verdicts.length > 0
+      ? conv.verdicts
+      : (conv.verdict ? [conv.verdict] : []);
+    for (let vIdx = 0; vIdx < verdictList.length; vIdx++) {
+      const v = verdictList[vIdx];
+      const roundTag = v.verifyRound ? `（第 ${v.verifyRound} 轮）` : (verdictList.length > 1 ? `（#${vIdx + 1}）` : '');
+      const headerStats = [
+        v.decision ? `决策 ${v.decision}` : '',
+        v.grade ? `档位 ${v.grade}` : '',
+        v.score != null ? `综合分 ${v.score}` : '',
+        v.latency ? `耗时 ${formatDuration(v.latency)}` : '',
+      ].filter(Boolean).join(' · ');
+      lines.push(`### Verifier 验收结果${roundTag}`);
       lines.push('');
-      if (conv.verdict.stage1?.scoredItems?.length) {
-        lines.push(`**Stage 1 逐维明细**（得分 ${conv.verdict.stage1.score ?? '-'} · Tier ${conv.verdict.stage1.tier || '-'}）：`);
+      if (headerStats) {
+        lines.push(`- **结果**：${headerStats}`);
+      }
+      if (v.summary) {
+        lines.push(`- **总体意见**：${v.summary}`);
+      }
+      if (headerStats || v.summary) lines.push('');
+      if (v.stage1?.scoredItems?.length) {
+        lines.push(`**Stage 1 ${v.stage1.isIssuesOnly ? '扣分问题明细' : '逐维明细'}**（得分 ${v.stage1.score ?? '-'} · Tier ${v.stage1.tier || '-'}）：`);
         lines.push('');
         lines.push('| 维度 | 权重 | 原子分 | 画面客观事实 (fact) | 定位 (loc) | 整改建议 (fix) |');
         lines.push('|---|---|---|---|---|---|');
-        for (const it of conv.verdict.stage1.scoredItems) {
+        for (const it of v.stage1.scoredItems) {
           const esc = (s) => String(s || '-').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
           lines.push(`| ${it.d} ${it.name} | ${it.role === 'req' ? '必要 ×2' : '重要 ×1'} | ${it.sc} | ${esc(it.fact)} | ${esc(it.loc)} | ${esc(it.fix)} |`);
         }
         lines.push('');
       }
-      if (conv.verdict.stage2?.triggered && conv.verdict.stage2.subscores) {
-        const s2 = conv.verdict.stage2;
-        lines.push(`**Stage 2 写实审美专审**（得分 ${s2.score ?? '-'} / 100 · Tier ${s2.tier || '-'}${s2.vsPro95 ? ` · ${s2.vsPro95}` : ''}）：`);
+      if (v.stage2?.triggered && v.stage2.subscores) {
+        const s2 = v.stage2;
+        lines.push(`**Stage 2 写实审美专审**（得分 ${s2.score ?? '-'} / 100 · Tier ${s2.tier || '-'}${s2.anchorSlot ? ` · 标杆 ${s2.anchorSlot}` : ''}${s2.vsPro95 ? ` · ${s2.vsPro95}` : ''}）：`);
         lines.push('');
         lines.push('| 审美维度 | 得分 |');
         lines.push('|---|---|');
@@ -281,8 +307,15 @@ export function exportConversationToMarkdown(
         }
         lines.push('');
       }
+      if (v.rewriteHints?.length) {
+        lines.push(`**整改建议**：`);
+        for (const h of v.rewriteHints) {
+          lines.push(`- ${h}`);
+        }
+        lines.push('');
+      }
       lines.push('```json');
-      lines.push(JSON.stringify(conv.verdict.raw || conv.verdict, null, 2));
+      lines.push(JSON.stringify(v.raw || v, null, 2));
       lines.push('```');
       lines.push('');
     }

@@ -2595,9 +2595,25 @@ function renderSidebar() {
             : (tr.role === 'retry' || tr.role === 'resume')
               ? 'pill-amber'
               : 'pill-green';
+        const inlineEvals = Array.isArray(tr.inlineVerdicts) ? tr.inlineVerdicts : [];
+        const latestEval = inlineEvals.length > 0 ? inlineEvals[inlineEvals.length - 1] : null;
+        const evalBadgeHtml = latestEval
+          ? (() => {
+              const isPass = latestEval.pass === true || /PASS|ACCEPT|OK/i.test(String(latestEval.decision || ''));
+              const tone = isPass ? 'pill-green' : 'pill-amber';
+              const rndTxt = inlineEvals.length > 1 ? `×${inlineEvals.length} ` : '';
+              const scTxt = latestEval.score != null
+                ? `${latestEval.grade ? `${latestEval.grade}·` : ''}${latestEval.score}`
+                : (latestEval.decision || `${inlineEvals.length}轮`);
+              return `<span class="pill ${tone}" title="含 ${inlineEvals.length} 轮质量验收（最新：${escapeHtml(latestEval.decision || '')}）">⚖️ ${escapeHtml(rndTxt + scTxt)}</span>`;
+            })()
+          : '';
         item.innerHTML = `
           <div class="trace-nav-top">
-            <span class="pill ${pillCls}">${escapeHtml(tr.passLabel || tr.roleLabel)}</span>
+            <span style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+              <span class="pill ${pillCls}">${escapeHtml(tr.passLabel || tr.roleLabel)}</span>
+              ${evalBadgeHtml}
+            </span>
             <span style="font-family:ui-monospace,monospace;font-size:11px;color:var(--muted)">${formatDuration(tr.latency)}</span>
           </div>
           <div class="trace-nav-preview" title="${escapeHtml(tr.preview)}">${escapeHtml(tr.preview || tr.traceId)}</div>
@@ -2681,25 +2697,31 @@ function renderStepsOutline() {
       box.appendChild(btn);
     }
 
-    if (conv.verdict) {
+    const verdictList = Array.isArray(conv.verdicts) && conv.verdicts.length > 0
+      ? conv.verdicts
+      : (conv.verdict ? [conv.verdict] : []);
+    verdictList.forEach((v, vIdx) => {
       const vBtn = document.createElement('button');
-      const v = conv.verdict;
-      const isPass = /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
+      const isPass = v.pass === true || /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
       vBtn.className = `step-outline-item is-verdict${v.decision && !isPass ? ' has-err' : ''}`;
       const badge = v.score != null
         ? `${v.score}${v.grade ? `·${v.grade}` : ''}`
         : (v.decision || '');
+      const roundLabel = v.verifyRound
+        ? `第${v.verifyRound}轮验收`
+        : (verdictList.length > 1 ? `验收 #${vIdx + 1}` : '裁决与打分表');
+      const verdictDomId = verdictList.length > 1 ? `verdict-${conv.traceId}-${vIdx}` : `verdict-${conv.traceId}`;
       vBtn.innerHTML = `
-        <span class="step-outline-label">${prefixTxt}⚖️ 裁决与打分表</span>
+        <span class="step-outline-label">${prefixTxt}⚖️ ${escapeHtml(roundLabel)}</span>
         <span class="step-outline-lat">${escapeHtml(badge)}</span>
       `;
       vBtn.onclick = () => {
         if (state.activeView !== 'conversation') switchView('conversation');
-        const target = document.getElementById(`verdict-${conv.traceId}`);
+        const target = document.getElementById(verdictDomId) || document.getElementById(`verdict-${conv.traceId}`);
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       };
       box.appendChild(vBtn);
-    }
+    });
   });
 }
 
@@ -3084,6 +3106,8 @@ function renderHeaderAndMetrics() {
   let llmLat = 0;
   let execLat = 0;
   let otherToolLat = 0;
+  let evalLat = 0;
+  let evalCount = 0;
   let overheadLat = 0;
   let gens = 0;
   let tools = 0;
@@ -3097,6 +3121,8 @@ function renderHeaderAndMetrics() {
     llmLat += m.llmLatency;
     execLat += m.executeLatency;
     otherToolLat += m.otherToolLatency;
+    evalLat += Number(m.evaluatorLatency || 0);
+    evalCount += Number(m.evaluatorCount || 0);
     overheadLat += m.overheadLatency;
     gens += m.generationCount;
     tools += m.toolCount;
@@ -3111,9 +3137,9 @@ function renderHeaderAndMetrics() {
 
   const promptSum = tok.input + tok.cacheRead;
   const cachePct = promptSum > 0 ? Math.round((tok.cacheRead / promptSum) * 100) : 0;
-  const sumParts = llmLat + execLat + otherToolLat + overheadLat;
+  const sumParts = llmLat + execLat + otherToolLat + evalLat + overheadLat;
   const denom = Math.max(sumParts, totalLat, 0.001);
-  const parallelOverlap = llmLat + execLat + otherToolLat > totalLat * 1.05;
+  const parallelOverlap = llmLat + execLat + otherToolLat + evalLat > totalLat * 1.05;
   const costSummary = calculateConversationsCost(convs, state.pricing);
   const cMode = state.costDisplayMode || 'points';
   const ptsLbl = costSummary.pointsLabel || '点数';
@@ -3185,6 +3211,7 @@ function renderHeaderAndMetrics() {
       <span class="metric-chip">⏱ 总耗时 <strong>${formatDuration(totalLat)}</strong></span>
       <span class="metric-chip">🧠 LLM <strong>${gens}</strong> 步</span>
       <span class="metric-chip">🔧 工具 <strong>${tools}</strong> 次</span>
+      ${evalCount > 0 ? `<span class="metric-chip" style="border-color:rgba(139,92,246,0.4);color:var(--purple)">⚖️ 验收 <strong>${evalCount}</strong> 轮 (${formatDuration(evalLat)})</span>` : ''}
       <span class="metric-chip">🧹 已折叠噪音 <strong>${noise}</strong> 个</span>
       <span class="metric-chip">📊 Tokens <strong>${formatNumber(tok.total)}</strong> (Cache <strong>${cachePct}%</strong>${tok.reasoning ? ` · 思考 ${formatNumber(tok.reasoning)}` : ''})</span>
       ${costChipHtml}
@@ -3195,12 +3222,14 @@ function renderHeaderAndMetrics() {
         <div class="wf-llm" style="width:${((llmLat / denom) * 100).toFixed(1)}%" title="LLM 推理: ${formatDuration(llmLat)}"></div>
         <div class="wf-exec" style="width:${((execLat / denom) * 100).toFixed(1)}%" title="execute / 生图 / MCP: ${formatDuration(execLat)}"></div>
         <div class="wf-tool" style="width:${((otherToolLat / denom) * 100).toFixed(1)}%" title="其他工具: ${formatDuration(otherToolLat)}"></div>
+        ${evalLat > 0 ? `<div class="wf-eval" style="width:${((evalLat / denom) * 100).toFixed(1)}%" title="质量验收 (Evaluator): ${formatDuration(evalLat)}"></div>` : ''}
         <div class="wf-other" style="width:${((overheadLat / denom) * 100).toFixed(1)}%" title="框架调度: ${formatDuration(overheadLat)}"></div>
       </div>
       <div class="waterfall-legend">
         <span><i class="wf-dot wf-llm"></i>LLM 推理 ${formatDuration(llmLat)}</span>
         <span><i class="wf-dot wf-exec"></i>execute / 生图 / MCP ${formatDuration(execLat)}</span>
         <span><i class="wf-dot wf-tool"></i>文件与其他工具 ${formatDuration(otherToolLat)}</span>
+        ${evalLat > 0 ? `<span><i class="wf-dot wf-eval"></i>质量验收 ${formatDuration(evalLat)}</span>` : ''}
         ${overheadLat > 0.2 ? `<span><i class="wf-dot wf-other"></i>调度/中间件 ${formatDuration(overheadLat)}</span>` : ''}
         ${parallelOverlap ? `<span>(含并行工具调用累计耗时)</span>` : ''}
       </div>
@@ -3293,7 +3322,7 @@ function renderMediaStrip(mediaList, traceScope = '') {
   return `<div class="media-strip">${items.join('')}</div>`;
 }
 
-function renderStructuredToolView(sv) {
+function renderStructuredToolView(sv, { hasInlineVerdict = false } = {}) {
   if (!sv || typeof sv !== 'object') return '';
 
   if (sv.kind === 'deliverables' && Array.isArray(sv.items) && sv.items.length > 0) {
@@ -3381,6 +3410,64 @@ function renderStructuredToolView(sv) {
       </div>`;
   }
 
+  if (sv.kind === 'deliver_deferred') {
+    const itemsHtml = (sv.items || []).length > 0
+      ? `<div class="deliver-deferred-meta">${sv.items.map((it) => `<span class="pill pill-gray" title="${escapeHtml(it.path)}">📄 ${escapeHtml(it.title || it.shortPath)}</span>`).join('')}${sv.remainingQuota ? `<span class="pill pill-teal">剩余配额 ${escapeHtml(sv.remainingQuota)}</span>` : ''}</div>`
+      : (sv.remainingQuota ? `<div class="deliver-deferred-meta"><span class="pill pill-teal">剩余配额 ${escapeHtml(sv.remainingQuota)}</span></div>` : '');
+    if (hasInlineVerdict) {
+      return itemsHtml ? `<div class="structured-box deliver-deferred-box" style="padding:8px 10px">${itemsHtml}</div>` : '';
+    }
+    const pills = [
+      sv.decision ? `<span class="pill pill-amber">${escapeHtml(sv.decision)}</span>` : '',
+      sv.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(sv.grade)}</span>` : '',
+      sv.score != null ? `<span class="pill pill-blue">综合分 ${escapeHtml(String(sv.score))}</span>` : '',
+      sv.stage1Score != null ? `<span class="pill pill-gray">S1=${escapeHtml(String(sv.stage1Score))}</span>` : '',
+      sv.stage2Score != null ? `<span class="pill pill-gray">S2=${escapeHtml(String(sv.stage2Score))}</span>` : '',
+    ].filter(Boolean).join('');
+    return `
+      <div class="structured-box deliver-deferred-box">
+        <div class="structured-head">
+          <span>🔁 交付已被验收门禁退回${sv.round ? `（第 ${escapeHtml(String(sv.round))} 轮）` : ''}</span>
+          <span style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">${pills}</span>
+        </div>
+        ${sv.summary ? `<div class="deliver-deferred-summary">${escapeHtml(sv.summary)}</div>` : ''}
+        ${itemsHtml}
+      </div>`;
+  }
+
+  if (sv.kind === 'goal_plan') {
+    const doList = (sv.doItems || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('');
+    const keepList = (sv.keepItems || []).map((x) => `<li>${escapeHtml(x)}</li>`).join('');
+    return `
+      <div class="structured-box goal-plan-box">
+        <div class="structured-head">🎯 任务目标规划 (goal.json)</div>
+        ${sv.deliverable ? `<div class="goal-plan-deliverable">交付目标：${escapeHtml(sv.deliverable)}</div>` : ''}
+        <div class="goal-plan-cols">
+          ${doList ? `<div><div class="goal-plan-col-title">✅ 执行重点 (do)</div><ul class="goal-plan-list">${doList}</ul></div>` : ''}
+          ${keepList ? `<div><div class="goal-plan-col-title">🔒 保持不变 (keep)</div><ul class="goal-plan-list">${keepList}</ul></div>` : ''}
+        </div>
+      </div>`;
+  }
+
+  if (sv.kind === 'structure_check') {
+    const pct = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : '-');
+    const hintsHtml = (sv.hints || []).length > 0
+      ? `<div style="margin-top:6px;font-size:12px;color:var(--amber)">⚠ ${sv.hints.map((h) => escapeHtml(h)).join('；')}</div>`
+      : '';
+    return `
+      <div class="structured-box struct-check-box">
+        <div class="structured-head">📐 结构对齐检测</div>
+        <div class="struct-check-metrics">
+          <span class="pill ${sv.alignedRecall >= 0.8 ? 'pill-green' : 'pill-amber'}">Aligned Recall ${escapeHtml(pct(sv.alignedRecall))}</span>
+          <span class="pill pill-blue">Recall ${escapeHtml(pct(sv.recall))}</span>
+          <span class="pill pill-indigo">Precision ${escapeHtml(pct(sv.precision))}</span>
+          ${sv.scale != null ? `<span class="pill pill-gray">Scale ${escapeHtml(String(sv.scale))}</span>` : ''}
+          ${sv.dx != null || sv.dy != null ? `<span class="pill pill-gray">Δ(${escapeHtml(String(sv.dx ?? 0))}, ${escapeHtml(String(sv.dy ?? 0))})</span>` : ''}
+        </div>
+        ${hintsHtml}
+      </div>`;
+  }
+
   return '';
 }
 
@@ -3391,15 +3478,46 @@ function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0)
   const expanded =
     state.expandAllTools ||
     tool.status === 'error' ||
+    tool.status === 'deferred' ||
     tool.media.length > 0 ||
     tool.semanticKind === 'subagent' ||
     tool.semanticKind === 'deliver' ||
+    tool.semanticKind === 'deliver_deferred' ||
     tool.semanticKind === 'todos' ||
     tool.semanticKind === 'draw_draft' ||
     tool.semanticKind === 'ask_user';
   const cardId = `tool-${stepKey}-${tool.id}`;
 
   let bodyHtml = '';
+
+  // Inline Evaluator Verifier strip when an EVALUATOR span ran inside this tool step
+  if (tool.evaluatorVerdict) {
+    const ev = tool.evaluatorVerdict;
+    const isPass = ev.pass === true || /PASS|ACCEPT|OK/i.test(String(ev.decision || ''));
+    const multiVerdicts = Array.isArray(conv.verdicts) && conv.verdicts.length > 1;
+    const targetDomId = multiVerdicts
+      ? `verdict-${conv.traceId}-${ev.verdictIndex ?? 0}`
+      : `verdict-${conv.traceId}`;
+    const roundLbl = ev.verifyRound ? `第 ${ev.verifyRound} 轮质量验收` : '质量验收';
+    const subCountTxt = ev.stage1?.scoredItems?.length ? ` · ${ev.stage1.scoredItems.length} 项缺陷` : '';
+    bodyHtml += `
+      <div class="inline-verdict-strip ${isPass ? 'is-pass' : 'is-fail'}">
+        <div class="inline-verdict-left">
+          <strong>⚖️ ${escapeHtml(roundLbl)}</strong>
+          ${ev.decision ? `<span class="pill ${isPass ? 'pill-green' : 'pill-amber'}">${escapeHtml(ev.decision)}</span>` : ''}
+          ${ev.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(ev.grade)}</span>` : ''}
+          ${ev.score != null ? `<span class="pill pill-blue">${escapeHtml(String(ev.score))} 分</span>` : ''}
+          ${ev.stage1Score != null && ev.stage2Score != null ? `<span class="pill pill-gray">S1=${escapeHtml(String(ev.stage1Score))} · S2=${escapeHtml(String(ev.stage2Score))}</span>` : ''}
+          ${ev.latency ? `<span class="pill pill-gray">⏱ ${formatDuration(ev.latency)}</span>` : ''}
+          ${subCountTxt ? `<span class="pill pill-red">${escapeHtml(subCountTxt.trim())}</span>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="mini-link" data-jump-verdict="${escapeHtml(targetDomId)}">↓ 完整打分表</button>
+          ${ev.obsId ? `<button type="button" class="mini-link" data-inspect-obs="${escapeHtml(ev.obsId)}" data-trace-id="${escapeHtml(conv.traceId)}">验收 JSON</button>` : ''}
+        </div>
+        ${ev.summary ? `<div class="inline-verdict-summary">${escapeHtml(ev.summary)}</div>` : ''}
+      </div>`;
+  }
 
   // VisualEvidence / Tool artifact images (annotations, grids, generated outputs, deliverables, viewports)
   if (tool.media.length > 0) {
@@ -3412,9 +3530,9 @@ function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0)
     })), conv.traceId || '');
   }
 
-  // Rich plugin structured views (deliver v2, write_todos, ask_user, fill_draft)
+  // Rich plugin structured views (deliver v2, deliver_deferred, goal_plan, structure_check, write_todos, ask_user, fill_draft)
   if (hasRichView) {
-    bodyHtml += renderStructuredToolView(tool.structuredView);
+    bodyHtml += renderStructuredToolView(tool.structuredView, { hasInlineVerdict: Boolean(tool.evaluatorVerdict) });
   }
 
   // Execute command box
@@ -3473,7 +3591,13 @@ function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0)
   }
 
   // Output text (collapse under a toggle when structuredView already presents the main content)
-  const hideRawByDefault = hasRichView && (tool.semanticKind === 'todos' || tool.semanticKind === 'draw_draft' || tool.semanticKind === 'deliver');
+  const hideRawByDefault =
+    hasRichView &&
+    (tool.semanticKind === 'todos' ||
+      tool.semanticKind === 'draw_draft' ||
+      tool.semanticKind === 'deliver' ||
+      tool.semanticKind === 'deliver_deferred' ||
+      tool.structuredView?.kind === 'goal_plan');
   if (tool.outputText) {
     const clipped = tool.outputText.length > 4000
       ? `${tool.outputText.slice(0, 4000)}\n\n… (共 ${tool.outputText.length} 字符，点右上角「JSON」查看完整原文)`
@@ -3533,8 +3657,12 @@ function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0)
 
 function stepMatchesFilter(step) {
   if (state.onlyIssues) {
-    const hasErr = step.tools.some((t) => t.status === 'error') || step.generation?.level === 'ERROR';
-    const isSlow = (step.generation?.latency || 0) >= 15 || step.tools.some((t) => (t.latency || 0) >= 15);
+    const hasErr =
+      step.tools.some((t) => t.status === 'error' || t.status === 'deferred' || (t.evaluatorVerdict && !t.evaluatorVerdict.pass)) ||
+      step.generation?.level === 'ERROR';
+    const isSlow =
+      (step.generation?.latency || 0) >= 15 ||
+      step.tools.some((t) => (t.latency || 0) >= 15 || (t.evaluatorVerdict?.latency || 0) >= 15);
     if (!hasErr && !isSlow) return false;
   }
   const q = state.searchQuery.trim().toLowerCase();
@@ -3542,7 +3670,7 @@ function stepMatchesFilter(step) {
   const hay = [
     step.generation?.text || '',
     ...(step.generation?.thinking || []),
-    ...step.tools.map((t) => `${t.name} ${t.summary} ${t.args?.command || ''} ${t.detailPreview || ''} ${t.outputText || ''}`),
+    ...step.tools.map((t) => `${t.name} ${t.summary} ${t.args?.command || ''} ${t.detailPreview || ''} ${t.outputText || ''} ${t.evaluatorVerdict?.decision || ''} ${t.evaluatorVerdict?.summary || ''}`),
   ]
     .join('\n')
     .toLowerCase();
@@ -3879,10 +4007,13 @@ function renderSingleConversation(conv, idx, total) {
     }
   }
 
-  // Verifier Verdict + Stage 1 / Stage 2 visual scoring card at the end of the trace
-  if (conv.verdict) {
-    parts.push(renderVerdictCard(conv.verdict, conv.traceId));
-  }
+  // Verifier Verdict + Stage 1 / Stage 2 visual scoring card(s) at the end of the trace
+  const verdictList = Array.isArray(conv.verdicts) && conv.verdicts.length > 0
+    ? conv.verdicts
+    : (conv.verdict ? [conv.verdict] : []);
+  verdictList.forEach((v, vIdx) => {
+    parts.push(renderVerdictCard(v, conv.traceId, vIdx, verdictList.length));
+  });
 
   // Final Answer Card (if not already the lone text of the last step without tools)
   const lastStep = conv.steps[conv.steps.length - 1];
@@ -3900,11 +4031,13 @@ function renderSingleConversation(conv, idx, total) {
   return parts.join('\n');
 }
 
-function renderVerdictCard(v, traceId) {
-  const isPass = /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
+function renderVerdictCard(v, traceId, verdictIdx = 0, totalVerdicts = 1) {
+  const isPass = v.pass === true || /PASS|ACCEPT|OK/i.test(String(v.decision || ''));
   const s1 = v.stage1;
   const s2 = v.stage2;
   const tel = v.telemetry;
+  const cardDomId = totalVerdicts > 1 ? `verdict-${traceId || 'v'}-${verdictIdx}` : `verdict-${traceId || 'v'}`;
+  const keySuffix = totalVerdicts > 1 ? `${traceId}:${verdictIdx}` : `${traceId}`;
 
   const styleLabel = (mode) => {
     if (mode === 'photorealistic') return '写实摄影 (photorealistic)';
@@ -3948,7 +4081,7 @@ function renderVerdictCard(v, traceId) {
     let tableHtml = '';
     if (s1.scoredItems?.length > 0) {
       const defectCount = s1.scoredItems.filter((it) => it.sc != null && it.sc < 2).length;
-      const tblId = `rubric-tbl-${escapeHtml(traceId || 'v')}`;
+      const tblId = `rubric-tbl-${escapeHtml(traceId || 'v')}-${verdictIdx}`;
       const rows = s1.scoredItems.map((it) => {
         const scCls = it.sc === 0 ? 'sc-0' : it.sc === 1 ? 'sc-1' : 'sc-2';
         const rowCls = it.sc === 0 ? 'row-sc-0' : it.sc === 1 ? 'row-sc-1' : 'row-sc-2';
@@ -3967,10 +4100,14 @@ function renderVerdictCard(v, traceId) {
           </tr>`;
       }).join('');
 
+      const tblLead = s1.isIssuesOnly
+        ? `共检出 <strong>${s1.scoredItems.length}</strong> 项扣分缺陷（必要 ${s1.scoredItems.filter((x) => x.role === 'req').length} · 重要 ${s1.scoredItems.filter((x) => x.role === 'imp').length}）`
+        : `共评审 <strong>${s1.scoredItems.length}</strong> 个维度（必要 ${s1.scoredItems.filter((x) => x.role === 'req').length} · 重要 ${s1.scoredItems.filter((x) => x.role === 'imp').length} · 扣分项 ${defectCount}）`;
+
       tableHtml = `
         <div class="v-table-toolbar">
-          <span class="v-table-meta">共评审 <strong>${s1.scoredItems.length}</strong> 个维度（必要 ${s1.scoredItems.filter((x) => x.role === 'req').length} · 重要 ${s1.scoredItems.filter((x) => x.role === 'imp').length} · 扣分项 ${defectCount}）</span>
-          ${defectCount > 0 ? `<label class="chip-toggle"><input type="checkbox" data-rubric-only-defects="${tblId}" /> 仅看扣分项 (${defectCount})</label>` : ''}
+          <span class="v-table-meta">${tblLead}</span>
+          ${!s1.isIssuesOnly && defectCount > 0 ? `<label class="chip-toggle"><input type="checkbox" data-rubric-only-defects="${tblId}" /> 仅看扣分项 (${defectCount})</label>` : ''}
         </div>
         <div class="v-table-wrap">
           <table id="${tblId}" class="v-rubric-table">
@@ -3987,6 +4124,8 @@ function renderVerdictCard(v, traceId) {
             <tbody>${rows}</tbody>
           </table>
         </div>`;
+    } else if (s1.isSummaryOnly) {
+      tableHtml = `<div class="v-s1-pass-note">✅ Stage 1 保真与指令核验通过（得分 ${escapeHtml(String(s1.score ?? 100))}，未发现扣分缺陷）</div>`;
     } else {
       const reqList = s1.resolvedDims?.req?.length ? `必要维度：${s1.resolvedDims.req.join(', ')}` : '';
       const impList = s1.resolvedDims?.imp?.length ? `重要维度：${s1.resolvedDims.imp.join(', ')}` : '';
@@ -4103,32 +4242,75 @@ function renderVerdictCard(v, traceId) {
     stage2Html = `<div style="font-size:11.5px;color:var(--muted);margin-top:8px">ℹ Stage 2 写实审美专审未触发（<code>${escapeHtml(s2.skipReason)}</code>）</div>`;
   }
 
-  const telMeta = tel?.stage1_model
-    ? `<span class="pill pill-gray">${escapeHtml(tel.stage1_model)}${tel.stage1_thinking ? ` · ${escapeHtml(tel.stage1_thinking)}` : ''}${tel.total_ms ? ` · ${(tel.total_ms / 1000).toFixed(1)}s` : ''}</span>`
+  const telParts = [];
+  if (tel?.stage1_model) {
+    telParts.push(`${tel.stage1_model}${tel.stage1_thinking ? ` · ${tel.stage1_thinking}` : ''}`);
+  }
+  if (tel?.stage2_model && tel.stage2_model !== tel.stage1_model) {
+    telParts.push(`S2: ${tel.stage2_model}`);
+  }
+  if (tel?.total_ms) {
+    telParts.push(`${(tel.total_ms / 1000).toFixed(1)}s`);
+  } else if (v.latency > 0) {
+    telParts.push(formatDuration(v.latency));
+  }
+  const telMeta = telParts.length > 0
+    ? `<span class="pill pill-gray">${escapeHtml(telParts.join(' · '))}</span>`
+    : '';
+
+  const timingChips = [];
+  if (tel?.l0_ms != null) timingChips.push(`L0 ${(tel.l0_ms / 1000).toFixed(2)}s`);
+  if (tel?.stage1_ms != null && tel.stage1_ms > 0) timingChips.push(`S1 ${(tel.stage1_ms / 1000).toFixed(1)}s`);
+  if (tel?.stage2_ms != null && tel.stage2_ms > 0) timingChips.push(`S2 ${(tel.stage2_ms / 1000).toFixed(1)}s`);
+  const diagRowHtml =
+    timingChips.length > 0 || tel?.escalated_to_flagship || v.degraded || v.errorCode
+      ? `<div class="v-chips-row" style="margin-bottom:8px">
+          ${timingChips.map((c) => `<span class="v-chip">${escapeHtml(c)}</span>`).join('')}
+          ${tel?.escalated_to_flagship ? `<span class="v-chip v-chip-purple">⬆ 升级旗舰复核</span>` : ''}
+          ${v.degraded ? `<span class="v-chip" style="border-color:rgba(217,119,6,0.4);color:var(--amber)">⚠ 降级放行</span>` : ''}
+          ${v.errorCode ? `<span class="v-chip" style="border-color:rgba(220,38,38,0.4);color:var(--red)">error_code: ${escapeHtml(v.errorCode)}</span>` : ''}
+        </div>`
+      : '';
+
+  // Show rewriteHints even when Stage 2 was NOT triggered (e.g. Stage 1 RETRY_DEFECT)
+  const standaloneHintsHtml =
+    (!s2 || !s2.triggered) && Array.isArray(v.rewriteHints) && v.rewriteHints.length > 0
+      ? `<div style="margin-top:8px;font-size:12px"><strong>整改建议 (rewrite_hints)：</strong><ul class="v-issues-list">${v.rewriteHints.map((h) => `<li>${escapeHtml(h)}</li>`).join('')}</ul></div>`
+      : '';
+
+  const roundHeading = v.verifyRound
+    ? `⚖️ Verifier 质量验收 · 第 ${v.verifyRound} 轮`
+    : (totalVerdicts > 1 ? `⚖️ Verifier 质量验收 #${verdictIdx + 1}` : '⚖️ Verifier 最终裁决');
+  const linkedStepBadge = v.linkedStepIndex
+    ? `<span class="pill pill-gray">Step #${escapeHtml(String(v.linkedStepIndex))}</span>`
     : '';
 
   return `
-    <section id="verdict-${escapeHtml(traceId || 'v')}" class="verdict-card">
+    <section id="${escapeHtml(cardDomId)}" class="verdict-card">
       <div class="card-kicker">
-        <span>⚖️ Verifier 最终裁决 (${escapeHtml(v.source)})</span>
+        <span>${roundHeading} (${escapeHtml(v.source)})</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          ${linkedStepBadge}
           ${v.decision ? `<span class="pill ${isPass ? 'pill-green' : 'pill-red'}">${escapeHtml(v.decision)}</span>` : ''}
           ${v.grade ? `<span class="pill pill-purple">档位 ${escapeHtml(v.grade)}</span>` : ''}
           ${v.score != null ? `<span class="pill pill-blue">综合分 ${escapeHtml(String(v.score))}</span>` : ''}
           ${v.stage1Score != null && v.stage2Score != null ? `<span class="pill pill-gray">S1=${escapeHtml(String(v.stage1Score))} · S2=${escapeHtml(String(v.stage2Score))}</span>` : ''}
           ${telMeta}
+          ${v.obsId ? `<button type="button" class="mini-link" data-inspect-obs="${escapeHtml(v.obsId)}" data-trace-id="${escapeHtml(traceId || '')}">Span JSON</button>` : ''}
         </div>
       </div>
       ${v.summary ? `<div style="font-weight:600;margin-bottom:10px;font-size:13.5px">${escapeHtml(v.summary)}</div>` : ''}
+      ${diagRowHtml}
       ${stage1Html}
       ${stage2Html}
+      ${standaloneHintsHtml}
       <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px">
-        <details data-details-key="verdict-raw:${escapeHtml(traceId)}" style="flex:1;min-width:240px">
+        <details data-details-key="verdict-raw:${escapeHtml(keySuffix)}" style="flex:1;min-width:240px">
           <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开完整 verdict.json</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.raw || v, null, 2))}</pre>
         </details>
         ${v.responseRaw ? `
-        <details data-details-key="verdict-resp:${escapeHtml(traceId)}" style="flex:1;min-width:240px">
+        <details data-details-key="verdict-resp:${escapeHtml(keySuffix)}" style="flex:1;min-width:240px">
           <summary style="cursor:pointer;font-size:12px;color:var(--muted)">展开原始 response.json${v.responseTruncated ? '（已从截断文本自动恢复 Stage 1 / Stage 2 结构）' : ''}</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(JSON.stringify(v.responseRaw, null, 2))}</pre>
         </details>` : ''}
@@ -5553,6 +5735,15 @@ function bindStageEvents() {
       const expandedNow = !target.classList.toggle('is-clamped');
       const cnt = Number(btn.dataset.charCount || 0);
       btn.textContent = expandedNow ? '收起用户输入' : `展开全部用户输入 (${formatNumber(cnt)} 字符)`;
+    });
+  });
+
+  // Jump from inline Evaluator strip to the full Verdict card
+  stage.querySelectorAll('[data-jump-verdict]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const target = document.getElementById(btn.dataset.jumpVerdict);
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
   });
 

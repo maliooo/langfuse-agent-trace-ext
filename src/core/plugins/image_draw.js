@@ -13,7 +13,7 @@ export const imageDrawAndCorePlugin = {
     return true;
   },
 
-  enrich({ name, args, status, errorReason, media, primaryJson, unwrappedOut, outputText, extraPrefixes }) {
+  enrich({ name, args, status, errorReason, media, primaryJson, jsonLines, unwrappedOut, outputText, extraPrefixes }) {
     // 1. generate_image / generate_image_draw
     if (name === 'generate_image' || name === 'generate_image_draw') {
       const imgName = args?.image_name || args?.name || '';
@@ -194,32 +194,80 @@ export const imageDrawAndCorePlugin = {
       };
     }
 
-    // 7. execute (shell / design_image gen.py & verify scripts)
+    // 7. execute (shell / generation, planning, inspection & verification scripts)
     if (name === 'execute') {
       const desc = args?.description || '';
       const cmd = args?.command || '';
       const summary = desc || (cmd.length > 80 ? `${cmd.slice(0, 80)}…` : cmd) || '执行命令';
       const hasAnnotMedia = media.some((m) => m.tagKind === 'annot');
       const hasGenMedia = media.some((m) => m.tagKind === 'gen');
-      let badge = null;
-
-      if (primaryJson) {
-        if (primaryJson.ok === false) {
-          badge = { text: `❌ ${primaryJson.status || '失败'}`, tone: 'red' };
-        } else if (primaryJson.status === 'running') {
-          badge = { text: `⏳ 后台轮询 ${primaryJson.rid || ''}`.trim(), tone: 'amber' };
-        } else if (primaryJson.task_id || primaryJson.image_ids) {
-          const outFile = primaryJson.output ? ` → ${primaryJson.output}` : '';
-          badge = {
-            text: `${hasAnnotMedia ? '🏷 标注 + ' : ''}🎨 生图完成 #${primaryJson.task_id || ''}${outFile}`,
-            tone: 'green',
-          };
-        } else if (primaryJson.saved === 'goal.json') {
-          badge = { text: '🎯 生成规划 goal.json', tone: 'blue' };
-        } else if (primaryJson.out && primaryJson.size) {
-          badge = { text: `🖼 产出 ${primaryJson.out}`, tone: 'teal' };
+      const allJsons = Array.isArray(jsonLines) && jsonLines.length > 0
+        ? jsonLines
+        : (primaryJson ? [primaryJson] : []);
+      const findLastJson = (pred) => {
+        for (let i = allJsons.length - 1; i >= 0; i--) {
+          if (allJsons[i] && typeof allJsons[i] === 'object' && pred(allJsons[i])) return allJsons[i];
         }
+        return null;
+      };
+      const errJson = findLastJson((j) => j.ok === false);
+      const runningJson = findLastJson((j) => j.status === 'running');
+      const genJson = findLastJson((j) => j.task_id || j.image_ids);
+      const goalJson = findLastJson((j) => j.saved === 'goal.json');
+      const structJson = findLastJson(
+        (j) => typeof j.recall === 'number' && typeof j.precision === 'number',
+      );
+      const outImgJson = findLastJson((j) => j.out && Array.isArray(j.size));
+
+      let badge = null;
+      let structuredView = null;
+
+      if (errJson) {
+        badge = { text: `❌ ${errJson.status || '失败'}`, tone: 'red' };
+      } else if (runningJson) {
+        badge = { text: `⏳ 后台轮询 ${runningJson.rid || ''}`.trim(), tone: 'amber' };
+      } else if (genJson) {
+        const outFile = genJson.output ? ` → ${genJson.output}` : '';
+        const quotaTxt =
+          genJson.quota && genJson.quota.used != null && genJson.quota.limit != null
+            ? ` · 配额 ${genJson.quota.used}/${genJson.quota.limit}`
+            : '';
+        badge = {
+          text: `${hasAnnotMedia ? '🏷 标注 + ' : ''}🎨 生图完成 #${genJson.task_id || ''}${outFile}${quotaTxt}`,
+          tone: 'green',
+        };
+      } else if (outImgJson) {
+        const structPart = structJson
+          ? `📐 对齐 ${Math.round((structJson.aligned_recall ?? structJson.recall) * 100)}% · `
+          : '';
+        badge = { text: `${structPart}🖼 产出 ${outImgJson.out}`, tone: 'teal' };
+      } else if (structJson) {
+        const recPct = Math.round((structJson.aligned_recall ?? structJson.recall) * 100);
+        badge = { text: `📐 结构对齐 ${recPct}%`, tone: recPct >= 80 ? 'green' : 'amber' };
+      } else if (goalJson) {
+        badge = { text: '🎯 生成规划 goal.json', tone: 'blue' };
       }
+
+      if (goalJson && (goalJson.deliverable || Array.isArray(goalJson.do) || Array.isArray(goalJson.keep))) {
+        structuredView = {
+          kind: 'goal_plan',
+          deliverable: String(goalJson.deliverable || ''),
+          doItems: Array.isArray(goalJson.do) ? goalJson.do.map(String).filter(Boolean) : [],
+          keepItems: Array.isArray(goalJson.keep) ? goalJson.keep.map(String).filter(Boolean) : [],
+        };
+      } else if (structJson) {
+        structuredView = {
+          kind: 'structure_check',
+          recall: structJson.recall,
+          precision: structJson.precision,
+          alignedRecall: structJson.aligned_recall ?? structJson.recall,
+          scale: structJson.scale ?? null,
+          dx: structJson.dx ?? null,
+          dy: structJson.dy ?? null,
+          hints: Array.isArray(structJson.hints) ? structJson.hints.map(String).filter(Boolean) : [],
+        };
+      }
+
       if (!badge) {
         if (hasAnnotMedia && hasGenMedia) {
           badge = { text: '🏷 标注图 + 🎨 生图', tone: 'green' };
@@ -229,6 +277,8 @@ export const imageDrawAndCorePlugin = {
           badge = { text: '🎨 生图完成', tone: 'green' };
         } else if (media.length > 0) {
           badge = { text: `🖼 ${media[0].tag || '产物图片'} (${media.length}图)`, tone: 'teal' };
+        } else if (/\bgen\.py\s+preset\b/i.test(cmd)) {
+          badge = { text: '📋 生图预设模板', tone: 'blue' };
         } else if (cmd.includes('gen.py')) {
           badge = { text: '🎨 生图脚本', tone: 'indigo' };
         } else if (cmd.includes('verify') || cmd.includes('eval')) {
@@ -239,6 +289,8 @@ export const imageDrawAndCorePlugin = {
         semanticKind: 'shell',
         summary,
         badge,
+        ...(structuredView ? { structuredView } : {}),
+        ...(genJson?.output ? { pathHint: genJson.output } : outImgJson?.out ? { pathHint: outImgJson.out } : {}),
       };
     }
 
