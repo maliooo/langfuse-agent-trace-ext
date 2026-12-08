@@ -789,32 +789,107 @@ function buildTree(observations) {
 }
 
 function extractUsage(obs) {
-  const u = obs?.usageDetails || {};
+  const u = obs?.usageDetails && typeof obs.usageDetails === 'object' ? obs.usageDetails : {};
   const rawInputNum = parseStrictNonNegNumber(u.input ?? obs?.inputUsage);
   const rawOutputNum = parseStrictNonNegNumber(u.output ?? obs?.outputUsage);
   const rawCacheReadNum = parseStrictNonNegNumber(u.input_cache_read ?? u.cache_read_input_tokens ?? u.cached_tokens);
   const rawCacheWriteNum = parseStrictNonNegNumber(u.input_cache_creation ?? u.cache_creation_input_tokens ?? u.input_cache_write);
   const rawReasoningNum = parseStrictNonNegNumber(u.output_reasoning ?? u.reasoning_tokens);
   const rawTotalNum = parseStrictNonNegNumber(u.total ?? obs?.totalUsage);
+
+  // Aggregate Langfuse v4 tiered/modality usage buckets (e.g. input_flex, input_flex_cache_read,
+  // input_flex_cache_creation, output_flex, output_flex_reasoning, input_priority, output_audio).
+  let extraInput = 0;
+  let extraOutput = 0;
+  let extraCacheRead = 0;
+  let extraCacheWrite = 0;
+  let extraReasoning = 0;
+  let hasExtraNumeric = false;
+  let hasTieredCacheReadKey = false;
+  let hasTieredReasoningKey = false;
+  const standardKeys = new Set([
+    'input',
+    'output',
+    'total',
+    'input_cache_read',
+    'cache_read_input_tokens',
+    'cached_tokens',
+    'input_cache_creation',
+    'cache_creation_input_tokens',
+    'input_cache_write',
+    'output_reasoning',
+    'reasoning_tokens',
+  ]);
+  for (const [k, rawVal] of Object.entries(u)) {
+    const lk = String(k || '').toLowerCase();
+    if (!lk || standardKeys.has(lk)) continue;
+    const val = parseStrictNonNegNumber(rawVal);
+    if (val === null) continue;
+    if (/^input_[a-z0-9_]+_cache_read$/.test(lk) || /^cache_read_[a-z0-9_]+_tokens$/.test(lk)) {
+      extraCacheRead += val;
+      hasExtraNumeric = true;
+      if (val > 0) hasTieredCacheReadKey = true;
+    } else if (/^input_[a-z0-9_]+_cache_(?:creation|write)$/.test(lk) || /^cache_(?:creation|write)_[a-z0-9_]+_tokens$/.test(lk)) {
+      extraCacheWrite += val;
+      hasExtraNumeric = true;
+    } else if (/^output_[a-z0-9_]+_reasoning$/.test(lk)) {
+      extraReasoning += val;
+      hasExtraNumeric = true;
+      if (val > 0) hasTieredReasoningKey = true;
+    } else if (/^input_(?:flex|priority|batch|standard|default|text|audio|image|video|document|file)(?:_(?:text|audio|image|video|document|file))?$/.test(lk)) {
+      extraInput += val;
+      hasExtraNumeric = true;
+    } else if (/^output_(?:flex|priority|batch|standard|default|text|audio|image|video|document|file)(?:_(?:text|audio|image|video|document|file))?$/.test(lk)) {
+      extraOutput += val;
+      hasExtraNumeric = true;
+    }
+  }
+
   const hasUsageData =
     rawInputNum !== null ||
     rawOutputNum !== null ||
     rawCacheReadNum !== null ||
     rawCacheWriteNum !== null ||
     rawReasoningNum !== null ||
-    rawTotalNum !== null;
-  const rawInput = rawInputNum ?? 0;
-  const rawOutput = rawOutputNum ?? 0;
-  let input = rawInput;
-  let output = rawOutput;
-  const cacheRead = rawCacheReadNum ?? 0;
-  const cacheWrite = rawCacheWriteNum ?? 0;
-  const reasoning = rawReasoningNum ?? 0;
+    rawTotalNum !== null ||
+    hasExtraNumeric;
+  let rawInput = rawInputNum ?? 0;
+  let rawOutput = rawOutputNum ?? 0;
+  let cacheRead = rawCacheReadNum ?? 0;
+  let cacheWrite = rawCacheWriteNum ?? 0;
+  let reasoning = rawReasoningNum ?? 0;
   const rawTotal = rawTotalNum;
 
+  const hasExtraPositive =
+    extraInput > 0 || extraOutput > 0 || extraCacheRead > 0 || extraCacheWrite > 0 || extraReasoning > 0;
+  if (hasExtraPositive) {
+    const baseSum = rawInput + rawOutput + cacheRead + cacheWrite + reasoning;
+    const additiveSum =
+      rawInput + extraInput + rawOutput + extraOutput + cacheRead + extraCacheRead + cacheWrite + extraCacheWrite + reasoning + extraReasoning;
+    const baseAlreadyMatchesTotal = rawTotal !== null && Number.isFinite(rawTotal) && baseSum > 0 && baseSum === rawTotal;
+    if (!baseAlreadyMatchesTotal) {
+      if (rawTotal !== null && Number.isFinite(rawTotal) && additiveSum === rawTotal) {
+        rawInput += extraInput;
+        rawOutput += extraOutput;
+        cacheRead += extraCacheRead;
+        cacheWrite += extraCacheWrite;
+        reasoning += extraReasoning;
+      } else {
+        if (rawInput === 0) rawInput += extraInput;
+        if (rawOutput === 0) rawOutput += extraOutput;
+        if (cacheRead === 0) cacheRead += extraCacheRead;
+        if (cacheWrite === 0) cacheWrite += extraCacheWrite;
+        if (reasoning === 0) reasoning += extraReasoning;
+      }
+    }
+  }
+
+  let input = rawInput;
+  let output = rawOutput;
+
   // Normalize inclusive OpenAI-style buckets using consistent non-null alias checks (treats explicit null as absent)
-  const hasDedicatedCacheRead = u.input_cache_read != null || u.cache_read_input_tokens != null;
-  const hasDedicatedReasoning = u.output_reasoning != null;
+  const hasDedicatedCacheRead = u.input_cache_read != null || u.cache_read_input_tokens != null || hasTieredCacheReadKey;
+  const hasDedicatedReasoning = u.output_reasoning != null || hasTieredReasoningKey;
   const canSubIn = !hasDedicatedCacheRead && u.cached_tokens != null && cacheRead > 0 && rawInput >= cacheRead;
   const canSubOut = !hasDedicatedReasoning && u.reasoning_tokens != null && reasoning > 0 && rawOutput >= reasoning;
 

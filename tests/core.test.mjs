@@ -5607,3 +5607,136 @@ test('v1.9.6 inline EVALUATOR, deferred deliver, root deduplication, turn_worksp
   assert.equal(missingRootConv.verdicts[0].decision, 'PASS');
   assert.ok(normalizeEvaluatorObservation({ id: 'e', type: 'EVALUATOR', output: '{"pass":true}' })?.pass === true);
 });
+
+test('v1.9.7: extractUsage aggregates Langfuse v4 tiered/modality usageDetails without double counting', () => {
+  const pricing = normalizePricingConfig({
+    currency: 'CNY',
+    usdToCny: 7,
+    unit: 'per_1k',
+    points: { label: '点数', unitPriceCny: 0.02, defaultMultiplier: 2 },
+    models: [
+      {
+        provider: 'vendor-a',
+        model: 'vendor-a/model-flex',
+        inputPer1k: 0.02,
+        outputPer1k: 0.1,
+        cacheReadPer1k: 0.001,
+        cacheWritePer1k: 0,
+        profitMultiplier: 2,
+      },
+    ],
+  });
+
+  // 1. Flex-tier Langfuse v4 breakdown where base input=0/output=0 and tokens live in *_flex* keys
+  const flexConv = parseTraceToConversation([
+    {
+      id: 'flex-root',
+      traceId: 'tr-flex',
+      type: 'CHAIN',
+      name: 'LangGraph',
+      startTime: '2026-12-08T03:00:00Z',
+      endTime: '2026-12-08T03:00:10Z',
+      latency: 10,
+      input: JSON.stringify([{ role: 'user', content: '画一张测试图' }]),
+    },
+    {
+      id: 'flex-g1',
+      parentObservationId: 'flex-root',
+      traceId: 'tr-flex',
+      type: 'GENERATION',
+      name: 'ReasoningChatOpenAI',
+      model: 'vendor-a/model-flex',
+      startTime: '2026-12-08T03:00:01Z',
+      endTime: '2026-12-08T03:00:05Z',
+      latency: 4,
+      inputUsage: 17098,
+      outputUsage: 1637,
+      totalUsage: 18735,
+      totalCost: 0,
+      usageDetails: {
+        input: 0,
+        output: 0,
+        total: 18735,
+        input_audio: 0,
+        input_flex: 4254,
+        input_flex_cache_read: 12844,
+        input_flex_cache_creation: 0,
+        output_audio: 0,
+        output_flex: 845,
+        output_flex_reasoning: 792,
+      },
+      input: JSON.stringify([{ role: 'user', content: '画一张测试图' }]),
+      output: JSON.stringify({ role: 'assistant', content: '已完成' }),
+    },
+    // 2. Priority tier + additive multimodal audio (base + extra === total)
+    {
+      id: 'flex-g2',
+      parentObservationId: 'flex-root',
+      traceId: 'tr-flex',
+      type: 'GENERATION',
+      name: 'ChatOpenAI',
+      model: 'vendor-a/model-flex',
+      startTime: '2026-12-08T03:00:05Z',
+      endTime: '2026-12-08T03:00:07Z',
+      latency: 2,
+      usageDetails: {
+        input: 1000,
+        input_audio: 500,
+        input_priority_cache_read: 2000,
+        output: 200,
+        output_audio: 100,
+        output_priority_reasoning: 50,
+        total: 3850,
+      },
+      output: JSON.stringify({ role: 'assistant', content: 'ok' }),
+    },
+    // 3. Inclusive modality sub-breakdown (base input+output already === total -> must NOT double count!)
+    {
+      id: 'flex-g3',
+      parentObservationId: 'flex-root',
+      traceId: 'tr-flex',
+      type: 'GENERATION',
+      name: 'ChatOpenAI',
+      model: 'vendor-a/model-flex',
+      startTime: '2026-12-08T03:00:07Z',
+      endTime: '2026-12-08T03:00:09Z',
+      latency: 2,
+      usageDetails: {
+        input: 1000,
+        input_text: 700,
+        input_image: 300,
+        output: 200,
+        output_text: 200,
+        total: 1200,
+      },
+      output: JSON.stringify({ role: 'assistant', content: 'done' }),
+    },
+  ]);
+
+  const u1 = flexConv.steps[0].generation.usage;
+  assert.equal(u1.input, 4254);
+  assert.equal(u1.cacheRead, 12844);
+  assert.equal(u1.output, 845);
+  assert.equal(u1.reasoning, 792);
+  assert.equal(u1.total, 18735);
+  assert.equal(u1.hasInconsistentTotal, false);
+
+  const c1 = calculateGenerationCost(flexConv.steps[0].generation, pricing);
+  assert.equal(c1.matchedBy, 'model');
+  assert.ok(c1.costCny > 0.25 && c1.costCny < 0.27, `expected ~0.2616 CNY, got ${c1.costCny}`);
+  assert.ok(c1.points > 0, 'flex-tier generation must produce non-zero points');
+
+  const u2 = flexConv.steps[1].generation.usage;
+  assert.equal(u2.input, 1500);
+  assert.equal(u2.cacheRead, 2000);
+  assert.equal(u2.output, 300);
+  assert.equal(u2.reasoning, 50);
+  assert.equal(u2.total, 3850);
+  assert.equal(u2.hasInconsistentTotal, false);
+
+  const u3 = flexConv.steps[2].generation.usage;
+  assert.equal(u3.input, 1000, 'inclusive input_text/input_image must not be double counted');
+  assert.equal(u3.output, 200, 'inclusive output_text must not be double counted');
+  assert.equal(u3.total, 1200);
+  assert.equal(u3.hasInconsistentTotal, false);
+});
