@@ -1,12 +1,16 @@
-import { renderMarkdown, escapeHtml } from '../core/markdown.js';
+import { renderMarkdown, escapeHtml, parseMarkdownDocument } from '../core/markdown.js';
 import {
   formatDuration,
+  formatLocalDateTime,
   formatNumber,
   formatBytes,
   splitGenerationInput,
   extractTextFromContent,
   pickDefaultComparePair,
   findMatchingMediaForRef,
+  formatToolSemanticDetail,
+  formatStepOutlineTitle,
+  buildRawDisplayTree,
   VERIFIER_STAGE2_LABELS,
 } from '../core/trace_parser.js';
 import { buildLangfuseTraceUrl, buildLangfusePeekUrl, buildChatPageUrl } from '../core/url_builder.js';
@@ -24,6 +28,13 @@ import {
   isMediaMetaEnabled,
   isEligibleForMediaMeta,
 } from '../core/media_meta.js';
+import {
+  DEFAULT_COMPARE_ASPECT_RATIO,
+  clampSliderPos,
+  computeSliderPosFromClientX,
+  computeCompareStageAspectRatio,
+  describeComparePadding,
+} from '../core/compare_slider.js';
 
 const COST_MODE_STORAGE_KEY = 'lf_ext_cost_display_mode';
 const THEME_STORAGE_KEY = 'lf_ext_viewer_theme';
@@ -88,6 +99,9 @@ const state = {
   expandAllTools: false,
   onlyIssues: false,
   showRawNoise: false,
+  rawCollapsedIds: new Set(),
+  outlineCollapsedIds: new Set(),
+  toolOutputFmtByKey: new Map(), // `${traceId}|${toolId}` -> 'md' | 'raw'
   searchQuery: '',
   autoRefresh: false,
   autoRefreshTimer: null,
@@ -112,15 +126,23 @@ const state = {
   compareLeftKey: '',
   compareRightKey: '',
   compareUserTouched: false,
+  compareViewMode: 'side', // 'side' | 'slider'
+  compareSliderPos: 50,
   lightbox: {
     items: [],
     index: 0,
     scope: 'all', // 'compare' | 'all'
+    viewMode: 'single', // 'single' | 'slider'
+    sliderPos: 50,
     standaloneKey: '',
     compareItems: null,
     allItems: null,
   },
 };
+
+let lightboxCompareSliderCtrl = null;
+let inlineCompareSliderCtrl = null;
+let inlineCompareSlotLoadErr = [null, null];
 
 function parseOptionalSlotIdx(v) {
   if (v === null || v === undefined || String(v).trim() === '') return null;
@@ -750,6 +772,16 @@ function patchMediaMetaInDom(resolvedMetaMap) {
       renderMediaMetaBadgeIntoContainer(pane, url, digest);
     }
   });
+  stage.querySelectorAll('.compare-slider-footer-side[data-slider-meta-url]').forEach((sideEl) => {
+    const url = sideEl.dataset.sliderMetaUrl;
+    if (!url) return;
+    const clean = cleanMediaMetaUrl(url, stripQuery);
+    const digest = extractKeyHash(sideEl.dataset.sliderMetaKey || '');
+    const metaKey = makeMediaMetaCacheKey(clean, digest);
+    if (metaKey && resolvedMetaMap[metaKey]?.hasData) {
+      renderMediaMetaBadgeIntoContainer(sideEl, url, digest);
+    }
+  });
 }
 
 function patchMediaInDom(resolvedMap) {
@@ -918,7 +950,12 @@ function patchMediaInDom(resolvedMap) {
     }
   });
 
-  // 5. Keep open Lightbox synced (rebuild both allItems & compareItems and preserve current slide)
+  // 5. Keep inline Gallery Compare Slider synced in-place (preserves drag position without flicker)
+  if (state.activeView === 'gallery' && state.compareViewMode === 'slider' && inlineCompareSliderCtrl) {
+    syncInlineCompareSlider();
+  }
+
+  // 6. Keep open Lightbox synced (rebuild both allItems & compareItems and preserve current slide / slider mode)
   const lb = document.getElementById('lightbox');
   if (lb && !lb.hidden) {
     syncOpenLightboxItems(resolvedMap);
@@ -2472,6 +2509,31 @@ async function loadTarget({
   }
 }
 
+function resolveTurnStartTime(turn) {
+  if (!turn) return '';
+  let bestIso = '';
+  let bestMs = Infinity;
+  const consider = (raw) => {
+    if (!raw) return;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) {
+      if (ms < bestMs) {
+        bestMs = ms;
+        bestIso = raw;
+      }
+    } else if (!bestIso) {
+      bestIso = raw;
+    }
+  };
+  consider(turn.startTime);
+  for (const tr of turn.traces || []) {
+    consider(tr.startTime);
+    const conv = tr.traceId ? state.loadedTraces.get(tr.traceId)?.conversation : null;
+    consider(conv?.startTime);
+  }
+  return bestIso;
+}
+
 function renderSidebar() {
   document.getElementById('project-subtitle').textContent = state.project
     ? `${state.project.label || state.project.name} · ${state.project.name}`
@@ -2511,8 +2573,15 @@ function renderSidebar() {
 
   if (state.turns.length === 0 && state.selectedTraceId) {
     const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
+    const singleStartTxt = formatLocalDateTime(conv?.startTime);
     nav.innerHTML = `<div class="turn-nav-group">
-      <div class="turn-nav-head"><span>单条 Trace</span><span>${formatDuration(conv?.metrics?.totalLatency)}</span></div>
+      <div class="turn-nav-head">
+        <div class="turn-nav-meta">
+          <div class="turn-nav-title">单条 Trace</div>
+          ${singleStartTxt ? `<div class="turn-nav-time" title="开始时间：${escapeHtml(singleStartTxt)}">${escapeHtml(singleStartTxt)}</div>` : ''}
+        </div>
+        <span>${formatDuration(conv?.metrics?.totalLatency)}</span>
+      </div>
       <button class="trace-nav-item active">
         <div class="trace-nav-top"><span>${escapeHtml(conv?.opening?.roleLabel || 'Trace')}</span></div>
         <div class="trace-nav-preview">${escapeHtml(state.selectedTraceId)}</div>
@@ -2521,10 +2590,17 @@ function renderSidebar() {
   } else {
     if (!state.combineSessionMode && !state.combineTurnMode && state.selectedTraceId && !selectedListedInTurns) {
       const conv = state.loadedTraces.get(state.selectedTraceId)?.conversation;
+      const singleStartTxt = formatLocalDateTime(conv?.startTime);
       const curGrp = document.createElement('div');
       curGrp.className = 'turn-nav-group';
       curGrp.innerHTML = `
-        <div class="turn-nav-head"><span>单条 Trace</span><span>${formatDuration(conv?.metrics?.totalLatency)}</span></div>
+        <div class="turn-nav-head">
+          <div class="turn-nav-meta">
+            <div class="turn-nav-title">单条 Trace</div>
+            ${singleStartTxt ? `<div class="turn-nav-time" title="开始时间：${escapeHtml(singleStartTxt)}">${escapeHtml(singleStartTxt)}</div>` : ''}
+          </div>
+          <span>${formatDuration(conv?.metrics?.totalLatency)}</span>
+        </div>
         <button class="trace-nav-item active" type="button">
           <div class="trace-nav-top"><span>${escapeHtml(conv?.opening?.roleLabel || 'Trace')}</span></div>
           <div class="trace-nav-preview">${escapeHtml(state.selectedTraceId)}</div>
@@ -2561,7 +2637,12 @@ function renderSidebar() {
 
       const head = document.createElement('div');
       head.className = 'turn-nav-head';
-      head.innerHTML = `<span>第 ${turn.turnNum ?? '?'} 轮 · ${formatDuration(turn.totalLatency)}</span>`;
+      const turnStartTxt = formatLocalDateTime(resolveTurnStartTime(turn));
+      head.innerHTML = `
+        <div class="turn-nav-meta">
+          <div class="turn-nav-title">第 ${turn.turnNum ?? '?'} 轮 · ${formatDuration(turn.totalLatency)}</div>
+          ${turnStartTxt ? `<div class="turn-nav-time" title="本轮开始时间：${escapeHtml(turnStartTxt)}">${escapeHtml(turnStartTxt)}</div>` : ''}
+        </div>`;
 
       if (turn.traces.length >= 1) {
         const combBtn = document.createElement('button');
@@ -2636,6 +2717,56 @@ function renderSidebar() {
   renderStepsOutline();
 }
 
+function flashJumpTarget(el) {
+  if (!el) return;
+  el.classList.remove('is-jump-flash');
+  void el.offsetWidth;
+  el.classList.add('is-jump-flash');
+}
+
+function jumpToOutlineTarget({ traceId = '', stepIndex = null, obsId = '' } = {}) {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  if (state.activeView === 'raw' && obsId) {
+    const sel = traceId
+      ? `[data-inspect-obs="${CSS.escape(obsId)}"][data-trace-id="${CSS.escape(traceId)}"]`
+      : `[data-inspect-obs="${CSS.escape(obsId)}"]`;
+    const row = stage.querySelector(sel);
+    if (row) {
+      let ancestor = row.closest('.raw-tree-item')?.parentElement?.closest('.raw-tree-item');
+      while (ancestor) {
+        if (ancestor.classList.contains('is-collapsed')) {
+          ancestor.classList.remove('is-collapsed');
+          const key = ancestor.dataset.rawNodeKey;
+          if (key) state.rawCollapsedIds.delete(key);
+          const btn = ancestor.querySelector(':scope > .raw-node-row > .raw-tree-toggle');
+          if (btn) btn.setAttribute('aria-expanded', 'true');
+        }
+        ancestor = ancestor.parentElement?.closest('.raw-tree-item');
+      }
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      flashJumpTarget(row);
+      return;
+    }
+  }
+
+  if (state.activeView !== 'conversation') switchView('conversation');
+  const stepEl = stepIndex != null ? document.getElementById(`step-${traceId}-${stepIndex}`) : null;
+  if (obsId) {
+    const scope = stepEl || stage;
+    const toolCard = scope.querySelector(`.tool-card[data-obs-id="${CSS.escape(obsId)}"]`);
+    if (toolCard) {
+      toolCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      flashJumpTarget(toolCard);
+      return;
+    }
+  }
+  if (stepEl) {
+    stepEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    flashJumpTarget(stepEl);
+  }
+}
+
 function renderStepsOutline() {
   const wrap = document.getElementById('steps-outline-wrap');
   const box = document.getElementById('steps-outline');
@@ -2680,21 +2811,93 @@ function renderStepsOutline() {
 
     for (const step of conv.steps) {
       if (!stepMatchesFilter(step)) continue;
-      const btn = document.createElement('button');
-      const hasErr = step.tools.some((t) => t.status === 'error') || step.generation?.level === 'ERROR';
-      btn.className = `step-outline-item${hasErr ? ' has-err' : ''}`;
-      const toolNames = step.tools.map((t) => t.name).join(', ') || (step.generation?.text ? '回复正文' : 'LLM');
-      const totalStepLat = (step.generation?.latency || 0) + step.tools.reduce((a, t) => a + (t.latency || 0), 0);
-      btn.innerHTML = `
-        <span class="step-outline-label">${prefixTxt}#${step.stepIndex} ${escapeHtml(toolNames)}${hasErr ? ' ❌' : ''}</span>
+      const tools = Array.isArray(step.tools) ? step.tools : [];
+      const hasTools = tools.length > 0;
+      const hasErr = tools.some((t) => t.status === 'error') || step.generation?.level === 'ERROR';
+      const stepKey = `${conv.traceId || ''}|step-${step.stepIndex}`;
+      const isCollapsed = hasTools && state.outlineCollapsedIds.has(stepKey);
+      const stepTitle = formatStepOutlineTitle(step);
+      const totalStepLat = (step.generation?.latency || 0) + tools.reduce((a, t) => a + (t.latency || 0), 0);
+
+      const groupEl = document.createElement('div');
+      groupEl.className = `step-outline-group${isCollapsed ? ' is-collapsed' : ''}`;
+
+      const rowEl = document.createElement('div');
+      rowEl.className = `step-outline-row${hasErr ? ' has-err' : ''}`;
+
+      if (hasTools) {
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'step-outline-toggle';
+        toggleBtn.textContent = '▾';
+        toggleBtn.title = '折叠/展开本步工具';
+        toggleBtn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+        toggleBtn.onclick = (e) => {
+          e.stopPropagation();
+          const nowCollapsed = groupEl.classList.toggle('is-collapsed');
+          toggleBtn.setAttribute('aria-expanded', nowCollapsed ? 'false' : 'true');
+          if (nowCollapsed) state.outlineCollapsedIds.add(stepKey);
+          else state.outlineCollapsedIds.delete(stepKey);
+        };
+        rowEl.appendChild(toggleBtn);
+      } else {
+        const leaf = document.createElement('span');
+        leaf.className = 'step-outline-leaf';
+        leaf.setAttribute('aria-hidden', 'true');
+        leaf.textContent = '•';
+        rowEl.appendChild(leaf);
+      }
+
+      const jumpBtn = document.createElement('button');
+      jumpBtn.type = 'button';
+      jumpBtn.className = 'step-outline-jump';
+      jumpBtn.title = `${prefixTxt}#${step.stepIndex} ${stepTitle}`;
+      jumpBtn.innerHTML = `
+        <span class="step-outline-label">${escapeHtml(prefixTxt)}#${step.stepIndex} ${escapeHtml(stepTitle)}${hasErr ? ' ❌' : ''}</span>
         <span class="step-outline-lat">${formatDuration(totalStepLat)}</span>
       `;
-      btn.onclick = () => {
-        if (state.activeView !== 'conversation') switchView('conversation');
-        const target = document.getElementById(`step-${conv.traceId}-${step.stepIndex}`);
-        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      jumpBtn.onclick = () => {
+        jumpToOutlineTarget({
+          traceId: conv.traceId,
+          stepIndex: step.stepIndex,
+          obsId: step.generation?.id || '',
+        });
       };
-      box.appendChild(btn);
+      rowEl.appendChild(jumpBtn);
+      groupEl.appendChild(rowEl);
+
+      if (hasTools) {
+        const listEl = document.createElement('ul');
+        listEl.className = 'step-outline-children';
+        for (const t of tools) {
+          const li = document.createElement('li');
+          li.className = 'step-outline-child';
+          const tBtn = document.createElement('button');
+          tBtn.type = 'button';
+          const tErr = t.status === 'error';
+          tBtn.className = `step-outline-tool${tErr ? ' has-err' : ''}`;
+          const detail = formatToolSemanticDetail(t, { maxLen: 64 });
+          const subTag = t.subagentConversation?.steps?.length ? ` · 🤖${t.subagentConversation.steps.length}步` : '';
+          const displayLabel = `${detail || t.name || 'tool'}${subTag}${tErr ? ' ❌' : ''}`;
+          tBtn.title = `${t.name || ''}${detail ? ` · ${detail}` : ''}`;
+          tBtn.innerHTML = `
+            <span class="step-outline-tool-text">${escapeHtml(displayLabel)}</span>
+            <span class="step-outline-lat">${formatDuration(t.latency)}</span>
+          `;
+          tBtn.onclick = () => {
+            jumpToOutlineTarget({
+              traceId: conv.traceId,
+              stepIndex: step.stepIndex,
+              obsId: t.id || '',
+            });
+          };
+          li.appendChild(tBtn);
+          listEl.appendChild(li);
+        }
+        groupEl.appendChild(listEl);
+      }
+
+      box.appendChild(groupEl);
     }
 
     const verdictList = Array.isArray(conv.verdicts) && conv.verdicts.length > 0
@@ -2775,10 +2978,12 @@ function renderCompactNav() {
     const turn = state.turns[i];
     if (turn.traces.length >= 1) {
       const optAll = document.createElement('option');
+      const turnStartShort = formatLocalDateTime(resolveTurnStartTime(turn), { withYear: false });
+      const timeSeg = turnStartShort ? ` · ${turnStartShort}` : '';
       optAll.value = `combine:${turn.turnId}`;
       optAll.textContent = turn.traces.length > 1
-        ? `第 ${turn.turnNum ?? '?'} 轮 · 串联全部 ${turn.traces.length} 条 Trace (${formatDuration(turn.totalLatency)})`
-        : `第 ${turn.turnNum ?? '?'} 轮 · 本轮视图 (1 条 · ${formatDuration(turn.totalLatency)})`;
+        ? `第 ${turn.turnNum ?? '?'} 轮${timeSeg} · 串联全部 ${turn.traces.length} 条 Trace (${formatDuration(turn.totalLatency)})`
+        : `第 ${turn.turnNum ?? '?'} 轮${timeSeg} · 本轮视图 (1 条 · ${formatDuration(turn.totalLatency)})`;
       optAll.selected =
         !state.combineSessionMode &&
         (state.combineTurnMode || state.turnSelectionPinned) &&
@@ -3471,6 +3676,39 @@ function renderStructuredToolView(sv, { hasInlineVerdict = false } = {}) {
   return '';
 }
 
+function isMarkdownToolOutput(tool) {
+  if (!tool || !tool.outputText || tool.status === 'error') return false;
+  if (tool.name === 'read_rewrite_doc') return true;
+  if (/技能文档/.test(String(tool.badge?.text || ''))) return true;
+  if (tool.semanticKind === 'file_read' || tool.name === 'read_file' || tool.name === 'get_file_content') {
+    const fp = String(tool.args?.file_path || tool.args?.path || tool.pathHint || tool.summary || '');
+    if (/\.(md|markdown)(\b|$)/i.test(fp)) return true;
+  }
+  return false;
+}
+
+function renderMarkdownToolBody(rawText) {
+  const MAX_MD_LEN = 24000;
+  const truncated = rawText.length > MAX_MD_LEN;
+  const src = truncated ? rawText.slice(0, MAX_MD_LEN) : rawText;
+  const parsed = parseMarkdownDocument(src);
+  const fmHtml = parsed.frontmatter.length > 0
+    ? `<div class="md-frontmatter">${parsed.frontmatter
+        .map(
+          (f) => `<div class="md-fm-row"><span class="md-fm-k">${escapeHtml(f.key)}</span><span class="md-fm-v">${escapeHtml(f.value)}</span></div>`,
+        )
+        .join('')}</div>`
+    : '';
+  const bodyHtml = parsed.body ? renderMarkdown(parsed.body) : '';
+  const truncHint = truncated
+    ? `<p class="md-p" style="color:var(--muted);font-size:12px">…（共 ${formatNumber(rawText.length)} 字符，已展示前 ${formatNumber(MAX_MD_LEN)} 字符，可点「复制输出」或「JSON」查看完整原文）</p>`
+    : '';
+  return {
+    lineRange: parsed.lineRange,
+    html: `${fmHtml}${bodyHtml}${truncHint}` || `<p class="md-p" style="color:var(--muted)">(空文档)</p>`,
+  };
+}
+
 function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0) {
   const latCls = tool.latency >= 30 ? 'very-slow' : tool.latency >= 15 ? 'slow' : '';
   const badgeTone = tool.badge?.tone || 'gray';
@@ -3598,6 +3836,11 @@ function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0)
       tool.semanticKind === 'deliver' ||
       tool.semanticKind === 'deliver_deferred' ||
       tool.structuredView?.kind === 'goal_plan');
+  const supportsMdView = !hideRawByDefault && isMarkdownToolOutput(tool);
+  const toolFmtKey = `${conv.traceId || ''}|${tool.id || ''}`;
+  const activeToolFmt = supportsMdView
+    ? (state.toolOutputFmtByKey.get(toolFmtKey) === 'raw' ? 'raw' : 'md')
+    : 'raw';
   if (tool.outputText) {
     const clipped = tool.outputText.length > 4000
       ? `${tool.outputText.slice(0, 4000)}\n\n… (共 ${tool.outputText.length} 字符，点右上角「JSON」查看完整原文)`
@@ -3608,6 +3851,18 @@ function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0)
           <summary>查看原始工具返回 (${tool.outputText.length} 字符)</summary>
           <pre class="code-block light-pre" style="margin-top:6px">${escapeHtml(clipped)}</pre>
         </details>`;
+    } else if (supportsMdView) {
+      const mdDoc = renderMarkdownToolBody(tool.outputText);
+      const rangeBadge = mdDoc.lineRange ? ` · ${escapeHtml(mdDoc.lineRange)}` : '';
+      bodyHtml += `
+        <div class="code-block-wrap">
+          <div class="code-block-head">
+            <span>📖 文档内容${rangeBadge} (${tool.outputText.length} 字符)</span>
+            <button class="mini-link" data-copy-text="${escapeHtml(tool.outputText)}">复制输出</button>
+          </div>
+          <div class="tool-md-body" data-tool-fmt-pane="md"${activeToolFmt === 'md' ? '' : ' hidden'}>${mdDoc.html}</div>
+          <pre class="code-block light-pre" data-tool-fmt-pane="raw"${activeToolFmt === 'raw' ? '' : ' hidden'}>${escapeHtml(clipped)}</pre>
+        </div>`;
     } else {
       bodyHtml += `
         <div class="code-block-wrap">
@@ -3644,6 +3899,11 @@ function renderToolCard(tool, conv, stepKey, stepIndexHint = 0, renderDepth = 0)
           ${tool.badge ? `<span class="pill pill-${badgeTone}">${escapeHtml(tool.badge.text)}</span>` : ''}
         </div>
         <div class="tool-head-right">
+          ${supportsMdView ? `
+          <div class="seg-switch seg-switch-xs" role="tablist" aria-label="文档显示格式" data-tool-fmt-switch="${escapeHtml(cardId)}" data-tool-fmt-key="${escapeHtml(toolFmtKey)}">
+            <button type="button" class="seg-btn${activeToolFmt === 'md' ? ' active' : ''}" data-tool-fmt="md" role="tab" aria-selected="${activeToolFmt === 'md' ? 'true' : 'false'}" title="Markdown 渲染视图">MD</button>
+            <button type="button" class="seg-btn${activeToolFmt === 'raw' ? ' active' : ''}" data-tool-fmt="raw" role="tab" aria-selected="${activeToolFmt === 'raw' ? 'true' : 'false'}" title="原始纯文本视图">原文</button>
+          </div>` : ''}
           <span class="lat-badge ${latCls}">${formatDuration(tool.latency)}</span>
           <button class="mini-link" data-inspect-obs="${escapeHtml(tool.id)}" data-trace-id="${escapeHtml(conv.traceId)}">JSON</button>
           ${renderObsLinkHtml(conv, tool.id, '↗', 'title="定位到 Langfuse 原 Span"')}
@@ -4346,11 +4606,13 @@ function renderConversationView() {
         : '';
       const firstPreview = turn.traces[0]?.preview || turnConvs[0]?.opening?.displayText || '';
       const shortPreview = firstPreview.length > 60 ? `${firstPreview.slice(0, 60)}…` : firstPreview;
+      const turnStartTxt = formatLocalDateTime(resolveTurnStartTime(turn));
 
       blocks.push(`
         <div id="turn-section-${tIdx}" class="turn-section-divider">
           <div class="turn-section-left">
             <span class="turn-section-badge">第 ${turn.turnNum ?? tIdx + 1} 轮</span>
+            ${turnStartTxt ? `<span class="turn-section-time" title="本轮开始时间：${escapeHtml(turnStartTxt)}">🕒 ${escapeHtml(turnStartTxt)}</span>` : ''}
             ${shortPreview ? `<span class="turn-section-preview" title="${escapeHtml(firstPreview)}">${escapeHtml(shortPreview)}</span>` : ''}
           </div>
           <div class="turn-section-right">
@@ -4386,25 +4648,44 @@ function renderConversationView() {
   bindStageEvents();
 }
 
-function renderRawTreeNode(node, conv, depth = 0) {
+function renderRawTreeNode(node, conv) {
   if (!node) return '';
-  if (!state.showRawNoise && node.isNoise && node.children.length === 0) return '';
-  const pad = depth * 18;
-  const selfHtml =
-    !state.showRawNoise && node.isNoise
-      ? ''
-      : `
-      <div class="raw-node-row${node.isNoise ? ' is-noise' : ''}" style="padding-left:${pad + 8}px" data-inspect-obs="${escapeHtml(node.id)}" data-trace-id="${escapeHtml(conv.traceId)}">
+  const children = Array.isArray(node.children) ? node.children : [];
+  const hasChildren = children.length > 0;
+  const collapseKey = `${conv.traceId || ''}|${node.id || ''}`;
+  const isCollapsed = hasChildren && state.rawCollapsedIds.has(collapseKey);
+  const toolChildCount = node.type === 'GENERATION'
+    ? children.filter((ch) => ch?.type === 'TOOL').length
+    : 0;
+  const countBadgeHtml = hasChildren
+    ? `<span class="raw-tree-count">${toolChildCount > 0 && toolChildCount === children.length ? `${toolChildCount} 个工具` : `${children.length} 子项`}</span>`
+    : '';
+  const toggleHtml = hasChildren
+    ? `<button type="button" class="raw-tree-toggle" data-raw-toggle="${escapeHtml(collapseKey)}" aria-expanded="${isCollapsed ? 'false' : 'true'}" title="折叠/展开子节点">▾</button>`
+    : '<span class="raw-tree-leaf" aria-hidden="true">•</span>';
+  const rowCls = [
+    'raw-node-row',
+    node.isNoise ? 'is-noise' : '',
+    node.level === 'ERROR' ? 'is-error' : '',
+  ].filter(Boolean).join(' ');
+
+  return `
+    <li class="raw-tree-item${isCollapsed ? ' is-collapsed' : ''}" data-raw-node-key="${escapeHtml(collapseKey)}">
+      <div class="${rowCls}" data-inspect-obs="${escapeHtml(node.id)}" data-trace-id="${escapeHtml(conv.traceId)}">
+        ${toggleHtml}
         <span class="raw-type raw-type-${escapeHtml(node.type)}">${escapeHtml(node.type)}</span>
-        <strong style="font-size:12.5px">${escapeHtml(node.name)}</strong>
+        <strong class="raw-node-name">${escapeHtml(node.name)}</strong>
+        ${node.detail ? `<span class="raw-node-detail" title="${escapeHtml(node.detail)}">${escapeHtml(node.detail)}</span>` : ''}
+        ${node.badge?.text ? `<span class="pill pill-${escapeHtml(node.badge.tone || 'gray')} raw-node-badge" title="${escapeHtml(node.badge.text)}">${escapeHtml(node.badge.text)}</span>` : ''}
         ${node.model ? `<span class="pill pill-indigo">${escapeHtml(node.model)}</span>` : ''}
+        ${countBadgeHtml}
         ${node.omittedMessages > 0 ? `<span class="pill pill-gray" title="上报瘦身已省略前置历史消息条数">✂ 略过 ${node.omittedMessages} 条</span>` : ''}
         <span class="lat-badge ${node.latency >= 15 ? 'slow' : ''}">${formatDuration(node.latency)}</span>
         ${node.usage?.total ? `<span class="step-meta">Σ ${formatNumber(node.usage.total)}</span>` : ''}
         ${renderObsLinkHtml(conv, node.id, '↗', 'style="margin-left:auto"')}
-      </div>`;
-  const nextDepth = !state.showRawNoise && node.isNoise ? depth : depth + 1;
-  return selfHtml + node.children.map((ch) => renderRawTreeNode(ch, conv, nextDepth)).join('');
+      </div>
+      ${hasChildren ? `<ul class="raw-tree-children">${children.map((ch) => renderRawTreeNode(ch, conv)).join('')}</ul>` : ''}
+    </li>`;
 }
 
 function renderRawTreeView() {
@@ -4415,25 +4696,79 @@ function renderRawTreeView() {
     return;
   }
 
+  const allExpandableKeys = [];
+  const collectExpandable = (nodes, traceId) => {
+    for (const n of nodes || []) {
+      if (n?.children?.length > 0) {
+        allExpandableKeys.push(`${traceId || ''}|${n.id || ''}`);
+        collectExpandable(n.children, traceId);
+      }
+    }
+  };
+
+  const renderedConvs = convs.map((c) => {
+    const roots = buildRawDisplayTree(c.rawTree, { showNoise: state.showRawNoise, conv: c });
+    collectExpandable(roots, c.traceId);
+    const startTxt = formatLocalDateTime(c.startTime);
+    return `
+      <div style="margin-bottom:14px">
+        <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px">${escapeHtml(c.opening.roleLabel)}${startTxt ? ` · ${escapeHtml(startTxt)}` : ''} · trace=${escapeHtml(c.traceId)}</div>
+        <ul class="raw-tree-list is-root">${roots.map((r) => renderRawTreeNode(r, c)).join('')}</ul>
+      </div>`;
+  });
+
   stage.innerHTML = `
     <div class="raw-tree-wrap">
       <div class="raw-tree-toolbar">
         <strong>原始 LangGraph Span 树 (${convs.reduce((a, c) => a + c.totalObservationCount, 0)} 个节点)</strong>
-        <label class="chip-toggle">
-          <input id="chk-raw-noise" type="checkbox" ${state.showRawNoise ? 'checked' : ''} />
-          显示 0ms 中间件噪音节点 (before_model / model / model_request / tools / RunnableLambda)
-        </label>
+        <div class="raw-tree-toolbar-right">
+          ${allExpandableKeys.length > 0 ? `
+            <button type="button" id="btn-raw-expand-all" class="mini-link" title="展开所有分支">⊞ 全部展开</button>
+            <button type="button" id="btn-raw-collapse-tools" class="mini-link" title="折叠所有可展开分支（保留根节点）">⊟ 折叠子分支</button>
+          ` : ''}
+          <label class="chip-toggle">
+            <input id="chk-raw-noise" type="checkbox" ${state.showRawNoise ? 'checked' : ''} />
+            显示 0ms 中间件噪音节点 (before_model / model / model_request / tools / RunnableLambda)
+          </label>
+        </div>
       </div>
-      ${convs
-        .map(
-          (c) => `
-        <div style="margin-bottom:14px">
-          <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px">${escapeHtml(c.opening.roleLabel)} · trace=${escapeHtml(c.traceId)}</div>
-          ${renderRawTreeNode(c.rawTree, c, 0)}
-        </div>`,
-        )
-        .join('')}
+      ${renderedConvs.join('')}
     </div>`;
+
+  stage.querySelectorAll('[data-raw-toggle]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const key = btn.dataset.rawToggle;
+      const item = btn.closest('.raw-tree-item');
+      if (!key || !item) return;
+      const collapsedNow = item.classList.toggle('is-collapsed');
+      btn.setAttribute('aria-expanded', collapsedNow ? 'false' : 'true');
+      if (collapsedNow) state.rawCollapsedIds.add(key);
+      else state.rawCollapsedIds.delete(key);
+    });
+  });
+
+  document.getElementById('btn-raw-expand-all')?.addEventListener('click', () => {
+    state.rawCollapsedIds.clear();
+    stage.querySelectorAll('.raw-tree-item.is-collapsed').forEach((item) => {
+      item.classList.remove('is-collapsed');
+      const btn = item.querySelector(':scope > .raw-node-row > .raw-tree-toggle');
+      if (btn) btn.setAttribute('aria-expanded', 'true');
+    });
+  });
+
+  document.getElementById('btn-raw-collapse-tools')?.addEventListener('click', () => {
+    // Collapse all expandable nodes below root level so users see top-level steps cleanly
+    stage.querySelectorAll('.raw-tree-children .raw-tree-item').forEach((item) => {
+      const btn = item.querySelector(':scope > .raw-node-row > .raw-tree-toggle');
+      const key = btn?.dataset.rawToggle;
+      if (!btn || !key) return;
+      item.classList.add('is-collapsed');
+      btn.setAttribute('aria-expanded', 'false');
+      state.rawCollapsedIds.add(key);
+    });
+  });
 
   document.getElementById('chk-raw-noise')?.addEventListener('change', (e) => {
     state.showRawNoise = e.target.checked;
@@ -4442,8 +4777,399 @@ function renderRawTreeView() {
   bindStageEvents();
 }
 
+function resolveCurrentCompareIndices(media, mediaKeys = null) {
+  if (!media || media.length === 0) return { leftIdx: 0, rightIdx: 0 };
+  if (media.length === 1) return { leftIdx: 0, rightIdx: 0 };
+  const keys = mediaKeys || media.map((m, i) => getMediaStableKey(m, i));
+  const def = pickDefaultComparePair(media);
+  let leftIdx = def.leftIdx;
+  let rightIdx = def.rightIdx;
+  if (state.compareUserTouched) {
+    const foundLeft = state.compareLeftKey ? keys.indexOf(state.compareLeftKey) : -1;
+    const foundRight = state.compareRightKey ? keys.indexOf(state.compareRightKey) : -1;
+    leftIdx = foundLeft >= 0 ? foundLeft : Math.min(Math.max(0, state.compareLeftIdx), media.length - 1);
+    rightIdx = foundRight >= 0 ? foundRight : Math.min(Math.max(0, state.compareRightIdx), media.length - 1);
+  }
+  return { leftIdx, rightIdx };
+}
+
+function swapComparePair() {
+  const media = getAllActiveMedia();
+  if (media.length < 2) return;
+  const mediaKeys = media.map((m, i) => getMediaStableKey(m, i));
+  const { leftIdx, rightIdx } = resolveCurrentCompareIndices(media, mediaKeys);
+  state.compareUserTouched = true;
+  state.compareLeftIdx = rightIdx;
+  state.compareRightIdx = leftIdx;
+  state.compareLeftKey = mediaKeys[rightIdx] || '';
+  state.compareRightKey = mediaKeys[leftIdx] || '';
+  inlineCompareSlotLoadErr = [null, null];
+  if (state.activeView === 'gallery') {
+    renderGalleryView();
+  }
+  const lb = document.getElementById('lightbox');
+  if (lb && !lb.hidden) {
+    syncOpenLightboxItems();
+  }
+}
+
+function createCompareSliderController(
+  containerEl,
+  {
+    initialPos = 50,
+    onPosChange = null,
+    onImgLoad = null,
+    onImgError = null,
+    onRetrySlot = null,
+    onDimsChange = null,
+  } = {},
+) {
+  if (!containerEl) return null;
+  containerEl.textContent = '';
+
+  const stageEl = document.createElement('div');
+  stageEl.className = 'cmp-stage';
+  stageEl.tabIndex = 0;
+  stageEl.setAttribute('role', 'slider');
+  stageEl.setAttribute('aria-label', '双图左右滑动对比');
+  stageEl.setAttribute('aria-valuemin', '0');
+  stageEl.setAttribute('aria-valuemax', '100');
+  stageEl.style.setProperty('--ar', String(DEFAULT_COMPARE_ASPECT_RATIO));
+
+  const buildLayer = (side) => {
+    const layerEl = document.createElement('div');
+    layerEl.className = `cmp-layer cmp-layer-${side}`;
+    const imgEl = document.createElement('img');
+    imgEl.className = `cmp-img cmp-img-${side}`;
+    imgEl.alt = '';
+    imgEl.draggable = false;
+    imgEl.hidden = true;
+    const stateEl = document.createElement('div');
+    stateEl.className = `cmp-slot-state cmp-slot-state-${side}`;
+    stateEl.hidden = true;
+    layerEl.append(imgEl, stateEl);
+    return { layerEl, imgEl, stateEl };
+  };
+
+  const buildTag = (sideClass) => {
+    const tagEl = document.createElement('span');
+    tagEl.className = `cmp-tag ${sideClass}`;
+    tagEl.hidden = true;
+    const textEl = document.createElement('span');
+    textEl.className = 'cmp-tag-text';
+    const dimsEl = document.createElement('span');
+    dimsEl.className = 'cmp-tag-dims';
+    dimsEl.hidden = true;
+    tagEl.append(textEl, dimsEl);
+    return { tagEl, textEl, dimsEl };
+  };
+
+  const rightLayer = buildLayer('right');
+  const leftLayer = buildLayer('left');
+  const leftTag = buildTag('cmp-tag-l');
+  const rightTag = buildTag('cmp-tag-r');
+
+  const alignBadgeEl = document.createElement('div');
+  alignBadgeEl.className = 'cmp-align-badge';
+  alignBadgeEl.hidden = true;
+
+  const dividerEl = document.createElement('div');
+  dividerEl.className = 'cmp-divider';
+  const handleEl = document.createElement('div');
+  handleEl.className = 'cmp-handle';
+  handleEl.textContent = '⇄';
+  handleEl.title = '左右拖动对比（双击居中 50%）';
+  dividerEl.appendChild(handleEl);
+
+  stageEl.append(
+    rightLayer.layerEl,
+    leftLayer.layerEl,
+    leftTag.tagEl,
+    rightTag.tagEl,
+    alignBadgeEl,
+    dividerEl,
+  );
+  containerEl.appendChild(stageEl);
+
+  let pos = clampSliderPos(initialPos);
+  let dragging = false;
+  const slots = {
+    left: {
+      side: 'left',
+      slotIdx: 0,
+      layerEl: leftLayer.layerEl,
+      imgEl: leftLayer.imgEl,
+      stateEl: leftLayer.stateEl,
+      tag: leftTag,
+      dims: null,
+    },
+    right: {
+      side: 'right',
+      slotIdx: 1,
+      layerEl: rightLayer.layerEl,
+      imgEl: rightLayer.imgEl,
+      stateEl: rightLayer.stateEl,
+      tag: rightTag,
+      dims: null,
+    },
+  };
+
+  const applyPos = (nextPos, { notify = true } = {}) => {
+    pos = clampSliderPos(nextPos);
+    stageEl.style.setProperty('--pos', `${pos}%`);
+    stageEl.setAttribute('aria-valuenow', String(Math.round(pos)));
+    if (notify && typeof onPosChange === 'function') {
+      onPosChange(pos);
+    }
+  };
+  applyPos(pos, { notify: false });
+
+  const updateAspectAndBadges = () => {
+    const ar = computeCompareStageAspectRatio(slots.left.dims, slots.right.dims);
+    stageEl.style.setProperty('--ar', String(ar));
+    const pad = describeComparePadding(slots.left.dims, slots.right.dims);
+    leftTag.dimsEl.textContent = pad.leftText;
+    leftTag.dimsEl.hidden = !pad.leftText;
+    rightTag.dimsEl.textContent = pad.rightText;
+    rightTag.dimsEl.hidden = !pad.rightText;
+    if (pad.ready && pad.padAxis !== 'none') {
+      alignBadgeEl.textContent = pad.summary;
+      alignBadgeEl.hidden = false;
+    } else {
+      alignBadgeEl.textContent = '';
+      alignBadgeEl.hidden = true;
+    }
+    if (typeof onDimsChange === 'function') {
+      onDimsChange(pad);
+    }
+  };
+
+  const bindImgListeners = (imgEl, side) => {
+    const slot = slots[side];
+    imgEl.addEventListener('load', () => {
+      if (imgEl !== slot.imgEl) return;
+      if (imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+        slot.dims = { width: imgEl.naturalWidth, height: imgEl.naturalHeight };
+        updateAspectAndBadges();
+      }
+      if (typeof onImgLoad === 'function') {
+        onImgLoad(slot.slotIdx, imgEl);
+      }
+    });
+    imgEl.addEventListener('error', () => {
+      if (imgEl !== slot.imgEl) return;
+      slot.dims = null;
+      updateAspectAndBadges();
+      if (typeof onImgError === 'function') {
+        onImgError(slot.slotIdx, imgEl);
+      }
+    });
+  };
+  bindImgListeners(slots.left.imgEl, 'left');
+  bindImgListeners(slots.right.imgEl, 'right');
+
+  const replaceSlotImg = (side) => {
+    const slot = slots[side];
+    const freshImg = document.createElement('img');
+    freshImg.className = `cmp-img cmp-img-${side}`;
+    freshImg.alt = slot.imgEl.alt || '';
+    freshImg.draggable = false;
+    bindImgListeners(freshImg, side);
+    slot.imgEl.replaceWith(freshImg);
+    slot.imgEl = freshImg;
+    return freshImg;
+  };
+
+  const updateFromPointer = (clientX) => {
+    applyPos(computeSliderPosFromClientX(clientX, stageEl.getBoundingClientRect()));
+  };
+
+  stageEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('button, a')) return;
+    dragging = true;
+    stageEl.classList.add('is-dragging');
+    try { stageEl.setPointerCapture(e.pointerId); } catch {}
+    updateFromPointer(e.clientX);
+  });
+  stageEl.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    updateFromPointer(e.clientX);
+  });
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    stageEl.classList.remove('is-dragging');
+    try { stageEl.releasePointerCapture(e.pointerId); } catch {}
+  };
+  stageEl.addEventListener('pointerup', endDrag);
+  stageEl.addEventListener('pointercancel', endDrag);
+  stageEl.addEventListener('lostpointercapture', () => {
+    dragging = false;
+    stageEl.classList.remove('is-dragging');
+  });
+  stageEl.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button, a')) return;
+    applyPos(50);
+  });
+  stageEl.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      applyPos(pos - (e.shiftKey ? 1 : 5));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      applyPos(pos + (e.shiftKey ? 1 : 5));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      applyPos(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      applyPos(100);
+    }
+  });
+
+  const syncSlot = (
+    side,
+    {
+      label = '',
+      key = '',
+      src = '',
+      canShow = false,
+      forceReload = false,
+      statusText = '',
+      canRetry = false,
+    } = {},
+  ) => {
+    const slot = slots[side];
+    if (!slot) return;
+    slot.tag.textEl.textContent = label || '';
+    slot.tag.tagEl.title = label || '';
+    slot.tag.tagEl.hidden = !label;
+
+    if (canShow && src) {
+      const prevSrc = slot.imgEl.getAttribute('src') || '';
+      const prevKey = slot.imgEl.dataset.renderedKey || '';
+      const needReload = forceReload || prevSrc !== src || prevKey !== key;
+      if (needReload) {
+        slot.dims = null;
+        if (prevSrc === src) {
+          replaceSlotImg(side);
+        }
+        slot.imgEl.alt = label || '';
+        slot.imgEl.dataset.renderedKey = key;
+        slot.imgEl.src = src;
+        if (slot.imgEl.complete && slot.imgEl.naturalWidth > 0 && slot.imgEl.naturalHeight > 0) {
+          slot.dims = { width: slot.imgEl.naturalWidth, height: slot.imgEl.naturalHeight };
+        }
+        updateAspectAndBadges();
+      }
+      slot.imgEl.hidden = false;
+    } else {
+      slot.imgEl.removeAttribute('src');
+      delete slot.imgEl.dataset.renderedKey;
+      slot.imgEl.hidden = true;
+      if (slot.dims !== null) {
+        slot.dims = null;
+        updateAspectAndBadges();
+      }
+    }
+
+    slot.stateEl.textContent = '';
+    if (statusText) {
+      const txt = document.createElement('span');
+      txt.textContent = statusText;
+      slot.stateEl.appendChild(txt);
+      if (canRetry && typeof onRetrySlot === 'function') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'cmp-slot-retry';
+        btn.textContent = '↻ 重试';
+        btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          onRetrySlot(slot.slotIdx);
+        });
+        slot.stateEl.appendChild(btn);
+      }
+      slot.stateEl.hidden = false;
+    } else {
+      slot.stateEl.hidden = true;
+    }
+  };
+
+  const clear = () => {
+    for (const side of ['left', 'right']) {
+      const slot = slots[side];
+      slot.imgEl.removeAttribute('src');
+      delete slot.imgEl.dataset.renderedKey;
+      slot.imgEl.hidden = true;
+      slot.dims = null;
+      slot.stateEl.textContent = '';
+      slot.stateEl.hidden = true;
+      slot.tag.textEl.textContent = '';
+      slot.tag.dimsEl.textContent = '';
+      slot.tag.dimsEl.hidden = true;
+      slot.tag.tagEl.hidden = true;
+    }
+    alignBadgeEl.textContent = '';
+    alignBadgeEl.hidden = true;
+    stageEl.style.setProperty('--ar', String(DEFAULT_COMPARE_ASPECT_RATIO));
+  };
+
+  return {
+    stageEl,
+    syncSlot,
+    setPos: applyPos,
+    nudgePos: (delta) => applyPos(pos + delta),
+    getPos: () => pos,
+    clear,
+  };
+}
+
+function syncInlineCompareSlider({ forceReloadSlot = null } = {}) {
+  if (!inlineCompareSliderCtrl || !inlineCompareSliderCtrl.stageEl?.isConnected || state.activeView !== 'gallery' || state.compareViewMode !== 'slider') return;
+  const media = getAllActiveMedia();
+  if (media.length < 2) return;
+  const mediaKeys = media.map((m, i) => getMediaStableKey(m, i));
+  const { leftIdx, rightIdx } = resolveCurrentCompareIndices(media, mediaKeys);
+  const pair = [
+    { side: 'left', idx: leftIdx, m: media[leftIdx], sideLabel: '左图' },
+    { side: 'right', idx: rightIdx, m: media[rightIdx], sideLabel: '右图' },
+  ];
+  for (let slotIdx = 0; slotIdx < pair.length; slotIdx++) {
+    const { side, idx, m, sideLabel } = pair[slotIdx];
+    const key = mediaKeys[idx] || '';
+    const url = getMediaUrl(m);
+    const errState = getMediaErrorState(m);
+    const signedMid = m?.mediaId && !getDirectMediaUrl(m) ? m.mediaId : '';
+    const loadErr = inlineCompareSlotLoadErr[slotIdx];
+    const hasLoadErr = Boolean(loadErr && loadErr.key === key && loadErr.url === url);
+    const label = `${sideLabel} · #${idx + 1} · ${m?.label || m?.mediaId || '图片'}`;
+    let statusText = '';
+    let canRetry = false;
+    if (hasLoadErr) {
+      statusText = `❌ ${loadErr.message || '图片加载失败'}`;
+      canRetry = Boolean(signedMid || url);
+    } else if (!url) {
+      statusText = errState.error ? `❌ ${errState.error}` : '⏳ 加载中…';
+      canRetry = Boolean(errState.canRetry && m?.mediaId);
+    }
+    inlineCompareSliderCtrl.syncSlot(side, {
+      label,
+      key,
+      src: url,
+      canShow: Boolean(url && !hasLoadErr),
+      forceReload: forceReloadSlot === slotIdx,
+      statusText,
+      canRetry,
+    });
+  }
+}
+
 function renderGalleryView() {
   const stage = document.getElementById('stage');
+  inlineCompareSliderCtrl = null;
+  inlineCompareSlotLoadErr = [null, null];
   const media = getAllActiveMedia();
   if (media.length === 0) {
     stage.innerHTML = `<div class="state-box"><div>当前 Trace 未检测到内联媒体图片或工具产物图片。</div></div>`;
@@ -4451,15 +5177,7 @@ function renderGalleryView() {
   }
 
   const mediaKeys = media.map((m, i) => getMediaStableKey(m, i));
-  const def = pickDefaultComparePair(media);
-  let leftIdx = def.leftIdx;
-  let rightIdx = def.rightIdx;
-  if (state.compareUserTouched) {
-    const foundLeft = state.compareLeftKey ? mediaKeys.indexOf(state.compareLeftKey) : -1;
-    const foundRight = state.compareRightKey ? mediaKeys.indexOf(state.compareRightKey) : -1;
-    leftIdx = foundLeft >= 0 ? foundLeft : Math.min(state.compareLeftIdx, media.length - 1);
-    rightIdx = foundRight >= 0 ? foundRight : Math.min(media.length > 1 ? state.compareRightIdx : 0, media.length - 1);
-  }
+  const { leftIdx, rightIdx } = resolveCurrentCompareIndices(media, mediaKeys);
   state.compareLeftIdx = leftIdx;
   state.compareRightIdx = rightIdx;
   state.compareLeftKey = mediaKeys[leftIdx] || '';
@@ -4489,29 +5207,55 @@ function renderGalleryView() {
   const rightPlaceholder = rightErrState.error
     ? `❌ ${escapeHtml(rightErrState.error)}${rightErrState.canRetry ? '<div style="margin-top:4px;font-size:11px;font-weight:700;color:var(--accent)">↻ 点击重试</div>' : ''}`
     : '🖼 加载中…';
+  const cmpMode = state.compareViewMode === 'slider' ? 'slider' : 'side';
+
+  const compareBodyHtml = cmpMode === 'slider'
+    ? `
+      <div class="compare-slider-panel">
+        <div id="inline-compare-slider" class="cmp-wrap cmp-wrap-inline"></div>
+        <div class="compare-slider-footer">
+          <div class="compare-slider-footer-side"${leftUrl ? ` data-slider-meta-url="${escapeHtml(leftUrl)}" data-slider-meta-key="${escapeHtml(mediaKeys[leftIdx] || '')}"` : ''}>
+            <div class="compare-slider-footer-cap" title="${escapeHtml(leftCap)}">${escapeHtml(leftCap)}</div>
+            ${leftUrl ? renderMediaMetaBadge(leftUrl, getMediaDigest(leftM)) : ''}
+          </div>
+          <div id="inline-cmp-align-info" class="compare-slider-footer-mid">拖动滑块对比 · 双击居中</div>
+          <div class="compare-slider-footer-side is-right"${rightUrl ? ` data-slider-meta-url="${escapeHtml(rightUrl)}" data-slider-meta-key="${escapeHtml(mediaKeys[rightIdx] || '')}"` : ''}>
+            <div class="compare-slider-footer-cap" title="${escapeHtml(rightCap)}">${escapeHtml(rightCap)}</div>
+            ${rightUrl ? renderMediaMetaBadge(rightUrl, getMediaDigest(rightM)) : ''}
+          </div>
+        </div>
+      </div>`
+    : `
+      <div class="compare-grid">
+        <div class="compare-pane" data-compare-key="${escapeHtml(mediaKeys[leftIdx] || '')}"${leftSignedMid ? ` data-media-id="${escapeHtml(leftSignedMid)}"` : ''}${!leftUrl && leftM?.mediaId ? ` data-compare-slot="${escapeHtml(leftM.mediaId)}" data-compare-cap="${escapeHtml(leftCap)}" data-compare-pos="0"` : ''}${!leftUrl && leftErrState.canRetry && leftM?.mediaId ? ` data-retry-media="${escapeHtml(leftM.mediaId)}" title="点击重新加载图片"` : ''}>
+          ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="${escapeHtml(leftCap)}" data-lightbox-key="${escapeHtml(mediaKeys[leftIdx] || '')}" data-lightbox-group="compare" data-lightbox-pos="0"${leftSignedMid ? ` data-media-id="${escapeHtml(leftSignedMid)}" data-lightbox-media-id="${escapeHtml(leftSignedMid)}"` : ''} />` : `<div class="media-placeholder">${leftPlaceholder}</div>`}
+          <div class="compare-pane-cap">${escapeHtml(leftCap)}</div>
+          ${leftUrl ? renderMediaMetaBadge(leftUrl, getMediaDigest(leftM)) : ''}
+        </div>
+        <div class="compare-pane" data-compare-key="${escapeHtml(mediaKeys[rightIdx] || '')}"${rightSignedMid ? ` data-media-id="${escapeHtml(rightSignedMid)}"` : ''}${!rightUrl && rightM?.mediaId ? ` data-compare-slot="${escapeHtml(rightM.mediaId)}" data-compare-cap="${escapeHtml(rightCap)}" data-compare-pos="1"` : ''}${!rightUrl && rightErrState.canRetry && rightM?.mediaId ? ` data-retry-media="${escapeHtml(rightM.mediaId)}" title="点击重新加载图片"` : ''}>
+          ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="${escapeHtml(rightCap)}" data-lightbox-key="${escapeHtml(mediaKeys[rightIdx] || '')}" data-lightbox-group="compare" data-lightbox-pos="1"${rightSignedMid ? ` data-media-id="${escapeHtml(rightSignedMid)}" data-lightbox-media-id="${escapeHtml(rightSignedMid)}"` : ''} />` : `<div class="media-placeholder">${rightPlaceholder}</div>`}
+          <div class="compare-pane-cap">${escapeHtml(rightCap)}</div>
+          ${rightUrl ? renderMediaMetaBadge(rightUrl, getMediaDigest(rightM)) : ''}
+        </div>
+      </div>`;
 
   stage.innerHTML = `
     <div class="gallery-wrap">
       ${media.length >= 2 ? `
       <div class="compare-box">
         <div class="compare-controls">
-          <strong>⚖️ 双图并排对比</strong>
+          <strong>⚖️ 双图对比</strong>
+          <div class="seg-switch" role="tablist" aria-label="双图对比显示模式">
+            <button type="button" class="seg-btn${cmpMode === 'side' ? ' active' : ''}" data-cmp-mode="side" role="tab" aria-selected="${cmpMode === 'side' ? 'true' : 'false'}">⊞ 并排</button>
+            <button type="button" class="seg-btn${cmpMode === 'slider' ? ' active' : ''}" data-cmp-mode="slider" role="tab" aria-selected="${cmpMode === 'slider' ? 'true' : 'false'}">⇄ 滑动</button>
+          </div>
           <label>左图：<select id="sel-cmp-left">${optionsHtml(leftIdx)}</select></label>
           <label>右图：<select id="sel-cmp-right">${optionsHtml(rightIdx)}</select></label>
+          <button type="button" id="btn-cmp-swap" class="mini-link" title="互换左右图（左图为画布比例基准）">⇄ 互换</button>
           <button type="button" id="btn-cmp-reset" class="mini-link" title="重置为首图与最终交付图">↺ 首图 / 交付图</button>
+          <button type="button" id="btn-cmp-open-slider" class="mini-link" title="在大图弹窗中左右拖动滑动对比">⛶ 大图滑动对比</button>
         </div>
-        <div class="compare-grid">
-          <div class="compare-pane" data-compare-key="${escapeHtml(mediaKeys[leftIdx] || '')}"${leftSignedMid ? ` data-media-id="${escapeHtml(leftSignedMid)}"` : ''}${!leftUrl && leftM?.mediaId ? ` data-compare-slot="${escapeHtml(leftM.mediaId)}" data-compare-cap="${escapeHtml(leftCap)}" data-compare-pos="0"` : ''}${!leftUrl && leftErrState.canRetry && leftM?.mediaId ? ` data-retry-media="${escapeHtml(leftM.mediaId)}" title="点击重新加载图片"` : ''}>
-            ${leftUrl ? `<img src="${escapeHtml(leftUrl)}" data-lightbox-url="${escapeHtml(leftUrl)}" data-lightbox-cap="${escapeHtml(leftCap)}" data-lightbox-key="${escapeHtml(mediaKeys[leftIdx] || '')}" data-lightbox-group="compare" data-lightbox-pos="0"${leftSignedMid ? ` data-media-id="${escapeHtml(leftSignedMid)}" data-lightbox-media-id="${escapeHtml(leftSignedMid)}"` : ''} />` : `<div class="media-placeholder">${leftPlaceholder}</div>`}
-            <div class="compare-pane-cap">${escapeHtml(leftCap)}</div>
-            ${leftUrl ? renderMediaMetaBadge(leftUrl, getMediaDigest(leftM)) : ''}
-          </div>
-          <div class="compare-pane" data-compare-key="${escapeHtml(mediaKeys[rightIdx] || '')}"${rightSignedMid ? ` data-media-id="${escapeHtml(rightSignedMid)}"` : ''}${!rightUrl && rightM?.mediaId ? ` data-compare-slot="${escapeHtml(rightM.mediaId)}" data-compare-cap="${escapeHtml(rightCap)}" data-compare-pos="1"` : ''}${!rightUrl && rightErrState.canRetry && rightM?.mediaId ? ` data-retry-media="${escapeHtml(rightM.mediaId)}" title="点击重新加载图片"` : ''}>
-            ${rightUrl ? `<img src="${escapeHtml(rightUrl)}" data-lightbox-url="${escapeHtml(rightUrl)}" data-lightbox-cap="${escapeHtml(rightCap)}" data-lightbox-key="${escapeHtml(mediaKeys[rightIdx] || '')}" data-lightbox-group="compare" data-lightbox-pos="1"${rightSignedMid ? ` data-media-id="${escapeHtml(rightSignedMid)}" data-lightbox-media-id="${escapeHtml(rightSignedMid)}"` : ''} />` : `<div class="media-placeholder">${rightPlaceholder}</div>`}
-            <div class="compare-pane-cap">${escapeHtml(rightCap)}</div>
-            ${rightUrl ? renderMediaMetaBadge(rightUrl, getMediaDigest(rightM)) : ''}
-          </div>
-        </div>
+        ${compareBodyHtml}
       </div>` : ''}
 
       <div>
@@ -4543,6 +5287,62 @@ function renderGalleryView() {
       </div>
     </div>`;
 
+  if (media.length >= 2 && cmpMode === 'slider') {
+    const inlineSliderHost = document.getElementById('inline-compare-slider');
+    inlineCompareSliderCtrl = createCompareSliderController(inlineSliderHost, {
+      initialPos: state.compareSliderPos,
+      onPosChange: (nextPos) => {
+        state.compareSliderPos = nextPos;
+      },
+      onDimsChange: (pad) => {
+        const infoEl = document.getElementById('inline-cmp-align-info');
+        if (infoEl) {
+          infoEl.textContent = pad?.summary || '拖动滑块对比 · 双击居中';
+        }
+      },
+      onImgError: (slotIdx, imgEl) => {
+        const curMedia = getAllActiveMedia();
+        const curKeys = curMedia.map((m, i) => getMediaStableKey(m, i));
+        const curPair = resolveCurrentCompareIndices(curMedia, curKeys);
+        const targetIdx = slotIdx === 0 ? curPair.leftIdx : curPair.rightIdx;
+        const targetM = curMedia[targetIdx];
+        const targetKey = curKeys[targetIdx] || '';
+        const failedSrc = imgEl.getAttribute('src') || '';
+        inlineCompareSlotLoadErr[slotIdx] = {
+          key: targetKey,
+          url: failedSrc,
+          message: targetM?.mediaId && !getDirectMediaUrl(targetM) ? '图片加载失败（签名可能已过期）' : '图片加载失败',
+        };
+        syncInlineCompareSlider();
+      },
+      onRetrySlot: async (slotIdx) => {
+        const curMedia = getAllActiveMedia();
+        const curKeys = curMedia.map((m, i) => getMediaStableKey(m, i));
+        const curPair = resolveCurrentCompareIndices(curMedia, curKeys);
+        const targetIdx = slotIdx === 0 ? curPair.leftIdx : curPair.rightIdx;
+        const targetM = curMedia[targetIdx];
+        inlineCompareSlotLoadErr[slotIdx] = null;
+        const signedMid = targetM?.mediaId && !getDirectMediaUrl(targetM) ? targetM.mediaId : '';
+        if (signedMid) {
+          delete state.mediaMap[signedMid];
+          syncInlineCompareSlider();
+          await resolveMediaForActive([signedMid]);
+        } else {
+          syncInlineCompareSlider({ forceReloadSlot: slotIdx });
+        }
+      },
+    });
+    syncInlineCompareSlider();
+  }
+
+  stage.querySelectorAll('[data-cmp-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.cmpMode === 'slider' ? 'slider' : 'side';
+      if (state.compareViewMode === next) return;
+      state.compareViewMode = next;
+      renderGalleryView();
+    });
+  });
   document.getElementById('sel-cmp-left')?.addEventListener('change', (e) => {
     const nextIdx = Number(e.target.value);
     state.compareUserTouched = true;
@@ -4557,11 +5357,17 @@ function renderGalleryView() {
     state.compareRightKey = mediaKeys[nextIdx] || '';
     renderGalleryView();
   });
+  document.getElementById('btn-cmp-swap')?.addEventListener('click', () => {
+    swapComparePair();
+  });
   document.getElementById('btn-cmp-reset')?.addEventListener('click', () => {
     state.compareUserTouched = false;
     state.compareLeftKey = '';
     state.compareRightKey = '';
     renderGalleryView();
+  });
+  document.getElementById('btn-cmp-open-slider')?.addEventListener('click', (e) => {
+    openCompareSliderLightbox(e.currentTarget);
   });
   bindStageEvents();
 }
@@ -5024,24 +5830,18 @@ function buildCompareLightboxSlots() {
   const media = getAllActiveMedia();
   if (media.length < 2) return null;
   const mediaKeys = media.map((m, i) => getMediaStableKey(m, i));
-  const def = pickDefaultComparePair(media);
-  let leftIdx = def.leftIdx;
-  let rightIdx = def.rightIdx;
-  if (state.compareUserTouched) {
-    const foundLeft = state.compareLeftKey ? mediaKeys.indexOf(state.compareLeftKey) : -1;
-    const foundRight = state.compareRightKey ? mediaKeys.indexOf(state.compareRightKey) : -1;
-    leftIdx = foundLeft >= 0 ? foundLeft : Math.min(state.compareLeftIdx, media.length - 1);
-    rightIdx = foundRight >= 0 ? foundRight : Math.min(state.compareRightIdx, media.length - 1);
-  }
+  const { leftIdx, rightIdx } = resolveCurrentCompareIndices(media, mediaKeys);
   const makeSlot = (m, idx, sideLabel) => {
     const directSafe = getDirectMediaUrl(m);
     const url = getMediaUrl(m);
     const errState = getMediaErrorState(m);
+    const shortName = m.label || m.mediaId || '图片';
     return {
       key: mediaKeys[idx] || getMediaStableKey(m, idx),
       url: url || '',
       mediaId: m.mediaId && !directSafe ? m.mediaId : '',
-      caption: `${sideLabel} · #${idx + 1} · Step ${m.stepIndex} · ${m.label || m.mediaId || '图片'}`,
+      caption: `${sideLabel} · #${idx + 1} · Step ${m.stepIndex} · ${shortName}`,
+      shortLabel: `${sideLabel} · #${idx + 1} · ${shortName}`,
       pending: !url && !errState.error,
       error: errState.error || '',
     };
@@ -5180,24 +5980,64 @@ function findCurrentOpeningStandaloneItem(standaloneKey, resolvedMap = {}) {
   return null;
 }
 
+function carryOverLightboxTransientState(prevItem, target) {
+  if (!prevItem || !target) return;
+  if (lightboxItemIdentityKey(prevItem) !== lightboxItemIdentityKey(target)) return;
+  const sameSignedBinding =
+    Boolean(prevItem.mediaId) === Boolean(target.mediaId) && (prevItem.mediaId || '') === (target.mediaId || '');
+  if (sameSignedBinding && prevItem.renewing && !target.url && !target.error && prevItem.mediaId) {
+    target.renewing = true;
+  }
+  if (sameSignedBinding && prevItem.loadError && prevItem.loadErrorUrl && target.url === prevItem.loadErrorUrl) {
+    target.loadError = prevItem.loadError;
+    target.loadErrorUrl = prevItem.loadErrorUrl;
+  }
+  if (prevItem.verifyingVersion && target.url === prevItem.url) {
+    target.verifyingVersion = true;
+  }
+  if (prevItem.versionUnconfirmed && target.url === prevItem.url) {
+    target.versionUnconfirmed = prevItem.versionUnconfirmed;
+  }
+}
+
+function getLiveLightboxSlotItem(slotIndex = null) {
+  const lb = state.lightbox;
+  if (slotIndex !== null && slotIndex !== undefined) {
+    if (lb.scope === 'compare' && lb.items?.[slotIndex]) return lb.items[slotIndex];
+    return lb.compareItems?.[slotIndex] || null;
+  }
+  return lb.items?.[lb.index] || null;
+}
+
 function syncOpenLightboxItems(resolvedMap = {}) {
   const lb = state.lightbox;
   const prevIdx = lb.index;
   const prevItem = lb.items?.[prevIdx] || null;
+  const prevCompareItems = lb.scope === 'compare' ? lb.items : lb.compareItems;
+  const prevViewMode = lb.viewMode === 'slider' ? 'slider' : 'single';
+  const prevSliderPos = clampSliderPos(lb.sliderPos ?? state.compareSliderPos ?? 50);
   const allItems = buildResolvedAllLightboxItems({
     keepKey: lb.scope !== 'compare' ? (prevItem?.key || '') : '',
     keepMediaId: lb.scope !== 'compare' ? (prevItem?.mediaId || '') : '',
   });
   const compareItems = buildCompareLightboxSlots();
+  if (compareItems?.length >= 2 && Array.isArray(prevCompareItems)) {
+    for (let i = 0; i < 2; i++) {
+      carryOverLightboxTransientState(prevCompareItems[i], compareItems[i]);
+    }
+  }
   lb.allItems = allItems;
   lb.compareItems = compareItems;
 
   let nextScope = lb.scope;
+  let nextViewMode = prevViewMode;
   let nextItems;
-  if (nextScope === 'compare' && compareItems?.length >= 2) {
+  if ((nextScope === 'compare' || nextViewMode === 'slider') && compareItems?.length >= 2) {
+    nextScope = 'compare';
     nextItems = [...compareItems];
   } else {
     nextScope = 'all';
+    nextViewMode = 'single';
     nextItems = [...allItems];
   }
 
@@ -5241,18 +6081,8 @@ function syncOpenLightboxItems(resolvedMap = {}) {
         );
       }
     }
-    if (nextIdx >= 0 && nextItems[nextIdx]) {
-      const target = nextItems[nextIdx];
-      if (lightboxItemIdentityKey(prevItem) === lightboxItemIdentityKey(target)) {
-        const sameSignedBinding = Boolean(prevItem.mediaId) === Boolean(target.mediaId) && (prevItem.mediaId || '') === (target.mediaId || '');
-        if (sameSignedBinding && prevItem.renewing && !target.url && !target.error && prevItem.mediaId) {
-          target.renewing = true;
-        }
-        if (sameSignedBinding && prevItem.loadError && prevItem.loadErrorUrl && target.url === prevItem.loadErrorUrl) {
-          target.loadError = prevItem.loadError;
-          target.loadErrorUrl = prevItem.loadErrorUrl;
-        }
-      }
+    if (nextIdx >= 0 && nextItems[nextIdx] && nextScope !== 'compare') {
+      carryOverLightboxTransientState(prevItem, nextItems[nextIdx]);
     }
   }
 
@@ -5262,14 +6092,15 @@ function syncOpenLightboxItems(resolvedMap = {}) {
   }
 
   lb.scope = nextScope;
+  lb.viewMode = nextViewMode;
+  lb.sliderPos = prevSliderPos;
   lb.items = nextItems;
   lb.index = nextIdx >= 0 ? nextIdx : Math.min(Math.max(0, prevIdx), nextItems.length - 1);
   renderLightboxCurrent();
 }
 
-async function retryLightboxCurrentImage() {
-  const lb = state.lightbox;
-  const cur = lb.items?.[lb.index];
+async function retryLightboxCurrentImage(slotIndex = null) {
+  const cur = getLiveLightboxSlotItem(slotIndex);
   if (!cur) return;
   const myOpenSeq = state.lightboxOpenSeq;
   const budgetKey = lightboxItemIdentityKey(cur) || cur.mediaId;
@@ -5285,7 +6116,7 @@ async function retryLightboxCurrentImage() {
     renderLightboxCurrent();
     await resolveMediaForActive([targetMid]);
     const lbEl = document.getElementById('lightbox');
-    const liveCur = state.lightbox.items?.[state.lightbox.index];
+    const liveCur = getLiveLightboxSlotItem(slotIndex);
     if (myOpenSeq !== state.lightboxOpenSeq || !lbEl || lbEl.hidden || !liveCur) return;
     if (lightboxItemIdentityKey(liveCur) !== expectedKey) return;
     // Guard against signed->direct URL transitions during in-flight renewal: only mutate if still bound to this signed mediaId
@@ -5315,7 +6146,11 @@ async function retryLightboxCurrentImage() {
       try { URL.revokeObjectURL(state.lightboxBlobUrlByKey.get(blobCacheKey)); } catch {}
       state.lightboxBlobUrlByKey.delete(blobCacheKey);
     }
-    renderLightboxCurrent({ forceReload: true });
+    if (slotIndex !== null && slotIndex !== undefined) {
+      renderLightboxCurrent({ forceReloadSlot: slotIndex });
+    } else {
+      renderLightboxCurrent({ forceReload: true });
+    }
   }
 }
 
@@ -5349,7 +6184,7 @@ function isStandardSha256Digest(d) {
   return /^[0-9a-f]{64}$/i.test(d) || /^[A-Za-z0-9+/]{43}=$/.test(d);
 }
 
-function fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDigest) {
+function fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDigest, slotIndex = null) {
   const myOpenSeq = state.lightboxOpenSeq;
   const blobCacheKey = `${safeRawUrl}|${curDigest}`;
   cur.verifyingVersion = true;
@@ -5372,7 +6207,7 @@ function fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDige
       }
       const blobUrl = URL.createObjectURL(blob);
       const lbEl = document.getElementById('lightbox');
-      const liveCur = state.lightbox.items?.[state.lightbox.index];
+      const liveCur = getLiveLightboxSlotItem(slotIndex);
       if (
         myOpenSeq !== state.lightboxOpenSeq ||
         !lbEl ||
@@ -5395,7 +6230,7 @@ function fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDige
       renderLightboxCurrent();
     } catch (err) {
       const lbEl = document.getElementById('lightbox');
-      const liveCur = state.lightbox.items?.[state.lightbox.index];
+      const liveCur = getLiveLightboxSlotItem(slotIndex);
       if (
         myOpenSeq !== state.lightboxOpenSeq ||
         !lbEl ||
@@ -5423,20 +6258,12 @@ function replaceLightboxImageElement(imgEl) {
   return freshImg;
 }
 
-function renderLightboxCurrent({ forceReload = false } = {}) {
-  const lb = state.lightbox;
-  const items = lb.items || [];
-  if (items.length === 0) return;
-  const idx = ((lb.index % items.length) + items.length) % items.length;
-  lb.index = idx;
-  const cur = items[idx];
-
-  const safeRawUrl = safeHttpHref(cur.url);
+function resolveLightboxItemDisplay(cur, slotIndex = null) {
+  const safeRawUrl = safeHttpHref(cur?.url);
   const curRenderKey = lightboxItemIdentityKey(cur);
   const curDigest = extractKeyHash(curRenderKey);
-  let imgEl = document.getElementById('lightbox-img');
-  const hasLoadErr = Boolean(cur.loadError && cur.loadErrorUrl === safeRawUrl);
-  const hasVersionErr = Boolean(cur.versionUnconfirmed);
+  const hasLoadErr = Boolean(cur?.loadError && cur.loadErrorUrl === safeRawUrl);
+  const hasVersionErr = Boolean(cur?.versionUnconfirmed);
   const prevSeenHash = safeRawUrl ? (state.lightboxUrlLastHash.get(safeRawUrl) || '') : '';
   const sameUrlDigestChanged = Boolean(safeRawUrl && curDigest && prevSeenHash && prevSeenHash !== curDigest);
   const blobCacheKey = safeRawUrl && curDigest ? `${safeRawUrl}|${curDigest}` : '';
@@ -5444,30 +6271,191 @@ function renderLightboxCurrent({ forceReload = false } = {}) {
   const needVerifiedBypass = Boolean(
     safeRawUrl &&
     !hasLoadErr &&
-    !cur.renewing &&
+    !cur?.renewing &&
     !hasVersionErr &&
     sameUrlDigestChanged &&
     !verifiedBlobUrl,
   );
-  if (needVerifiedBypass && !cur.verifyingVersion) {
-    fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDigest);
+  if (needVerifiedBypass && !cur?.verifyingVersion) {
+    fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDigest, slotIndex);
   }
   const displaySrc = verifiedBlobUrl || safeRawUrl;
-  const canShowImg = Boolean(displaySrc && !hasLoadErr && !cur.renewing && !cur.verifyingVersion && !hasVersionErr);
-  if (canShowImg) {
+  const canShowImg = Boolean(displaySrc && !hasLoadErr && !cur?.renewing && !cur?.verifyingVersion && !hasVersionErr);
+  const statusText = cur?.renewing
+    ? '⏳ 正在重新获取图片签名…'
+    : cur?.verifyingVersion
+      ? '⏳ 正在绕过缓存加载新版图片…'
+      : hasVersionErr
+        ? `⚠ 版本未确认：${cur.versionUnconfirmed}`
+        : hasLoadErr
+          ? `❌ ${cur.loadError}`
+          : !safeRawUrl
+            ? (cur?.error ? `❌ ${cur.error}` : '⏳ 正在加载图片…')
+            : '';
+  const canRetry = Boolean(
+    (hasLoadErr && (cur?.mediaId || safeRawUrl)) ||
+    (hasVersionErr && safeRawUrl) ||
+    (!safeRawUrl && cur?.error && cur?.mediaId),
+  );
+  return {
+    safeRawUrl,
+    curRenderKey,
+    curDigest,
+    hasLoadErr,
+    hasVersionErr,
+    displaySrc,
+    canShowImg,
+    statusText,
+    canRetry,
+  };
+}
+
+function ensureLightboxCompareSlider() {
+  if (lightboxCompareSliderCtrl) return lightboxCompareSliderCtrl;
+  const host = document.getElementById('lightbox-compare-slider');
+  if (!host) return null;
+  lightboxCompareSliderCtrl = createCompareSliderController(host, {
+    initialPos: state.lightbox.sliderPos ?? state.compareSliderPos ?? 50,
+    onPosChange: (nextPos) => {
+      state.lightbox.sliderPos = nextPos;
+      state.compareSliderPos = nextPos;
+    },
+    onImgLoad: (slotIdx) => {
+      handleLightboxSlotImgLoad(slotIdx);
+    },
+    onImgError: (slotIdx, imgEl) => {
+      handleLightboxSlotImgError(slotIdx, imgEl);
+    },
+    onRetrySlot: (slotIdx) => {
+      void retryLightboxCurrentImage(slotIdx);
+    },
+  });
+  return lightboxCompareSliderCtrl;
+}
+
+function renderLightboxCurrent({ forceReload = false, forceReloadSlot = null } = {}) {
+  const lb = state.lightbox;
+  const items = lb.items || [];
+  const imgWrapEl = document.querySelector('#lightbox .lightbox-img-wrap');
+  const innerEl = document.querySelector('#lightbox .lightbox-inner');
+  const sliderWrapEl = document.getElementById('lightbox-compare-slider');
+  const swapBtn = document.getElementById('btn-lightbox-swap');
+  const sliderBtn = document.getElementById('btn-lightbox-slider');
+  const scopeBtn = document.getElementById('btn-lightbox-scope');
+  const openRawEl = document.getElementById('lightbox-open-raw');
+  const counter = document.getElementById('lightbox-counter');
+  const prevBtn = document.getElementById('btn-lightbox-prev');
+  const nextBtn = document.getElementById('btn-lightbox-next');
+  const capEl = document.getElementById('lightbox-caption');
+
+  const canSlider = Boolean(lb.compareItems?.length >= 2);
+  const isSliderMode = Boolean(lb.viewMode === 'slider' && canSlider);
+
+  if (isSliderMode) {
+    lb.scope = 'compare';
+    lb.items = lb.compareItems;
+    const leftItem = lb.compareItems[0];
+    const rightItem = lb.compareItems[1];
+    const imgEl = document.getElementById('lightbox-img');
+    if (imgEl) {
+      imgEl.removeAttribute('src');
+      delete imgEl.dataset.renderedKey;
+      imgEl.hidden = true;
+    }
+    imgWrapEl?.classList.add('is-slider-mode');
+    innerEl?.classList.add('is-slider-mode');
+    if (sliderWrapEl) sliderWrapEl.hidden = false;
+
+    const ctrl = ensureLightboxCompareSlider();
+    if (ctrl) {
+      ctrl.setPos(clampSliderPos(lb.sliderPos ?? state.compareSliderPos ?? 50), { notify: false });
+      const leftDisplay = resolveLightboxItemDisplay(leftItem, 0);
+      const rightDisplay = resolveLightboxItemDisplay(rightItem, 1);
+      if (leftDisplay.canShowImg && leftDisplay.safeRawUrl && leftDisplay.curDigest) {
+        state.lightboxUrlLastHash.set(leftDisplay.safeRawUrl, leftDisplay.curDigest);
+      }
+      if (rightDisplay.canShowImg && rightDisplay.safeRawUrl && rightDisplay.curDigest) {
+        state.lightboxUrlLastHash.set(rightDisplay.safeRawUrl, rightDisplay.curDigest);
+      }
+      ctrl.syncSlot('left', {
+        label: leftItem.shortLabel || leftItem.caption || '左图',
+        key: leftDisplay.curRenderKey,
+        src: leftDisplay.displaySrc,
+        canShow: leftDisplay.canShowImg,
+        forceReload: forceReload || forceReloadSlot === 0,
+        statusText: leftDisplay.statusText,
+        canRetry: leftDisplay.canRetry,
+      });
+      ctrl.syncSlot('right', {
+        label: rightItem.shortLabel || rightItem.caption || '右图',
+        key: rightDisplay.curRenderKey,
+        src: rightDisplay.displaySrc,
+        canShow: rightDisplay.canShowImg,
+        forceReload: forceReload || forceReloadSlot === 1,
+        statusText: rightDisplay.statusText,
+        canRetry: rightDisplay.canRetry,
+      });
+    }
+
+    const leftShort = leftItem.shortLabel || leftItem.caption || '左图';
+    const rightShort = rightItem.shortLabel || rightItem.caption || '右图';
+    const sliderCapText = `${leftShort}  ⇄  ${rightShort}`;
+    capEl.textContent = sliderCapText;
+    capEl.title = `${leftItem.caption || leftShort}\n⇄\n${rightItem.caption || rightShort}`;
+
+    counter.textContent = '⇄ 滑动对比';
+    counter.hidden = false;
+    prevBtn.hidden = true;
+    nextBtn.hidden = true;
+    if (openRawEl) {
+      openRawEl.removeAttribute('href');
+      openRawEl.hidden = true;
+    }
+    if (swapBtn) swapBtn.hidden = false;
+    if (sliderBtn) {
+      sliderBtn.hidden = false;
+      sliderBtn.classList.add('accent');
+      sliderBtn.textContent = '🖼 切回单图';
+      sliderBtn.title = '切回单图左右翻页模式';
+    }
+    if (scopeBtn) {
+      const canToggleScope = Boolean(lb.allItems?.length > 2);
+      scopeBtn.hidden = !canToggleScope;
+      if (canToggleScope) {
+        scopeBtn.textContent = `当前：双图对比 (切到全部 ${lb.allItems.length} 张)`;
+      }
+    }
+    return;
+  }
+
+  lb.viewMode = 'single';
+  imgWrapEl?.classList.remove('is-slider-mode');
+  innerEl?.classList.remove('is-slider-mode');
+  if (sliderWrapEl) sliderWrapEl.hidden = true;
+  lightboxCompareSliderCtrl?.clear();
+  if (swapBtn) swapBtn.hidden = true;
+
+  if (items.length === 0) return;
+  const idx = ((lb.index % items.length) + items.length) % items.length;
+  lb.index = idx;
+  const cur = items[idx];
+
+  let imgEl = document.getElementById('lightbox-img');
+  const disp = resolveLightboxItemDisplay(cur, null);
+  if (disp.canShowImg) {
     const prevSrc = imgEl.getAttribute('src') || '';
     const prevRenderKey = imgEl.dataset.renderedKey || '';
-    const needReload = forceReload || prevSrc !== displaySrc || prevRenderKey !== curRenderKey;
+    const needReload = forceReload || prevSrc !== disp.displaySrc || prevRenderKey !== disp.curRenderKey;
     if (needReload) {
-      if (prevSrc === displaySrc) {
+      if (prevSrc === disp.displaySrc) {
         // Same URL for a new version key (or manual reload): replace the <img> element so the browser reloads without mutating signed URLs
         imgEl = replaceLightboxImageElement(imgEl);
       }
-      imgEl.dataset.renderedKey = curRenderKey;
-      imgEl.src = displaySrc;
+      imgEl.dataset.renderedKey = disp.curRenderKey;
+      imgEl.src = disp.displaySrc;
     }
-    if (safeRawUrl && curDigest) {
-      state.lightboxUrlLastHash.set(safeRawUrl, curDigest);
+    if (disp.safeRawUrl && disp.curDigest) {
+      state.lightboxUrlLastHash.set(disp.safeRawUrl, disp.curDigest);
     }
     imgEl.hidden = false;
   } else {
@@ -5475,28 +6463,13 @@ function renderLightboxCurrent({ forceReload = false } = {}) {
     delete imgEl.dataset.renderedKey;
     imgEl.hidden = true;
   }
-  const lbMeta = getMediaMetaForUrl(safeRawUrl, curDigest);
+  const lbMeta = getMediaMetaForUrl(disp.safeRawUrl, disp.curDigest);
   const lbMetaTxt = lbMeta?.displayShort ? `  ·  ${lbMeta.displayKind === 'workflow' ? '⚙' : '🧩'} ${lbMeta.displayShort}` : '';
-  const stateSuffix = cur.renewing
-    ? '  ·  ⏳ 正在重新获取图片签名…'
-    : cur.verifyingVersion
-      ? '  ·  ⏳ 正在绕过缓存加载新版图片…'
-      : hasVersionErr
-        ? `  ·  ⚠ 版本未确认：${cur.versionUnconfirmed}`
-        : hasLoadErr
-          ? `  ·  ❌ ${cur.loadError}`
-          : !safeRawUrl
-            ? (cur.error ? `  ·  ❌ ${cur.error}` : '  ·  ⏳ 正在加载图片…')
-            : '';
-  const capEl = document.getElementById('lightbox-caption');
+  const stateSuffix = disp.statusText ? `  ·  ${disp.statusText}` : '';
   capEl.textContent = '';
+  capEl.title = `${cur.caption || ''}${lbMetaTxt}`;
   capEl.appendChild(document.createTextNode(`${cur.caption || ''}${lbMetaTxt}${stateSuffix}`));
-  const canRetryLb = Boolean(
-    (hasLoadErr && (cur.mediaId || safeRawUrl)) ||
-    (hasVersionErr && safeRawUrl) ||
-    (!safeRawUrl && cur.error && cur.mediaId),
-  );
-  if (canRetryLb) {
+  if (disp.canRetry) {
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.id = 'btn-lightbox-retry';
@@ -5510,10 +6483,9 @@ function renderLightboxCurrent({ forceReload = false } = {}) {
     capEl.appendChild(retryBtn);
   }
 
-  const openRawEl = document.getElementById('lightbox-open-raw');
   if (openRawEl) {
-    if (safeRawUrl) {
-      openRawEl.href = safeRawUrl;
+    if (disp.safeRawUrl) {
+      openRawEl.href = disp.safeRawUrl;
       openRawEl.hidden = false;
     } else {
       openRawEl.removeAttribute('href');
@@ -5521,16 +6493,18 @@ function renderLightboxCurrent({ forceReload = false } = {}) {
     }
   }
 
-  const counter = document.getElementById('lightbox-counter');
-  const prevBtn = document.getElementById('btn-lightbox-prev');
-  const nextBtn = document.getElementById('btn-lightbox-next');
   const multi = items.length > 1;
   counter.textContent = `${idx + 1} / ${items.length}`;
   counter.hidden = !multi;
   prevBtn.hidden = !multi;
   nextBtn.hidden = !multi;
 
-  const scopeBtn = document.getElementById('btn-lightbox-scope');
+  if (sliderBtn) {
+    sliderBtn.hidden = !canSlider;
+    sliderBtn.classList.remove('accent');
+    sliderBtn.textContent = '⇄ 滑动对比';
+    sliderBtn.title = '切换到左右拖动滑块对比双图';
+  }
   if (scopeBtn) {
     const canToggleScope = Boolean(lb.compareItems?.length >= 2 && lb.allItems?.length > 2);
     scopeBtn.hidden = !canToggleScope;
@@ -5543,8 +6517,28 @@ function renderLightboxCurrent({ forceReload = false } = {}) {
 }
 
 function stepLightbox(delta) {
+  if (state.lightbox.viewMode === 'slider') return;
   if (!state.lightbox.items || state.lightbox.items.length <= 1) return;
   state.lightbox.index += delta;
+  renderLightboxCurrent();
+}
+
+function toggleLightboxSliderMode() {
+  const lb = state.lightbox;
+  if (!lb.compareItems || lb.compareItems.length < 2) return;
+  if (lb.viewMode === 'slider') {
+    lb.viewMode = 'single';
+    lb.scope = 'compare';
+    lb.items = [...lb.compareItems];
+    lb.index = lb.index === 0 || lb.index === 1 ? lb.index : 0;
+  } else {
+    lb.standaloneKey = '';
+    lb.scope = 'compare';
+    lb.items = [...lb.compareItems];
+    lb.index = lb.index === 0 || lb.index === 1 ? lb.index : 0;
+    lb.viewMode = 'slider';
+    lb.sliderPos = clampSliderPos(lb.sliderPos ?? state.compareSliderPos ?? 50);
+  }
   renderLightboxCurrent();
 }
 
@@ -5555,9 +6549,11 @@ function toggleLightboxScope() {
   lb.standaloneKey = '';
   if (lb.scope === 'compare') {
     lb.scope = 'all';
+    lb.viewMode = 'single';
     lb.items = lb.allItems;
   } else {
     lb.scope = 'compare';
+    lb.viewMode = 'single';
     lb.items = lb.compareItems;
   }
   let found = cur?.key ? lb.items.findIndex((it) => it.key === cur.key) : -1;
@@ -5571,7 +6567,42 @@ function toggleLightboxScope() {
   renderLightboxCurrent();
 }
 
-function openLightbox(url, caption, { group = 'all', pos = -1, mediaId = '', key = '', triggerEl = null } = {}) {
+function openCompareSliderLightbox(triggerEl = null) {
+  const compareItems = buildCompareLightboxSlots();
+  if (!compareItems || compareItems.length < 2) {
+    showToast('至少需要 2 张图片才能使用滑动对比');
+    return;
+  }
+  const lbEl = document.getElementById('lightbox');
+  const wasHidden = lbEl ? lbEl.hidden : true;
+  if (wasHidden) {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusOrigin = triggerEl instanceof HTMLElement ? triggerEl : active;
+    state.lightboxReturnFocusEl = active || focusOrigin;
+    state.lightboxReturnFocusId = focusOrigin?.id || active?.id || '';
+    state.lightboxReturnFocusSelector = focusOrigin?.id ? `#${CSS.escape(focusOrigin.id)}` : '#btn-cmp-open-slider';
+  }
+  const allItems = buildResolvedAllLightboxItems();
+  state.lightboxOpenSeq++;
+  state.lightbox = {
+    items: [...compareItems],
+    index: 0,
+    scope: 'compare',
+    viewMode: 'slider',
+    sliderPos: clampSliderPos(state.compareSliderPos ?? 50),
+    standaloneKey: '',
+    compareItems,
+    allItems,
+  };
+  renderLightboxCurrent();
+  if (lbEl) lbEl.hidden = false;
+  syncModalInert();
+  if (wasHidden) {
+    document.getElementById('btn-close-lightbox')?.focus({ preventScroll: true });
+  }
+}
+
+function openLightbox(url, caption, { group = 'all', pos = -1, mediaId = '', key = '', triggerEl = null, viewMode = 'single' } = {}) {
   const safeUrl = safeHttpHref(url);
   if (!safeUrl) return;
   const lbEl = document.getElementById('lightbox');
@@ -5649,8 +6680,18 @@ function openLightbox(url, caption, { group = 'all', pos = -1, mediaId = '', key
     }
   }
 
+  const nextViewMode = viewMode === 'slider' && compareItems?.length >= 2 ? 'slider' : 'single';
   state.lightboxOpenSeq++;
-  state.lightbox = { items, index, scope, standaloneKey, compareItems, allItems };
+  state.lightbox = {
+    items: nextViewMode === 'slider' ? [...compareItems] : items,
+    index: nextViewMode === 'slider' ? 0 : index,
+    scope: nextViewMode === 'slider' ? 'compare' : scope,
+    viewMode: nextViewMode,
+    sliderPos: clampSliderPos(state.compareSliderPos ?? 50),
+    standaloneKey: nextViewMode === 'slider' ? '' : standaloneKey,
+    compareItems,
+    allItems,
+  };
   renderLightboxCurrent();
   if (lbEl) lbEl.hidden = false;
   syncModalInert();
@@ -5664,12 +6705,18 @@ function closeLightbox() {
   if (!lbEl || lbEl.hidden) return;
   state.lightboxOpenSeq++;
   lbEl.hidden = true;
+  state.lightbox.viewMode = 'single';
   const imgEl = document.getElementById('lightbox-img');
   if (imgEl) {
     imgEl.removeAttribute('src');
     delete imgEl.dataset.renderedKey;
     imgEl.hidden = true;
   }
+  const sliderWrapEl = document.getElementById('lightbox-compare-slider');
+  if (sliderWrapEl) sliderWrapEl.hidden = true;
+  lightboxCompareSliderCtrl?.clear();
+  document.querySelector('#lightbox .lightbox-img-wrap')?.classList.remove('is-slider-mode');
+  document.querySelector('#lightbox .lightbox-inner')?.classList.remove('is-slider-mode');
   revokeAllLightboxBlobUrls();
   state.lightboxAutoRenewTried.clear();
   syncModalInert();
@@ -5756,6 +6803,32 @@ function bindStageEvents() {
     });
   });
 
+  // Tool Markdown / Raw format switch (SKILL.md / Markdown read_file cards)
+  stage.querySelectorAll('[data-tool-fmt-switch]').forEach((sw) => {
+    const cardId = sw.dataset.toolFmtSwitch;
+    const fmtKey = sw.dataset.toolFmtKey || '';
+    sw.querySelectorAll('[data-tool-fmt]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const mode = btn.dataset.toolFmt === 'raw' ? 'raw' : 'md';
+        if (fmtKey) state.toolOutputFmtByKey.set(fmtKey, mode);
+        sw.querySelectorAll('[data-tool-fmt]').forEach((b) => {
+          const isActive = b.dataset.toolFmt === mode;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        });
+        const bodyEl = cardId ? document.getElementById(cardId) : null;
+        if (bodyEl) {
+          bodyEl.hidden = false;
+          bodyEl.querySelectorAll(':scope > .code-block-wrap > [data-tool-fmt-pane]').forEach((pane) => {
+            pane.hidden = pane.dataset.toolFmtPane !== mode;
+          });
+        }
+      });
+    });
+  });
+
   // Copy buttons
   stage.querySelectorAll('[data-copy-text]').forEach(bindCopyButton);
 
@@ -5771,7 +6844,8 @@ function bindStageEvents() {
   // Raw observation JSON inspector
   stage.querySelectorAll('[data-inspect-obs]').forEach((el) => {
     el.addEventListener('click', async (e) => {
-      if (e.target.closest('a')) return;
+      const innerCtrl = e.target.closest('a, button');
+      if (innerCtrl && innerCtrl !== el) return;
       e.stopPropagation();
       const traceId = el.dataset.traceId;
       const obsId = el.dataset.inspectObs;
@@ -6295,6 +7369,14 @@ function bindGlobalUiEvents() {
     e.stopPropagation();
     stepLightbox(1);
   });
+  document.getElementById('btn-lightbox-swap')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    swapComparePair();
+  });
+  document.getElementById('btn-lightbox-slider')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleLightboxSliderMode();
+  });
   document.getElementById('btn-lightbox-scope')?.addEventListener('click', (e) => {
     e.stopPropagation();
     toggleLightboxScope();
@@ -6310,15 +7392,27 @@ function bindGlobalUiEvents() {
   document.addEventListener('keydown', (e) => {
     const lb = document.getElementById('lightbox');
     if (lb && !lb.hidden) {
-      if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        stepLightbox(-1);
-        return;
-      }
-      if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        stepLightbox(1);
-        return;
+      if (state.lightbox.viewMode === 'slider' && lightboxCompareSliderCtrl) {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+          if (e.defaultPrevented) return;
+          e.preventDefault();
+          if (e.key === 'ArrowLeft') lightboxCompareSliderCtrl.nudgePos(e.shiftKey ? -1 : -5);
+          else if (e.key === 'ArrowRight') lightboxCompareSliderCtrl.nudgePos(e.shiftKey ? 1 : 5);
+          else if (e.key === 'Home') lightboxCompareSliderCtrl.setPos(0);
+          else if (e.key === 'End') lightboxCompareSliderCtrl.setPos(100);
+          return;
+        }
+      } else {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          stepLightbox(-1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          stepLightbox(1);
+          return;
+        }
       }
     }
     if (e.key === 'Escape') {
@@ -6334,76 +7428,83 @@ function bindGlobalUiEvents() {
   });
 }
 
+function handleLightboxSlotImgLoad(slotIndex = null) {
+  const lbEl = document.getElementById('lightbox');
+  if (!lbEl || lbEl.hidden) return;
+  const cur = getLiveLightboxSlotItem(slotIndex);
+  if (!cur) return;
+  const budgetKey = lightboxItemIdentityKey(cur) || cur.mediaId;
+  if (budgetKey) state.lightboxAutoRenewTried.delete(budgetKey);
+}
+
+function handleLightboxSlotImgError(slotIndex = null, imgEl = null) {
+  const lbEl = document.getElementById('lightbox');
+  if (!lbEl || lbEl.hidden) return;
+  const cur = getLiveLightboxSlotItem(slotIndex);
+  if (!cur) return;
+  const failedSrc = safeHttpHref(imgEl?.getAttribute('src') || '');
+  const curUrl = safeHttpHref(cur.url);
+  if (!failedSrc || failedSrc !== curUrl) return;
+  const myOpenSeq = state.lightboxOpenSeq;
+  const expectedKey = lightboxItemIdentityKey(cur);
+  const budgetKey = expectedKey || cur.mediaId;
+  if (cur.mediaId && budgetKey && !state.lightboxAutoRenewTried.has(budgetKey)) {
+    state.lightboxAutoRenewTried.add(budgetKey);
+    cur.renewing = true;
+    cur.loadError = '';
+    cur.loadErrorUrl = '';
+    renderLightboxCurrent();
+    const targetMid = cur.mediaId;
+    void resolveMediaForActive([targetMid]).then(() => {
+      if (myOpenSeq !== state.lightboxOpenSeq || lbEl.hidden) return;
+      const liveCur = getLiveLightboxSlotItem(slotIndex);
+      if (!liveCur) return;
+      if (lightboxItemIdentityKey(liveCur) !== expectedKey) return;
+      // Guard against signed->direct URL transitions during in-flight renewal: only mutate if still bound to this signed mediaId
+      if (!liveCur.mediaId || liveCur.mediaId !== targetMid) return;
+      liveCur.renewing = false;
+      const rawLatest = state.mediaMap[targetMid];
+      const latest = rawLatest && domKeyMatchesVersionHash(liveCur.key || '', rawLatest.versionHash) ? rawLatest : null;
+      if (latest?.url && latest.url !== failedSrc) {
+        liveCur.url = latest.url;
+        liveCur.error = '';
+        liveCur.loadError = '';
+        liveCur.loadErrorUrl = '';
+      } else if (latest?.error) {
+        liveCur.url = '';
+        liveCur.error = latest.error;
+        liveCur.loadError = '';
+        liveCur.loadErrorUrl = '';
+      } else if (state.mediaConflictingIds?.has(targetMid) && !safeHttpHref(liveCur.url)) {
+        liveCur.url = '';
+        liveCur.error = '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析';
+        liveCur.loadError = '';
+        liveCur.loadErrorUrl = '';
+      } else {
+        liveCur.loadError = '图片加载失败（签名可能已过期）';
+        liveCur.loadErrorUrl = latest?.url || curUrl;
+      }
+      if (myOpenSeq === state.lightboxOpenSeq && !lbEl.hidden && getLiveLightboxSlotItem(slotIndex) === liveCur) {
+        renderLightboxCurrent();
+      }
+    });
+    return;
+  }
+  cur.loadError = cur.mediaId ? '图片加载失败（签名可能已过期）' : '图片加载失败';
+  cur.loadErrorUrl = curUrl;
+  renderLightboxCurrent();
+}
+
 function bindLightboxImgEvents(imgEl) {
   if (!imgEl || imgEl.dataset.lbImgBound === '1') return;
   imgEl.dataset.lbImgBound = '1';
   imgEl.addEventListener('load', () => {
     if (imgEl !== document.getElementById('lightbox-img')) return;
-    const lbEl = document.getElementById('lightbox');
-    if (!lbEl || lbEl.hidden) return;
-    const cur = state.lightbox.items?.[state.lightbox.index];
-    if (!cur) return;
-    const budgetKey = lightboxItemIdentityKey(cur) || cur.mediaId;
-    if (budgetKey) state.lightboxAutoRenewTried.delete(budgetKey);
+    handleLightboxSlotImgLoad(null);
   });
   imgEl.addEventListener('error', () => {
     if (imgEl !== document.getElementById('lightbox-img')) return;
-    const lbEl = document.getElementById('lightbox');
-    if (!lbEl || lbEl.hidden) return;
-    const lb = state.lightbox;
-    const cur = lb.items?.[lb.index];
-    if (!cur) return;
-    const failedSrc = safeHttpHref(imgEl.getAttribute('src') || '');
-    const curUrl = safeHttpHref(cur.url);
-    if (!failedSrc || failedSrc !== curUrl) return;
-    const myOpenSeq = state.lightboxOpenSeq;
-    const expectedKey = lightboxItemIdentityKey(cur);
-    const budgetKey = expectedKey || cur.mediaId;
-    if (cur.mediaId && budgetKey && !state.lightboxAutoRenewTried.has(budgetKey)) {
-      state.lightboxAutoRenewTried.add(budgetKey);
-      cur.renewing = true;
-      cur.loadError = '';
-      cur.loadErrorUrl = '';
-      renderLightboxCurrent();
-      const targetMid = cur.mediaId;
-      void resolveMediaForActive([targetMid]).then(() => {
-        if (myOpenSeq !== state.lightboxOpenSeq || lbEl.hidden) return;
-        const liveCur = state.lightbox.items?.[state.lightbox.index];
-        if (!liveCur) return;
-        if (lightboxItemIdentityKey(liveCur) !== expectedKey) return;
-        // Guard against signed->direct URL transitions during in-flight renewal: only mutate if still bound to this signed mediaId
-        if (!liveCur.mediaId || liveCur.mediaId !== targetMid) return;
-        liveCur.renewing = false;
-        const rawLatest = state.mediaMap[targetMid];
-        const latest = rawLatest && domKeyMatchesVersionHash(liveCur.key || '', rawLatest.versionHash) ? rawLatest : null;
-        if (latest?.url && latest.url !== failedSrc) {
-          liveCur.url = latest.url;
-          liveCur.error = '';
-          liveCur.loadError = '';
-          liveCur.loadErrorUrl = '';
-        } else if (latest?.error) {
-          liveCur.url = '';
-          liveCur.error = latest.error;
-          liveCur.loadError = '';
-          liveCur.loadErrorUrl = '';
-        } else if (state.mediaConflictingIds?.has(targetMid) && !safeHttpHref(liveCur.url)) {
-          liveCur.url = '';
-          liveCur.error = '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析';
-          liveCur.loadError = '';
-          liveCur.loadErrorUrl = '';
-        } else {
-          liveCur.loadError = '图片加载失败（签名可能已过期）';
-          liveCur.loadErrorUrl = latest?.url || curUrl;
-        }
-        if (myOpenSeq === state.lightboxOpenSeq && !lbEl.hidden && state.lightbox.items?.[state.lightbox.index] === liveCur) {
-          renderLightboxCurrent();
-        }
-      });
-      return;
-    }
-    cur.loadError = cur.mediaId ? '图片加载失败（签名可能已过期）' : '图片加载失败';
-    cur.loadErrorUrl = curUrl;
-    renderLightboxCurrent();
+    handleLightboxSlotImgError(null, imgEl);
   });
 }
 
@@ -6474,6 +7575,12 @@ function resetTargetStateForReplacement() {
   state.compareRightKey = '';
   state.compareLeftIdx = 0;
   state.compareRightIdx = 1;
+  state.compareSliderPos = 50;
+  state.rawCollapsedIds.clear();
+  state.outlineCollapsedIds.clear();
+  state.toolOutputFmtByKey.clear();
+  inlineCompareSliderCtrl = null;
+  inlineCompareSlotLoadErr = [null, null];
   syncExportButtons(true);
 
   // Immediately clear stale chrome/navigation from previous target while new target loads or if it fails

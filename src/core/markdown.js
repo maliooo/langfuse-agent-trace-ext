@@ -201,3 +201,99 @@ export function renderMarkdown(md) {
 
   return out.join('\n');
 }
+
+/**
+ * Normalize raw `read_file` output for Markdown / SKILL.md documents:
+ * - Extracts optional leading line-range header (e.g. `📖 lines 1-29 of 29 📖`)
+ * - Strips optional uniform line-number gutter (`1→...` / `1\t...` / `1 | ...`)
+ * - Extracts leading YAML frontmatter (`---\nkey: value\n---`) into structured fields
+ */
+export function parseMarkdownDocument(rawText) {
+  const normalized = String(rawText ?? '').replace(/\r\n/g, '\n');
+  let lines = normalized.split('\n');
+  let lineRange = '';
+
+  // 1. Optional leading read_file line-range banner
+  let firstNonEmpty = 0;
+  while (firstNonEmpty < lines.length && !lines[firstNonEmpty].trim()) firstNonEmpty++;
+  if (firstNonEmpty < lines.length) {
+    const rangeM = lines[firstNonEmpty].match(
+      /^\s*(?:[^\w\s#*-]{1,4}\s*)?(lines?\s+\d+\s*[-–]\s*\d+(?:\s+of\s+\d+)?)(?:\s*[^\w\s]{1,4})?\s*$/i,
+    );
+    if (rangeM) {
+      lineRange = rangeM[1].trim();
+      lines = lines.slice(firstNonEmpty + 1);
+    }
+  }
+
+  // 2. Optional uniform line-number gutter (only when >=80% non-empty lines have sequential gutters)
+  const nonEmptyLines = lines.filter((ln) => ln.trim().length > 0);
+  if (nonEmptyLines.length >= 2) {
+    const gutterRe = /^\s*(\d+)(?:→|\t|\s*\|\s?)(.*)$/;
+    let matched = 0;
+    let prevNum = -Infinity;
+    let monotonic = true;
+    for (const ln of nonEmptyLines) {
+      const m = ln.match(gutterRe);
+      if (m) {
+        matched++;
+        const n = Number(m[1]);
+        if (n < prevNum) monotonic = false;
+        prevNum = n;
+      }
+    }
+    if (monotonic && matched / nonEmptyLines.length >= 0.8) {
+      lines = lines.map((ln) => {
+        const m = ln.match(gutterRe);
+        return m ? m[2] : ln;
+      });
+    }
+  }
+
+  // 3. Optional YAML frontmatter block (`--- ... ---`)
+  const frontmatter = [];
+  let start = 0;
+  while (start < lines.length && !lines[start].trim()) start++;
+  if (start < lines.length && /^---\s*$/.test(lines[start])) {
+    let closeIdx = -1;
+    const maxEnd = Math.min(lines.length, start + 45);
+    for (let j = start + 1; j < maxEnd; j++) {
+      if (/^---\s*$/.test(lines[j])) {
+        closeIdx = j;
+        break;
+      }
+    }
+    if (closeIdx > start + 1) {
+      const parsedFields = [];
+      let validYaml = true;
+      for (let j = start + 1; j < closeIdx; j++) {
+        const ln = lines[j];
+        if (!ln.trim() || /^\s*#/.test(ln)) continue;
+        const kv = ln.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+        if (kv) {
+          let val = kv[2].trim();
+          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            val = val.slice(1, -1);
+          }
+          parsedFields.push({ key: kv[1], value: val });
+        } else if (/^\s+\S/.test(ln) && parsedFields.length > 0) {
+          const prev = parsedFields[parsedFields.length - 1];
+          prev.value = prev.value ? `${prev.value}\n${ln.trim()}` : ln.trim();
+        } else {
+          validYaml = false;
+          break;
+        }
+      }
+      if (validYaml && parsedFields.length > 0) {
+        frontmatter.push(...parsedFields);
+        lines = lines.slice(closeIdx + 1);
+      }
+    }
+  }
+
+  return {
+    lineRange,
+    frontmatter,
+    body: lines.join('\n').trim(),
+  };
+}

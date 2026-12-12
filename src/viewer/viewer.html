@@ -121,7 +121,9 @@
           <span id="lightbox-counter" class="lightbox-counter" hidden>1 / 1</span>
           <span id="lightbox-caption"></span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-shrink:0">
+        <div class="lightbox-head-actions">
+          <button id="btn-lightbox-swap" type="button" class="tool-btn" title="互换左右对比图（左图为画布比例基准）" hidden>⇄ 互换左右</button>
+          <button id="btn-lightbox-slider" type="button" class="tool-btn" title="左右拖动滑块对比双图" hidden>⇄ 滑动对比</button>
           <button id="btn-lightbox-scope" type="button" class="tool-btn" hidden>全部图片</button>
           <a id="lightbox-open-raw" class="tool-btn" href="#" target="_blank" rel="noopener">↗ 原图打开</a>
           <button id="btn-close-lightbox" type="button" class="icon-btn" title="关闭 (Esc)">✕</button>
@@ -130,6 +132,7 @@
       <div class="lightbox-img-wrap">
         <button id="btn-lightbox-prev" type="button" class="lightbox-nav lightbox-prev" title="上一张 (←)" hidden>‹</button>
         <img id="lightbox-img" alt="" />
+        <div id="lightbox-compare-slider" class="cmp-wrap cmp-wrap-lightbox" hidden></div>
         <button id="btn-lightbox-next" type="button" class="lightbox-nav lightbox-next" title="下一张 (→)" hidden>›</button>
       </div>
     </div>

@@ -3065,6 +3065,13 @@ export function groupSessionTracesByTurn(rootObservations) {
       });
     }
     const group = byTurn.get(key);
+    if (s.startTime) {
+      const sMs = Date.parse(s.startTime);
+      const curMs = group.startTime ? Date.parse(group.startTime) : NaN;
+      if (!group.startTime || (Number.isFinite(sMs) && (!Number.isFinite(curMs) || sMs < curMs))) {
+        group.startTime = s.startTime;
+      }
+    }
     group.traces.push(s);
     group.totalLatency += s.latency;
   }
@@ -3108,6 +3115,136 @@ export function formatDuration(seconds) {
   const m = Math.floor(totalSec / 60);
   const rem = totalSec % 60;
   return `${m}m ${rem}s`;
+}
+
+export function formatLocalDateTime(isoLike, { withYear = true } = {}) {
+  if (isoLike === null || isoLike === undefined || isoLike === '') return '';
+  const d = isoLike instanceof Date ? isoLike : new Date(isoLike);
+  const ms = d.getTime();
+  if (!Number.isFinite(ms)) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const hms = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return withYear ? `${d.getFullYear()}-${md} ${hms}` : `${md} ${hms}`;
+}
+
+export function formatToolSemanticDetail(tool, { maxLen = 88 } = {}) {
+  if (!tool) return '';
+  const name = String(tool.name || '').trim();
+  const rawSummary = String(tool.summary || '').trim();
+  let detail = '';
+  if (rawSummary && rawSummary.toLowerCase() !== name.toLowerCase()) {
+    const nameEsc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const stripped = nameEsc
+      ? rawSummary.replace(new RegExp(`^${nameEsc}\\s*[:：·\\-–—]?\\s*`, 'i'), '').trim()
+      : rawSummary;
+    detail = stripped || rawSummary;
+  } else if (tool.pathHint) {
+    detail = shortenWorkspacePath(tool.pathHint);
+  }
+  if (!detail || detail.toLowerCase() === name.toLowerCase()) return '';
+  return maxLen > 0 && detail.length > maxLen ? `${detail.slice(0, maxLen)}…` : detail;
+}
+
+export function formatStepOutlineTitle(step) {
+  const tools = Array.isArray(step?.tools) ? step.tools : [];
+  if (tools.length === 0) {
+    return step?.generation?.text ? '回复正文' : 'LLM';
+  }
+  const counts = [];
+  for (const t of tools) {
+    const nm = String(t?.name || 'tool');
+    const last = counts[counts.length - 1];
+    if (last && last.name === nm) last.count++;
+    else counts.push({ name: nm, count: 1 });
+  }
+  return counts.map((c) => (c.count > 1 ? `${c.name} ×${c.count}` : c.name)).join(', ');
+}
+
+export function buildRawDisplayTree(rawTree, { showNoise = false, conv = null } = {}) {
+  if (!rawTree) return [];
+
+  const toolIdToGenId = new Map();
+  const toolInfoById = new Map();
+
+  const walkConv = (c) => {
+    if (!c || !Array.isArray(c.steps)) return;
+    for (const st of c.steps) {
+      const genId = st?.generation?.id || '';
+      for (const t of st?.tools || []) {
+        if (t?.id) {
+          if (genId && !toolIdToGenId.has(t.id)) {
+            toolIdToGenId.set(t.id, genId);
+          }
+          if (!toolInfoById.has(t.id)) {
+            toolInfoById.set(t.id, {
+              detail: formatToolSemanticDetail(t, { maxLen: 88 }),
+              badge: t.badge || null,
+            });
+          }
+        }
+        if (t?.subagentConversation) {
+          walkConv(t.subagentConversation);
+        }
+      }
+    }
+  };
+  walkConv(conv);
+
+  const groupToolsUnderGenerations = (siblings) => {
+    const genNodeById = new Map();
+    for (const n of siblings) {
+      if (n.type === 'GENERATION' && n.id) {
+        genNodeById.set(n.id, n);
+      }
+    }
+    const result = [];
+    let lastGen = null;
+    for (const n of siblings) {
+      if (n.type === 'GENERATION') {
+        result.push(n);
+        lastGen = n;
+      } else if (n.type === 'TOOL') {
+        const mappedGenId = n.id ? toolIdToGenId.get(n.id) : '';
+        const targetGen = (mappedGenId && genNodeById.get(mappedGenId)) || lastGen;
+        if (targetGen) {
+          targetGen.children.push(n);
+        } else {
+          result.push(n);
+        }
+      } else {
+        result.push(n);
+        lastGen = null;
+      }
+    }
+    return result;
+  };
+
+  const transformList = (nodes) => {
+    const out = [];
+    for (const n of nodes || []) {
+      if (!n) continue;
+      if (!showNoise && n.isNoise) {
+        if (Array.isArray(n.children) && n.children.length > 0) {
+          out.push(...transformList(n.children));
+        }
+        continue;
+      }
+      const nextChildren = transformList(n.children || []);
+      const groupedChildren = showNoise ? nextChildren : groupToolsUnderGenerations(nextChildren);
+      const tInfo = n.type === 'TOOL' ? toolInfoById.get(n.id) : null;
+      out.push({
+        ...n,
+        detail: tInfo?.detail || '',
+        badge: tInfo?.badge || null,
+        children: groupedChildren,
+      });
+    }
+    return out;
+  };
+
+  const roots = transformList([rawTree]);
+  return showNoise ? roots : groupToolsUnderGenerations(roots);
 }
 
 export function formatNumber(n) {

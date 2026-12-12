@@ -43,6 +43,10 @@ import {
   extractProviderFromMetadata,
   pickDefaultComparePair,
   formatDuration,
+  formatLocalDateTime,
+  formatToolSemanticDetail,
+  formatStepOutlineTitle,
+  buildRawDisplayTree,
   unwrapLangChainObject,
   splitMcpToolName,
   shortenWorkspacePath,
@@ -76,8 +80,16 @@ import {
   compareSemver,
   checkGithubUpdate,
 } from '../src/core/updater.js';
-import { renderMarkdown } from '../src/core/markdown.js';
+import { renderMarkdown, parseMarkdownDocument } from '../src/core/markdown.js';
 import { exportConversationToMarkdown, exportConversationToHtml } from '../src/core/exporter.js';
+import {
+  DEFAULT_COMPARE_ASPECT_RATIO,
+  clampSliderPos,
+  computeSliderPosFromClientX,
+  normalizeImageDims,
+  computeCompareStageAspectRatio,
+  describeComparePadding,
+} from '../src/core/compare_slider.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -5739,4 +5751,244 @@ test('v1.9.7: extractUsage aggregates Langfuse v4 tiered/modality usageDetails w
   assert.equal(u3.output, 200, 'inclusive output_text must not be double counted');
   assert.equal(u3.total, 1200);
   assert.equal(u3.hasInconsistentTotal, false);
+});
+
+test('compare_slider: clamps pointer positions, aligns stage AR to left baseline, and reports padding axis', () => {
+  assert.equal(clampSliderPos(-15), 0);
+  assert.equal(clampSliderPos(135), 100);
+  assert.equal(clampSliderPos(42.5), 42.5);
+  assert.equal(clampSliderPos(NaN), 50);
+
+  assert.equal(computeSliderPosFromClientX(150, { left: 100, width: 200 }), 25);
+  assert.equal(computeSliderPosFromClientX(50, { left: 100, width: 200 }), 0);
+  assert.equal(computeSliderPosFromClientX(350, { left: 100, width: 200 }), 100);
+  assert.equal(computeSliderPosFromClientX(150, { left: 100, width: 0 }), 50);
+
+  assert.deepEqual(normalizeImageDims({ naturalWidth: 1024, naturalHeight: 768 }), { width: 1024, height: 768 });
+  assert.equal(normalizeImageDims({ width: 0, height: 100 }), null);
+
+  // Stage AR follows baseline (left) image, falls back to right image while left is loading, then default 16:9
+  assert.ok(Math.abs(computeCompareStageAspectRatio({ width: 1200, height: 900 }, { width: 1600, height: 900 }) - 4 / 3) < 1e-6);
+  assert.ok(Math.abs(computeCompareStageAspectRatio(null, { width: 900, height: 1200 }) - 0.75) < 1e-6);
+  assert.ok(Math.abs(computeCompareStageAspectRatio(null, null) - DEFAULT_COMPARE_ASPECT_RATIO) < 1e-6);
+  assert.equal(computeCompareStageAspectRatio({ width: 10000, height: 10 }), 6);
+  assert.equal(computeCompareStageAspectRatio({ width: 10, height: 10000 }), 0.15);
+
+  const sameSize = describeComparePadding({ width: 1024, height: 768 }, { width: 1024, height: 768 });
+  assert.equal(sameSize.sameDimensions, true);
+  assert.equal(sameSize.sameAspectRatio, true);
+  assert.equal(sameSize.padAxis, 'none');
+
+  const sameArUpscaled = describeComparePadding({ width: 1024, height: 768 }, { width: 2048, height: 1536 });
+  assert.equal(sameArUpscaled.sameDimensions, false);
+  assert.equal(sameArUpscaled.sameAspectRatio, true);
+  assert.equal(sameArUpscaled.padAxis, 'none');
+
+  // Left wider than right -> right image is centered with left/right padding
+  const horizPad = describeComparePadding({ width: 1600, height: 900 }, { width: 1200, height: 900 });
+  assert.equal(horizPad.sameAspectRatio, false);
+  assert.equal(horizPad.padAxis, 'horizontal');
+  assert.match(horizPad.summary, /左右补边/);
+
+  // Left taller than right -> right image is centered with top/bottom padding
+  const vertPad = describeComparePadding({ width: 1200, height: 900 }, { width: 1600, height: 900 });
+  assert.equal(vertPad.sameAspectRatio, false);
+  assert.equal(vertPad.padAxis, 'vertical');
+  assert.match(vertPad.summary, /上下补边/);
+});
+
+test('formatLocalDateTime & groupSessionTracesByTurn earliest startTime', () => {
+  assert.equal(formatLocalDateTime(''), '');
+  assert.equal(formatLocalDateTime(null), '');
+  assert.equal(formatLocalDateTime('not-a-date'), '');
+
+  const localSample = new Date(2026, 11, 11, 9, 5, 3);
+  assert.equal(formatLocalDateTime(localSample), '2026-12-11 09:05:03');
+  assert.equal(formatLocalDateTime(localSample, { withYear: false }), '12-11 09:05:03');
+
+  const turns = groupSessionTracesByTurn([
+    {
+      id: 'root-a',
+      traceId: 't-a',
+      name: 'LangGraph',
+      startTime: '',
+      latency: 1,
+      metadata: { turn_id: 'turn-1', turn_num: 1 },
+      input: { messages: [{ role: 'user', content: 'first' }] },
+    },
+    {
+      id: 'root-b',
+      traceId: 't-b',
+      name: 'LangGraph',
+      startTime: '2026-12-11T15:32:18Z',
+      latency: 2,
+      metadata: { turn_id: 'turn-1', turn_num: 1 },
+      input: { messages: [{ role: 'user', content: 'second' }] },
+    },
+  ]);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].startTime, '2026-12-11T15:32:18Z');
+});
+
+test('buildRawDisplayTree nests parallel tools under calling generation and preserves raw tree when showNoise=true', () => {
+  const rawTree = {
+    id: 'root',
+    type: 'CHAIN',
+    name: 'LangGraph',
+    latency: 142,
+    isNoise: false,
+    children: [
+      {
+        id: 'w-model-1',
+        type: 'CHAIN',
+        name: 'model',
+        latency: 0,
+        isNoise: true,
+        children: [
+          { id: 'gen-1', type: 'GENERATION', name: 'ReasoningChatOpenAI', model: 'gemini-4-neon', latency: 10.1, isNoise: false, children: [] },
+        ],
+      },
+      {
+        id: 'w-tools-1',
+        type: 'CHAIN',
+        name: 'tools',
+        latency: 0,
+        isNoise: true,
+        children: [
+          { id: 'tool-1', type: 'TOOL', name: 'read_file', latency: 0.35, isNoise: false, children: [] },
+          { id: 'tool-2', type: 'TOOL', name: 'read_file', latency: 1.19, isNoise: false, children: [] },
+          { id: 'tool-3', type: 'TOOL', name: 'read_file', latency: 1.19, isNoise: false, children: [] },
+        ],
+      },
+      {
+        id: 'w-model-2',
+        type: 'CHAIN',
+        name: 'model',
+        latency: 0,
+        isNoise: true,
+        children: [
+          { id: 'gen-2', type: 'GENERATION', name: 'ReasoningChatOpenAI', model: 'gemini-4-neon', latency: 30.6, isNoise: false, children: [] },
+        ],
+      },
+      {
+        id: 'w-tools-2',
+        type: 'CHAIN',
+        name: 'tools',
+        latency: 0,
+        isNoise: true,
+        children: [
+          {
+            id: 'tool-sub',
+            type: 'TOOL',
+            name: 'task',
+            latency: 15,
+            isNoise: false,
+            children: [
+              { id: 'sub-gen', type: 'GENERATION', name: 'SubModel', latency: 4, isNoise: false, children: [] },
+              { id: 'sub-tool', type: 'TOOL', name: 'execute', latency: 2, isNoise: false, children: [] },
+            ],
+          },
+        ],
+      },
+      { id: 'leaf-noise', type: 'SPAN', name: 'before_model', latency: 0, isNoise: true, children: [] },
+    ],
+  };
+
+  const conv = {
+    steps: [
+      {
+        generation: { id: 'gen-1' },
+        tools: [
+          { id: 'tool-1', name: 'read_file', summary: '读取技能 skills/goal/SKILL.md', pathHint: '/home/user/workspace/skills/goal/SKILL.md', badge: { text: '技能文档', tone: 'blue' } },
+          { id: 'tool-2', name: 'read_file', pathHint: '/home/user/workspace/uploads/room2.jpg' },
+          { id: 'tool-3', name: 'read_file', summary: 'read_file · style.md' },
+        ],
+      },
+      {
+        generation: { id: 'gen-2' },
+        tools: [
+          {
+            id: 'tool-sub',
+            name: 'task',
+            summary: '生成前后对比图并核对空间结构对齐',
+            pathHint: '/home/user/workspace/work/t1/compare_v1.jpg',
+            subagentConversation: {
+              steps: [{ generation: { id: 'sub-gen' }, tools: [{ id: 'sub-tool', name: 'execute', summary: 'python render.py' }] }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(formatToolSemanticDetail(conv.steps[0].tools[0]), '读取技能 skills/goal/SKILL.md');
+  assert.equal(formatToolSemanticDetail(conv.steps[0].tools[1]), 'uploads/room2.jpg');
+  assert.equal(formatToolSemanticDetail(conv.steps[1].tools[0]), '生成前后对比图并核对空间结构对齐');
+  assert.equal(formatStepOutlineTitle({ tools: [{ name: 'read_file' }, { name: 'read_file' }, { name: 'read_file' }] }), 'read_file ×3');
+  assert.equal(formatStepOutlineTitle({ tools: [{ name: 'read_file' }, { name: 'execute' }] }), 'read_file, execute');
+  assert.equal(formatStepOutlineTitle({ tools: [], generation: { text: 'done' } }), '回复正文');
+
+  const cleanRoots = buildRawDisplayTree(rawTree, { showNoise: false, conv });
+  assert.equal(cleanRoots.length, 1);
+  const root = cleanRoots[0];
+  assert.equal(root.id, 'root');
+  assert.deepEqual(root.children.map((n) => n.id), ['gen-1', 'gen-2']);
+  assert.deepEqual(root.children[0].children.map((n) => n.id), ['tool-1', 'tool-2', 'tool-3']);
+  assert.equal(root.children[0].children[0].detail, '读取技能 skills/goal/SKILL.md');
+  assert.deepEqual(root.children[0].children[0].badge, { text: '技能文档', tone: 'blue' });
+  assert.equal(root.children[0].children[1].detail, 'uploads/room2.jpg');
+  assert.equal(root.children[0].children[2].detail, 'style.md');
+  assert.deepEqual(root.children[1].children.map((n) => n.id), ['tool-sub']);
+  assert.equal(root.children[1].children[0].detail, '生成前后对比图并核对空间结构对齐');
+  assert.deepEqual(root.children[1].children[0].children.map((n) => n.id), ['sub-gen']);
+  assert.deepEqual(root.children[1].children[0].children[0].children.map((n) => n.id), ['sub-tool']);
+  assert.equal(root.children[1].children[0].children[0].children[0].detail, 'python render.py');
+
+  // With showNoise=true, preserve unmodified raw wrapper hierarchy
+  const rawRoots = buildRawDisplayTree(rawTree, { showNoise: true, conv });
+  assert.equal(rawRoots.length, 1);
+  assert.deepEqual(rawRoots[0].children.map((n) => n.id), ['w-model-1', 'w-tools-1', 'w-model-2', 'w-tools-2', 'leaf-noise']);
+  assert.deepEqual(rawRoots[0].children[0].children.map((n) => n.id), ['gen-1']);
+  assert.deepEqual(rawRoots[0].children[1].children.map((n) => n.id), ['tool-1', 'tool-2', 'tool-3']);
+  // Original rawTree must not be mutated
+  assert.equal(rawTree.children[0].children[0].children.length, 0);
+});
+
+test('parseMarkdownDocument extracts read_file line range, strips line gutters, and parses YAML frontmatter', () => {
+  const skillRaw = [
+    '📖 lines 1-29 of 29 📖',
+    '---',
+    'name: goal',
+    'description: 任务目标说明：写下交付什么。',
+    '---',
+    '',
+    '# 任务目标说明',
+    '',
+    '```bash',
+    'python3 scripts/goal.py show',
+    '```',
+  ].join('\n');
+
+  const parsed = parseMarkdownDocument(skillRaw);
+  assert.equal(parsed.lineRange, 'lines 1-29 of 29');
+  assert.deepEqual(parsed.frontmatter, [
+    { key: 'name', value: 'goal' },
+    { key: 'description', value: '任务目标说明：写下交付什么。' },
+  ]);
+  assert.ok(parsed.body.startsWith('# 任务目标说明'));
+  const html = renderMarkdown(parsed.body);
+  assert.match(html, /<h2 class="md-h md-h1">任务目标说明<\/h2>/);
+  assert.match(html, /<pre class="md-pre">/);
+
+  // Numbered gutter format (e.g. `1→...`)
+  const guttered = '1→---\n2→name: gen\n3→---\n4→## Heading\n5→- item 1';
+  const p2 = parseMarkdownDocument(guttered);
+  assert.deepEqual(p2.frontmatter, [{ key: 'name', value: 'gen' }]);
+  assert.equal(p2.body, '## Heading\n- item 1');
+
+  // Plain Markdown starting with horizontal rule (not frontmatter) must stay intact
+  const hrDoc = '---\n\n# Plain Title\n\n1. first\n2. second';
+  const p3 = parseMarkdownDocument(hrDoc);
+  assert.equal(p3.frontmatter.length, 0);
+  assert.equal(p3.body, hrDoc);
 });
