@@ -428,7 +428,7 @@ export async function fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId,
     publicKey,
     secretKey,
     path: `/api/public/media/${encodeURIComponent(mediaId)}`,
-    timeoutMs: 12000,
+    timeoutMs: 15000,
     networkRetries: 0,
     fetchImpl,
   });
@@ -437,7 +437,7 @@ export async function fetchMediaDetail({ baseUrl, publicKey, secretKey, mediaId,
 function isRetryableMediaError(err) {
   const status = Number(err?.status || 0);
   if (status === 401 || status === 403 || status === 404 || status === 400) return false;
-  if (status === 429 || status >= 500) return true;
+  if (status === 408 || status === 429 || status >= 500) return true;
   // Network/proxy/timeout errors have status === 0
   return status === 0;
 }
@@ -448,8 +448,8 @@ export async function resolveMediaBatch({
   secretKey,
   mediaIds,
   concurrency = 4,
-  maxRetries = 2,
-  retryDelaysMs = [350, 900],
+  maxRetries = 3,
+  retryDelaysMs = [400, 1000, 2200],
   fetchImpl,
 }) {
   const unique = Array.from(new Set((mediaIds || []).filter(Boolean)));
@@ -492,8 +492,11 @@ export async function resolveMediaBatch({
         } catch (err) {
           lastErr = err;
           if (attempt >= maxRetries || !isRetryableMediaError(err)) break;
-          const delay = Number(retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 400);
-          if (delay > 0) {
+          const baseDelay = Number(retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 400);
+          if (baseDelay > 0) {
+            const delay = baseDelay >= 50
+              ? Math.max(1, Math.round(baseDelay * (0.85 + Math.random() * 0.3)))
+              : baseDelay;
             await new Promise((r) => setTimeout(r, delay));
           }
         }

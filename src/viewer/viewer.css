@@ -1298,6 +1298,15 @@ body {
   color: var(--muted);
   background: var(--surface-3);
 }
+.media-img-retry-box {
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+.media-img-retry-box .media-retry-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
 .media-thumb[data-retry-media],
 .compare-pane[data-retry-media] {
   cursor: pointer;

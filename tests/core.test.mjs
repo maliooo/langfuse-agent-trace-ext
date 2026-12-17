@@ -18,6 +18,12 @@ import {
   resolveMediaMetaBatch,
 } from '../src/core/media_meta.js';
 import {
+  IMG_AUTO_RETRY_DELAYS_MS,
+  LIGHTBOX_AUTO_RETRY_DELAYS_MS,
+  computeRetryDelayMs,
+  createPacedRetryQueue,
+} from '../src/core/media_retry.js';
+import {
   parseChatSiteUrl,
   buildChatPageUrl,
   parseLangfuseUrl,
@@ -5991,4 +5997,117 @@ test('parseMarkdownDocument extracts read_file line range, strips line gutters, 
   const p3 = parseMarkdownDocument(hrDoc);
   assert.equal(p3.frontmatter.length, 0);
   assert.equal(p3.body, hrDoc);
+});
+
+test('v1.9.9: media_retry backoff, paced retry queue (concurrency/runNow/cancel/isAlive) & resolveMediaBatch 408/429 retry', async () => {
+  // 1. Backoff & jitter bounds
+  assert.deepEqual(IMG_AUTO_RETRY_DELAYS_MS, [700, 1800, 3500]);
+  assert.deepEqual(LIGHTBOX_AUTO_RETRY_DELAYS_MS, [600, 1600]);
+  assert.equal(computeRetryDelayMs(0, [1000, 2000], { jitterRatio: 0 }), 1000);
+  assert.equal(computeRetryDelayMs(5, [1000, 2000], { jitterRatio: 0 }), 2000);
+  assert.equal(computeRetryDelayMs(0, [1000], { jitterRatio: 0.2, randFn: () => 0 }), 800);
+  assert.equal(computeRetryDelayMs(0, [1000], { jitterRatio: 0.2, randFn: () => 0.5 }), 1000);
+  assert.equal(computeRetryDelayMs(0, [1000], { jitterRatio: 0.2, randFn: () => 1 }), 1200);
+  assert.equal(computeRetryDelayMs(0, [0], { jitterRatio: 0.2 }), 0);
+
+  // 2. Paced retry queue enforces max concurrency
+  const q = createPacedRetryQueue({ concurrency: 2 });
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let completed = 0;
+  const donePromises = [];
+  for (let i = 0; i < 6; i++) {
+    donePromises.push(
+      new Promise((resolve) => {
+        q.enqueue({
+          delayMs: 0,
+          task: async () => {
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise((r) => setTimeout(r, 15));
+            inFlight--;
+            completed++;
+            resolve();
+          },
+        });
+      }),
+    );
+  }
+  await Promise.all(donePromises);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(completed, 6);
+  assert.equal(maxInFlight, 2, 'concurrency must never exceed configured limit');
+  assert.deepEqual(q.stats(), { delayed: 0, queued: 0, active: 0 });
+
+  // 3. runNow() bypasses long delay, cancel() & isAlive() skip stale entries, cancelAll() clears pending
+  const timers = new Map();
+  let nextTimerId = 1;
+  const manualQ = createPacedRetryQueue({
+    concurrency: 1,
+    scheduleTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    cancelTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+  const ran = [];
+  const hRunNow = manualQ.enqueue({ delayMs: 99999, task: () => ran.push('now') });
+  const hCancelled = manualQ.enqueue({ delayMs: 99999, task: () => ran.push('cancelled') });
+  let alive = true;
+  manualQ.enqueue({ delayMs: 500, isAlive: () => alive, task: () => ran.push('stale') });
+  manualQ.enqueue({ delayMs: 99999, task: () => ran.push('cleared') });
+
+  assert.equal(manualQ.stats().delayed, 4);
+  hCancelled.cancel();
+  assert.equal(manualQ.stats().delayed, 3);
+  hRunNow.runNow();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(ran, ['now']);
+
+  // Trigger stale timer after marking dead -> must not run
+  alive = false;
+  for (const [id, entry] of Array.from(timers.entries())) {
+    if (entry.ms === 500) {
+      timers.delete(id);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(ran, ['now']);
+
+  manualQ.cancelAll();
+  assert.equal(timers.size, 0);
+  assert.deepEqual(manualQ.stats(), { delayed: 0, queued: 0, active: 0 });
+
+  // 4. resolveMediaBatch default maxRetries=3 retries HTTP 408 & 429 across 4 attempts, skips 403
+  const counts = new Map();
+  const res = await resolveMediaBatch({
+    baseUrl: 'http://langfuse.example.com',
+    publicKey: 'pk-test',
+    secretKey: 'sk-test',
+    mediaIds: ['timeout-408', 'rate-429', 'denied-403'],
+    retryDelaysMs: [1, 1, 1],
+    fetchImpl: async (url) => {
+      const id = decodeURIComponent(url.split('/').pop());
+      const n = (counts.get(id) || 0) + 1;
+      counts.set(id, n);
+      if (id === 'timeout-408' && n < 4) return { ok: false, status: 408, text: async () => 'Request Timeout' };
+      if (id === 'rate-429' && n < 3) return { ok: false, status: 429, text: async () => 'Too Many Requests' };
+      if (id === 'denied-403') return { ok: false, status: 403, text: async () => 'Forbidden' };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ url: `https://cdn.example.com/${id}.png`, contentType: 'image/png' }),
+      };
+    },
+  });
+  assert.equal(res['timeout-408'].url, 'https://cdn.example.com/timeout-408.png');
+  assert.equal(counts.get('timeout-408'), 4, 'default maxRetries=3 must allow 4th attempt to succeed');
+  assert.equal(res['rate-429'].url, 'https://cdn.example.com/rate-429.png');
+  assert.equal(counts.get('rate-429'), 3);
+  assert.equal(res['denied-403'].url, '');
+  assert.equal(counts.get('denied-403'), 1, 'permanent 403 must not retry');
 });

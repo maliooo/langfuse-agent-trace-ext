@@ -35,6 +35,12 @@ import {
   computeCompareStageAspectRatio,
   describeComparePadding,
 } from '../core/compare_slider.js';
+import {
+  IMG_AUTO_RETRY_DELAYS_MS,
+  LIGHTBOX_AUTO_RETRY_DELAYS_MS,
+  computeRetryDelayMs,
+  createPacedRetryQueue,
+} from '../core/media_retry.js';
 
 const COST_MODE_STORAGE_KEY = 'lf_ext_cost_display_mode';
 const THEME_STORAGE_KEY = 'lf_ext_viewer_theme';
@@ -120,7 +126,8 @@ const state = {
   lightboxReturnFocusEl: null,
   lightboxReturnFocusId: '',
   lightboxReturnFocusSelector: '',
-  lightboxAutoRenewTried: new Set(),
+  lightboxAutoRetryCount: new Map(),
+  lightboxRetryHandles: new Map(),
   compareLeftIdx: 0,
   compareRightIdx: 1,
   compareLeftKey: '',
@@ -143,6 +150,46 @@ const state = {
 let lightboxCompareSliderCtrl = null;
 let inlineCompareSliderCtrl = null;
 let inlineCompareSlotLoadErr = [null, null];
+let inlineCompareSlotRetrying = [null, null];
+let inlineCompareSlotRetryCount = [0, 0];
+let inlineCompareSlotRetryHandles = [null, null];
+const imgRetryQueue = createPacedRetryQueue({ concurrency: 3 });
+const imgContainerRetryHandles = new WeakMap();
+
+function cancelContainerRetryHandle(container) {
+  if (!container) return;
+  const h = imgContainerRetryHandles.get(container);
+  if (h) {
+    h.cancel();
+    imgContainerRetryHandles.delete(container);
+  }
+}
+
+function cancelInlineCompareRetries(slotIdx = null) {
+  const indices = slotIdx === null || slotIdx === undefined ? [0, 1] : [slotIdx];
+  for (const idx of indices) {
+    if (inlineCompareSlotRetryHandles[idx]) {
+      inlineCompareSlotRetryHandles[idx].cancel();
+      inlineCompareSlotRetryHandles[idx] = null;
+    }
+    inlineCompareSlotRetrying[idx] = null;
+  }
+}
+
+function cancelLightboxRetries(budgetKey = null) {
+  if (budgetKey) {
+    const h = state.lightboxRetryHandles.get(budgetKey);
+    if (h) {
+      h.cancel();
+      state.lightboxRetryHandles.delete(budgetKey);
+    }
+    return;
+  }
+  for (const h of state.lightboxRetryHandles.values()) {
+    try { h.cancel(); } catch {}
+  }
+  state.lightboxRetryHandles.clear();
+}
 
 function parseOptionalSlotIdx(v) {
   if (v === null || v === undefined || String(v).trim() === '') return null;
@@ -652,6 +699,8 @@ function bindRetryMediaTrigger(el) {
     const mediaId = el.dataset.retryMedia;
     if (!mediaId) return;
     e.stopPropagation();
+    cancelContainerRetryHandle(el);
+    delete el.dataset.imgRetryAttempt;
     delete state.mediaMap[mediaId];
     el.removeAttribute('data-retry-media');
     const ph = el.querySelector('.media-placeholder');
@@ -660,76 +709,213 @@ function bindRetryMediaTrigger(el) {
     } else if (el.hasAttribute('data-media-pill')) {
       el.textContent = `${el.dataset.pillLabel || '图片'} ⏳`;
     }
-    await resolveMediaForActive([mediaId]);
+    await resolveMediaForActive([mediaId], { forceRefresh: true });
   });
+}
+
+function replaceMediaContainerImg(imgEl, container, nextUrl, retryAttempt = 0) {
+  if (!container || !container.isConnected || !nextUrl) return null;
+  cancelContainerRetryHandle(container);
+  container.querySelector('.media-img-retry-box')?.remove();
+  container.querySelector('.media-img-err-box')?.remove();
+  const freshImg = document.createElement('img');
+  freshImg.alt = imgEl?.alt || container.dataset.mediaCap || container.dataset.lightboxCap || '';
+  freshImg.loading = imgEl?.loading || (container.classList.contains('media-thumb') ? 'lazy' : 'eager');
+  freshImg.decoding = 'async';
+  const mediaId = imgEl?.dataset?.mediaId || container.dataset.mediaId || '';
+  if (mediaId) freshImg.dataset.mediaId = mediaId;
+  if (imgEl?.dataset?.lightboxUrl || container.classList.contains('compare-pane')) {
+    freshImg.dataset.lightboxUrl = nextUrl;
+  }
+  if (imgEl?.dataset?.lightboxCap) freshImg.dataset.lightboxCap = imgEl.dataset.lightboxCap;
+  if (imgEl?.dataset?.lightboxGroup) freshImg.dataset.lightboxGroup = imgEl.dataset.lightboxGroup;
+  if (imgEl?.dataset?.lightboxPos != null) freshImg.dataset.lightboxPos = imgEl.dataset.lightboxPos;
+  if (imgEl?.dataset?.lightboxKey) freshImg.dataset.lightboxKey = imgEl.dataset.lightboxKey;
+  if (imgEl?.dataset?.lightboxMediaId || (container.classList.contains('compare-pane') && mediaId)) {
+    freshImg.dataset.lightboxMediaId = imgEl?.dataset?.lightboxMediaId || mediaId;
+  }
+  if (retryAttempt > 0) {
+    freshImg.dataset.imgRetryAttempt = String(retryAttempt);
+    container.dataset.imgRetryAttempt = String(retryAttempt);
+  } else {
+    delete freshImg.dataset.imgRetryAttempt;
+    delete container.dataset.imgRetryAttempt;
+  }
+  if (container.classList.contains('media-thumb')) {
+    container.dataset.lightboxUrl = nextUrl;
+  }
+  attachImgErrorFallback(freshImg);
+  if (container.classList.contains('media-thumb')) {
+    bindLightboxTrigger(container);
+  } else if (freshImg.dataset.lightboxUrl) {
+    bindLightboxTrigger(freshImg);
+  }
+  if (imgEl && imgEl.parentNode === container) {
+    imgEl.replaceWith(freshImg);
+  } else {
+    const existingImg = container.querySelector('img');
+    if (existingImg) existingImg.replaceWith(freshImg);
+    else container.insertBefore(freshImg, container.querySelector('.media-thumb-cap, .compare-pane-cap') || null);
+  }
+  freshImg.src = nextUrl;
+  return freshImg;
+}
+
+function renderFinalImgErrorBox(imgEl, container, { mediaId = '', src = '', safeSrc = '', message = '图片加载失败' } = {}) {
+  if (!container || !container.isConnected) return;
+  cancelContainerRetryHandle(container);
+  container.querySelector('.media-img-retry-box')?.remove();
+  container.querySelector('.media-img-err-box')?.remove();
+  if (imgEl) imgEl.style.display = 'none';
+  if (container.classList.contains('media-thumb')) {
+    delete container.dataset.lightboxUrl;
+  }
+  const errBox = document.createElement('div');
+  errBox.className = 'media-placeholder media-img-err-box';
+  errBox.innerHTML = `
+    <div>❌ ${escapeHtml(message || '图片加载失败')}</div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+      <button type="button" class="mini-link" data-img-retry="1">↻ 重试</button>
+      ${safeSrc ? `<a class="mini-link" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener">↗ 原图</a>` : ''}
+    </div>`;
+  errBox.querySelector('[data-img-retry]')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    delete container.dataset.imgRetryAttempt;
+    if (mediaId) {
+      errBox.textContent = '🖼 重新获取签名地址…';
+      delete state.mediaMap[mediaId];
+      if (container.classList.contains('media-thumb')) {
+        container.dataset.mediaSlot = mediaId;
+        container.dataset.mediaId = mediaId;
+        container.dataset.mediaCap = imgEl?.alt || container.dataset.lightboxCap || mediaId;
+        if (imgEl?.dataset?.lightboxKey || container.dataset.lightboxKey) {
+          container.dataset.mediaKey = imgEl?.dataset?.lightboxKey || container.dataset.lightboxKey;
+        }
+      } else if (container.classList.contains('compare-pane')) {
+        container.dataset.compareSlot = mediaId;
+        container.dataset.mediaId = mediaId;
+        container.dataset.compareCap = imgEl?.dataset?.lightboxCap || mediaId;
+        container.dataset.comparePos = imgEl?.dataset?.lightboxPos || '0';
+        if (imgEl?.dataset?.lightboxKey) {
+          container.dataset.compareKey = imgEl.dataset.lightboxKey;
+        }
+      }
+      imgEl?.remove();
+      await resolveMediaForActive([mediaId], { forceRefresh: true });
+    } else if (src) {
+      replaceMediaContainerImg(imgEl, container, src, 0);
+    }
+  });
+  if (imgEl && imgEl.parentNode === container) {
+    imgEl.insertAdjacentElement('afterend', errBox);
+  } else {
+    container.insertBefore(errBox, container.querySelector('.media-thumb-cap, .compare-pane-cap') || null);
+  }
 }
 
 function attachImgErrorFallback(imgEl) {
   if (!imgEl || imgEl.dataset.errBound === '1') return;
   imgEl.dataset.errBound = '1';
-  imgEl.addEventListener('error', () => {
+
+  imgEl.addEventListener('load', () => {
+    const container = imgEl.closest('.media-thumb, .compare-pane');
+    if (!container) return;
+    cancelContainerRetryHandle(container);
+    delete container.dataset.imgRetryAttempt;
+    delete imgEl.dataset.imgRetryAttempt;
+    container.querySelector('.media-img-retry-box')?.remove();
+    container.querySelector('.media-img-err-box')?.remove();
+    imgEl.style.display = '';
+    const loadedSrc = safeHttpHref(imgEl.getAttribute('src') || '');
+    if (loadedSrc && container.classList.contains('media-thumb')) {
+      container.dataset.lightboxUrl = loadedSrc;
+    }
+  });
+
+  const handleImgFailure = () => {
+    if (imgEl.dataset.errHandled === '1') return;
+    const container = imgEl.closest('.media-thumb, .compare-pane');
+    if (!container || !container.isConnected) return;
+    if (container.querySelector('img') !== imgEl) return;
+    imgEl.dataset.errHandled = '1';
+
     const src = imgEl.getAttribute('src') || '';
     const safeSrc = safeHttpHref(src);
-    const mediaId = imgEl.dataset.mediaId || '';
-    const container = imgEl.closest('.media-thumb, .compare-pane');
-    if (!container || container.querySelector('.media-img-err-box')) return;
-    imgEl.style.display = 'none';
-    if (container.classList.contains('media-thumb')) {
-      delete container.dataset.lightboxUrl;
+    const mediaId = imgEl.dataset.mediaId || container.dataset.mediaId || '';
+    const prevAttempt = Math.max(
+      Number(container.dataset.imgRetryAttempt || 0),
+      Number(imgEl.dataset.imgRetryAttempt || 0),
+    );
+    const maxAuto = IMG_AUTO_RETRY_DELAYS_MS.length;
+
+    if (prevAttempt < maxAuto && (mediaId || safeSrc)) {
+      const nextAttempt = prevAttempt + 1;
+      const myTargetGen = state.targetGen;
+      container.dataset.imgRetryAttempt = String(nextAttempt);
+      cancelContainerRetryHandle(container);
+      container.querySelector('.media-img-retry-box')?.remove();
+      container.querySelector('.media-img-err-box')?.remove();
+      imgEl.style.display = 'none';
+      if (container.classList.contains('media-thumb')) {
+        delete container.dataset.lightboxUrl;
+      }
+
+      const retryBox = document.createElement('div');
+      retryBox.className = 'media-placeholder media-img-retry-box';
+      retryBox.innerHTML = `
+        <div class="media-retry-title">⏳ 图片加载重试中 (${nextAttempt}/${maxAuto})…</div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+          <button type="button" class="mini-link" data-img-retry-now="1">↻ 立即重试</button>
+          ${safeSrc ? `<a class="mini-link" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener">↗ 原图</a>` : ''}
+        </div>`;
+      imgEl.insertAdjacentElement('afterend', retryBox);
+
+      const delayMs = computeRetryDelayMs(prevAttempt, IMG_AUTO_RETRY_DELAYS_MS);
+      const handle = imgRetryQueue.enqueue({
+        delayMs,
+        isAlive: () => myTargetGen === state.targetGen && container.isConnected && retryBox.isConnected,
+        task: async () => {
+          if (myTargetGen !== state.targetGen || !container.isConnected || !retryBox.isConnected) return;
+          if (mediaId) {
+            await resolveMediaForActive([mediaId], { forceRefresh: true });
+            if (myTargetGen !== state.targetGen || !container.isConnected) return;
+            // If patchMediaInDom already replaced imgEl with a fresh <img> or errBox, nothing left to do
+            if (!retryBox.isConnected) return;
+            const latest = state.mediaMap[mediaId];
+            if (latest?.url) {
+              replaceMediaContainerImg(imgEl, container, latest.url, nextAttempt);
+            } else {
+              renderFinalImgErrorBox(imgEl, container, {
+                mediaId,
+                src,
+                safeSrc,
+                message: latest?.error || '图片加载失败',
+              });
+            }
+          } else if (safeSrc) {
+            replaceMediaContainerImg(imgEl, container, safeSrc, nextAttempt);
+          }
+        },
+      });
+      imgContainerRetryHandles.set(container, handle);
+      retryBox.querySelector('[data-img-retry-now]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        handle.runNow();
+      });
+      return;
     }
-    const errBox = document.createElement('div');
-    errBox.className = 'media-placeholder media-img-err-box';
-    errBox.innerHTML = `
-      <div>❌ 图片加载失败</div>
-      <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
-        <button type="button" class="mini-link" data-img-retry="1">↻ 重试</button>
-        ${safeSrc ? `<a class="mini-link" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener">↗ 原图</a>` : ''}
-      </div>`;
-    errBox.querySelector('[data-img-retry]')?.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      if (mediaId) {
-        errBox.textContent = '🖼 重新获取签名地址…';
-        delete state.mediaMap[mediaId];
-        if (container.classList.contains('media-thumb')) {
-          container.dataset.mediaSlot = mediaId;
-          container.dataset.mediaId = mediaId;
-          container.dataset.mediaCap = imgEl.alt || container.dataset.lightboxCap || mediaId;
-          if (imgEl.dataset.lightboxKey || container.dataset.lightboxKey) {
-            container.dataset.mediaKey = imgEl.dataset.lightboxKey || container.dataset.lightboxKey;
-          }
-        } else if (container.classList.contains('compare-pane')) {
-          container.dataset.compareSlot = mediaId;
-          container.dataset.mediaId = mediaId;
-          container.dataset.compareCap = imgEl.dataset.lightboxCap || mediaId;
-          container.dataset.comparePos = imgEl.dataset.lightboxPos || '0';
-          if (imgEl.dataset.lightboxKey) {
-            container.dataset.compareKey = imgEl.dataset.lightboxKey;
-          }
-        }
-        imgEl.remove();
-        await resolveMediaForActive([mediaId]);
-      } else if (src) {
-        // Reload direct/signed CDN URL without mutating query parameters (preserves signed URL validity)
-        errBox.remove();
-        const freshImg = document.createElement('img');
-        freshImg.alt = imgEl.alt || '';
-        if (imgEl.loading) freshImg.loading = imgEl.loading;
-        if (imgEl.dataset.lightboxUrl) freshImg.dataset.lightboxUrl = src;
-        if (imgEl.dataset.lightboxCap) freshImg.dataset.lightboxCap = imgEl.dataset.lightboxCap;
-        if (imgEl.dataset.lightboxGroup) freshImg.dataset.lightboxGroup = imgEl.dataset.lightboxGroup;
-        if (imgEl.dataset.lightboxPos != null) freshImg.dataset.lightboxPos = imgEl.dataset.lightboxPos;
-        if (imgEl.dataset.lightboxKey) freshImg.dataset.lightboxKey = imgEl.dataset.lightboxKey;
-        if (container.classList.contains('media-thumb')) {
-          container.dataset.lightboxUrl = src;
-        }
-        attachImgErrorFallback(freshImg);
-        if (freshImg.dataset.lightboxUrl) bindLightboxTrigger(freshImg);
-        imgEl.replaceWith(freshImg);
-        freshImg.src = src;
+
+    renderFinalImgErrorBox(imgEl, container, { mediaId, src, safeSrc, message: '图片加载失败' });
+  };
+
+  imgEl.addEventListener('error', handleImgFailure);
+  if (imgEl.complete && imgEl.naturalWidth === 0 && safeHttpHref(imgEl.getAttribute('src') || '')) {
+    queueMicrotask(() => {
+      if (imgEl.isConnected && imgEl.complete && imgEl.naturalWidth === 0 && !imgEl.dataset.errHandled) {
+        handleImgFailure();
       }
     });
-    imgEl.insertAdjacentElement('afterend', errBox);
-  });
+  }
 }
 
 function renderMediaMetaBadgeIntoContainer(container, url, digest = '') {
@@ -807,13 +993,15 @@ function patchMediaInDom(resolvedMap) {
       el.dataset.lightboxMediaId = mid;
       if (el.dataset.mediaKey) el.dataset.lightboxKey = el.dataset.mediaKey;
       const img = document.createElement('img');
-      img.src = res.url;
       img.alt = cap;
       img.loading = 'lazy';
+      img.decoding = 'async';
       img.dataset.mediaId = mid;
+      if (el.dataset.imgRetryAttempt) img.dataset.imgRetryAttempt = el.dataset.imgRetryAttempt;
       attachImgErrorFallback(img);
       if (ph) ph.replaceWith(img);
       else el.insertBefore(img, el.querySelector('.media-thumb-cap') || null);
+      img.src = res.url;
       bindLightboxTrigger(el);
       renderMediaMetaBadgeIntoContainer(el, res.url, extractKeyHash(el.dataset.lightboxKey || el.dataset.mediaKey || ''));
     } else if (res?.error) {
@@ -841,7 +1029,7 @@ function patchMediaInDom(resolvedMap) {
       pane.removeAttribute('title');
       pane.dataset.mediaId = mid;
       const img = document.createElement('img');
-      img.src = res.url;
+      img.decoding = 'async';
       img.dataset.lightboxUrl = res.url;
       img.dataset.lightboxCap = cap;
       img.dataset.lightboxGroup = 'compare';
@@ -849,10 +1037,12 @@ function patchMediaInDom(resolvedMap) {
       img.dataset.lightboxMediaId = mid;
       if (pane.dataset.compareKey) img.dataset.lightboxKey = pane.dataset.compareKey;
       img.dataset.mediaId = mid;
+      if (pane.dataset.imgRetryAttempt) img.dataset.imgRetryAttempt = pane.dataset.imgRetryAttempt;
       attachImgErrorFallback(img);
       bindLightboxTrigger(img);
       if (ph) ph.replaceWith(img);
       else pane.insertBefore(img, pane.firstChild);
+      img.src = res.url;
       renderMediaMetaBadgeIntoContainer(pane, res.url, extractKeyHash(pane.dataset.compareKey || ''));
     } else if (res?.error) {
       pane.dataset.retryMedia = mid;
@@ -909,37 +1099,65 @@ function patchMediaInDom(resolvedMap) {
   stage.querySelectorAll('.media-thumb[data-media-id]:not([data-media-slot])').forEach((el) => {
     const mid = el.dataset.mediaId;
     const res = mid ? resolvedMap[mid] : null;
-    if (!res?.url) return;
+    if (!res) return;
     if (!domKeyMatchesVersionHash(el.dataset.lightboxKey || el.dataset.mediaKey || '', res.versionHash)) return;
-    el.dataset.lightboxUrl = res.url;
-    el.dataset.lightboxMediaId = mid;
-    el.querySelector('.media-img-err-box')?.remove();
     const img = el.querySelector('img');
-    if (img && (img.getAttribute('src') !== res.url || img.style.display === 'none')) {
-      img.style.display = '';
-      img.src = res.url;
+    if (res.url) {
+      el.dataset.lightboxUrl = res.url;
+      el.dataset.lightboxMediaId = mid;
+      const needsFreshImg = Boolean(
+        !img ||
+        img.getAttribute('src') !== res.url ||
+        img.style.display === 'none' ||
+        el.querySelector('.media-img-retry-box, .media-img-err-box') ||
+        (img.complete && img.naturalWidth === 0),
+      );
+      if (needsFreshImg) {
+        replaceMediaContainerImg(img, el, res.url, Number(el.dataset.imgRetryAttempt || 0));
+      } else {
+        bindLightboxTrigger(el);
+      }
+      renderMediaMetaBadgeIntoContainer(el, res.url, extractKeyHash(el.dataset.lightboxKey || el.dataset.mediaKey || ''));
+    } else if (res.error && el.querySelector('.media-img-retry-box')) {
+      renderFinalImgErrorBox(img, el, {
+        mediaId: mid,
+        src: img?.getAttribute('src') || '',
+        safeSrc: safeHttpHref(img?.getAttribute('src') || ''),
+        message: res.error,
+      });
     }
-    bindLightboxTrigger(el);
-    renderMediaMetaBadgeIntoContainer(el, res.url);
   });
   stage.querySelectorAll('.compare-pane[data-media-id]:not([data-compare-slot])').forEach((pane) => {
     const mid = pane.dataset.mediaId;
     const res = mid ? resolvedMap[mid] : null;
-    if (!res?.url) return;
+    if (!res) return;
     const img = pane.querySelector('img');
     const domKey = img?.dataset?.lightboxKey || pane.dataset.compareKey || '';
     if (!domKeyMatchesVersionHash(domKey, res.versionHash)) return;
-    pane.querySelector('.media-img-err-box')?.remove();
-    if (img) {
-      img.dataset.lightboxUrl = res.url;
-      img.dataset.lightboxMediaId = mid;
-      if (img.getAttribute('src') !== res.url || img.style.display === 'none') {
-        img.style.display = '';
-        img.src = res.url;
+    if (res.url) {
+      const needsFreshImg = Boolean(
+        !img ||
+        img.getAttribute('src') !== res.url ||
+        img.style.display === 'none' ||
+        pane.querySelector('.media-img-retry-box, .media-img-err-box') ||
+        (img.complete && img.naturalWidth === 0),
+      );
+      if (needsFreshImg) {
+        replaceMediaContainerImg(img, pane, res.url, Number(pane.dataset.imgRetryAttempt || 0));
+      } else if (img) {
+        img.dataset.lightboxUrl = res.url;
+        img.dataset.lightboxMediaId = mid;
+        bindLightboxTrigger(img);
       }
-      bindLightboxTrigger(img);
+      renderMediaMetaBadgeIntoContainer(pane, res.url, extractKeyHash(domKey));
+    } else if (res.error && pane.querySelector('.media-img-retry-box')) {
+      renderFinalImgErrorBox(img, pane, {
+        mediaId: mid,
+        src: img?.getAttribute('src') || '',
+        safeSrc: safeHttpHref(img?.getAttribute('src') || ''),
+        message: res.error,
+      });
     }
-    renderMediaMetaBadgeIntoContainer(pane, res.url, extractKeyHash(domKey));
   });
   stage.querySelectorAll('button[data-lightbox-url][data-media-id]').forEach((btn) => {
     const mid = btn.dataset.mediaId;
@@ -1047,7 +1265,7 @@ function syncMediaVersionsForActive() {
   state.mediaConflictingIds = nextConflicting;
 }
 
-async function resolveMediaForActive(explicitIds = null) {
+async function resolveMediaForActive(explicitIds = null, { forceRefresh = false } = {}) {
   const reqTargetGen = state.targetGen;
   const reqEnvId = state.envId;
   const reqBaseUrl = state.baseUrl;
@@ -1055,6 +1273,7 @@ async function resolveMediaForActive(explicitIds = null) {
   const reqConfigVersion = state.activeConfigVersion;
   const reqProjectSlotIdx = state.activeProjectSlotIdx;
   const isExplicitRetry = Array.isArray(explicitIds) && explicitIds.length > 0;
+  const shouldForceRefresh = Boolean(forceRefresh || isExplicitRetry);
   syncMediaVersionsForActive();
   const missingSet = new Set();
   if (isExplicitRetry) {
@@ -1122,6 +1341,7 @@ async function resolveMediaForActive(explicitIds = null) {
           projectId: reqProjectId,
           ...(reqProjectSlotIdx != null ? { projectSlotIdx: reqProjectSlotIdx } : {}),
           ...(reqConfigVersion != null ? { configVersion: reqConfigVersion } : {}),
+          ...(shouldForceRefresh ? { forceRefresh: true } : {}),
           mediaIds: chunk,
         });
         if (reqTargetGen !== state.targetGen) return;
@@ -3509,7 +3729,7 @@ function renderMediaStrip(mediaList, traceScope = '') {
       return `
         <div class="media-thumb" data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" data-lightbox-key="${escapeHtml(itemKey)}"${signedMidAttr}>
           ${tagBadge}
-          <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} />
+          <img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" decoding="async"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} />
           <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
           ${renderMediaMetaBadge(url, getMediaDigest(m))}
         </div>`;
@@ -5143,11 +5363,16 @@ function syncInlineCompareSlider({ forceReloadSlot = null } = {}) {
     const errState = getMediaErrorState(m);
     const signedMid = m?.mediaId && !getDirectMediaUrl(m) ? m.mediaId : '';
     const loadErr = inlineCompareSlotLoadErr[slotIdx];
-    const hasLoadErr = Boolean(loadErr && loadErr.key === key && loadErr.url === url);
+    const retrying = inlineCompareSlotRetrying[slotIdx];
+    const isRetrying = Boolean(retrying && retrying.key === key && retrying.url === url);
+    const hasLoadErr = Boolean(!isRetrying && loadErr && loadErr.key === key && loadErr.url === url);
     const label = `${sideLabel} · #${idx + 1} · ${m?.label || m?.mediaId || '图片'}`;
     let statusText = '';
     let canRetry = false;
-    if (hasLoadErr) {
+    if (isRetrying) {
+      statusText = `⏳ 图片加载重试中 (${retrying.attempt}/${retrying.maxAttempts})…`;
+      canRetry = true;
+    } else if (hasLoadErr) {
       statusText = `❌ ${loadErr.message || '图片加载失败'}`;
       canRetry = Boolean(signedMid || url);
     } else if (!url) {
@@ -5158,7 +5383,7 @@ function syncInlineCompareSlider({ forceReloadSlot = null } = {}) {
       label,
       key,
       src: url,
-      canShow: Boolean(url && !hasLoadErr),
+      canShow: Boolean(url && !hasLoadErr && !isRetrying),
       forceReload: forceReloadSlot === slotIdx,
       statusText,
       canRetry,
@@ -5168,8 +5393,10 @@ function syncInlineCompareSlider({ forceReloadSlot = null } = {}) {
 
 function renderGalleryView() {
   const stage = document.getElementById('stage');
+  cancelInlineCompareRetries();
   inlineCompareSliderCtrl = null;
   inlineCompareSlotLoadErr = [null, null];
+  inlineCompareSlotRetryCount = [0, 0];
   const media = getAllActiveMedia();
   if (media.length === 0) {
     stage.innerHTML = `<div class="state-box"><div>当前 Trace 未检测到内联媒体图片或工具产物图片。</div></div>`;
@@ -5277,7 +5504,7 @@ function renderGalleryView() {
               return `
                 <div class="media-thumb"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} ${url ? `data-lightbox-url="${escapeHtml(url)}" data-lightbox-cap="${escapeHtml(cap)}" data-lightbox-key="${escapeHtml(itemKey)}"${signedMid ? ` data-lightbox-media-id="${escapeHtml(signedMid)}"` : ''}` : `${m.mediaId ? `data-media-slot="${escapeHtml(m.mediaId)}" data-media-cap="${escapeHtml(cap)}" data-media-key="${escapeHtml(itemKey)}"` : ''}${errState.canRetry && m.mediaId ? ` data-retry-media="${escapeHtml(m.mediaId)}" title="点击重新加载图片"` : ''}`}>
                   ${tagBadge}
-                  ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} />` : `<div class="media-placeholder">${placeholderHtml}</div>`}
+                  ${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(cap)}" loading="lazy" decoding="async"${signedMid ? ` data-media-id="${escapeHtml(signedMid)}"` : ''} />` : `<div class="media-placeholder">${placeholderHtml}</div>`}
                   <div class="media-thumb-cap" title="${escapeHtml(cap)}">${escapeHtml(cap)}</div>
                   ${url ? renderMediaMetaBadge(url, getMediaDigest(m)) : ''}
                 </div>`;
@@ -5300,6 +5527,11 @@ function renderGalleryView() {
           infoEl.textContent = pad?.summary || '拖动滑块对比 · 双击居中';
         }
       },
+      onImgLoad: (slotIdx) => {
+        cancelInlineCompareRetries(slotIdx);
+        inlineCompareSlotRetryCount[slotIdx] = 0;
+        inlineCompareSlotLoadErr[slotIdx] = null;
+      },
       onImgError: (slotIdx, imgEl) => {
         const curMedia = getAllActiveMedia();
         const curKeys = curMedia.map((m, i) => getMediaStableKey(m, i));
@@ -5308,10 +5540,48 @@ function renderGalleryView() {
         const targetM = curMedia[targetIdx];
         const targetKey = curKeys[targetIdx] || '';
         const failedSrc = imgEl.getAttribute('src') || '';
+        const signedMid = targetM?.mediaId && !getDirectMediaUrl(targetM) ? targetM.mediaId : '';
+        const prevAttempts = inlineCompareSlotRetryCount[slotIdx] || 0;
+        const maxAuto = IMG_AUTO_RETRY_DELAYS_MS.length;
+        if (prevAttempts < maxAuto && (signedMid || failedSrc)) {
+          const nextAttempt = prevAttempts + 1;
+          const myTargetGen = state.targetGen;
+          cancelInlineCompareRetries(slotIdx);
+          inlineCompareSlotRetryCount[slotIdx] = nextAttempt;
+          inlineCompareSlotLoadErr[slotIdx] = null;
+          inlineCompareSlotRetrying[slotIdx] = {
+            key: targetKey,
+            url: failedSrc,
+            attempt: nextAttempt,
+            maxAttempts: maxAuto,
+          };
+          syncInlineCompareSlider();
+          const delayMs = computeRetryDelayMs(prevAttempts, IMG_AUTO_RETRY_DELAYS_MS);
+          inlineCompareSlotRetryHandles[slotIdx] = imgRetryQueue.enqueue({
+            delayMs,
+            isAlive: () =>
+              myTargetGen === state.targetGen &&
+              Boolean(inlineCompareSliderCtrl?.stageEl?.isConnected) &&
+              state.activeView === 'gallery' &&
+              state.compareViewMode === 'slider',
+            task: async () => {
+              inlineCompareSlotRetryHandles[slotIdx] = null;
+              inlineCompareSlotRetrying[slotIdx] = null;
+              if (signedMid) {
+                delete state.mediaMap[signedMid];
+                await resolveMediaForActive([signedMid], { forceRefresh: true });
+              }
+              if (myTargetGen !== state.targetGen || !inlineCompareSliderCtrl?.stageEl?.isConnected) return;
+              syncInlineCompareSlider({ forceReloadSlot: slotIdx });
+            },
+          });
+          return;
+        }
+        cancelInlineCompareRetries(slotIdx);
         inlineCompareSlotLoadErr[slotIdx] = {
           key: targetKey,
           url: failedSrc,
-          message: targetM?.mediaId && !getDirectMediaUrl(targetM) ? '图片加载失败（签名可能已过期）' : '图片加载失败',
+          message: signedMid ? '图片加载失败（签名可能已过期）' : '图片加载失败',
         };
         syncInlineCompareSlider();
       },
@@ -5321,12 +5591,15 @@ function renderGalleryView() {
         const curPair = resolveCurrentCompareIndices(curMedia, curKeys);
         const targetIdx = slotIdx === 0 ? curPair.leftIdx : curPair.rightIdx;
         const targetM = curMedia[targetIdx];
+        cancelInlineCompareRetries(slotIdx);
+        inlineCompareSlotRetryCount[slotIdx] = 0;
         inlineCompareSlotLoadErr[slotIdx] = null;
         const signedMid = targetM?.mediaId && !getDirectMediaUrl(targetM) ? targetM.mediaId : '';
         if (signedMid) {
           delete state.mediaMap[signedMid];
           syncInlineCompareSlider();
-          await resolveMediaForActive([signedMid]);
+          await resolveMediaForActive([signedMid], { forceRefresh: true });
+          syncInlineCompareSlider({ forceReloadSlot: slotIdx });
         } else {
           syncInlineCompareSlider({ forceReloadSlot: slotIdx });
         }
@@ -5988,6 +6261,9 @@ function carryOverLightboxTransientState(prevItem, target) {
   if (sameSignedBinding && prevItem.renewing && !target.url && !target.error && prevItem.mediaId) {
     target.renewing = true;
   }
+  if (sameSignedBinding && prevItem.retrying && target.url === prevItem.url) {
+    target.retrying = prevItem.retrying;
+  }
   if (sameSignedBinding && prevItem.loadError && prevItem.loadErrorUrl && target.url === prevItem.loadErrorUrl) {
     target.loadError = prevItem.loadError;
     target.loadErrorUrl = prevItem.loadErrorUrl;
@@ -6106,15 +6382,17 @@ async function retryLightboxCurrentImage(slotIndex = null) {
   const budgetKey = lightboxItemIdentityKey(cur) || cur.mediaId;
   const expectedKey = lightboxItemIdentityKey(cur);
   const targetMid = cur.mediaId;
+  if (budgetKey) cancelLightboxRetries(budgetKey);
+  cur.retrying = null;
   cur.loadError = '';
   cur.loadErrorUrl = '';
   if (targetMid) {
-    // Keep auto-renew budget marked as spent during explicit manual retry so a second broken URL never loops!
-    if (budgetKey) state.lightboxAutoRenewTried.add(budgetKey);
+    // Keep auto-retry budget marked as spent during explicit manual retry so a second broken URL never loops!
+    if (budgetKey) state.lightboxAutoRetryCount.set(budgetKey, LIGHTBOX_AUTO_RETRY_DELAYS_MS.length);
     cur.renewing = true;
     cur.error = '';
     renderLightboxCurrent();
-    await resolveMediaForActive([targetMid]);
+    await resolveMediaForActive([targetMid], { forceRefresh: true });
     const lbEl = document.getElementById('lightbox');
     const liveCur = getLiveLightboxSlotItem(slotIndex);
     if (myOpenSeq !== state.lightboxOpenSeq || !lbEl || lbEl.hidden || !liveCur) return;
@@ -6134,11 +6412,16 @@ async function retryLightboxCurrentImage(slotIndex = null) {
       liveCur.url = '';
       liveCur.error = '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析';
     }
-    renderLightboxCurrent();
+    if (slotIndex !== null && slotIndex !== undefined) {
+      renderLightboxCurrent({ forceReloadSlot: slotIndex });
+    } else {
+      renderLightboxCurrent({ forceReload: true });
+    }
     return;
   }
   const safeRawUrl = safeHttpHref(cur.url);
   if (safeRawUrl) {
+    if (budgetKey) state.lightboxAutoRetryCount.set(budgetKey, LIGHTBOX_AUTO_RETRY_DELAYS_MS.length);
     cur.versionUnconfirmed = '';
     const curDigest = extractKeyHash(lightboxItemIdentityKey(cur));
     const blobCacheKey = curDigest ? `${safeRawUrl}|${curDigest}` : '';
@@ -6280,19 +6563,23 @@ function resolveLightboxItemDisplay(cur, slotIndex = null) {
     fetchFreshVersionedLightboxImage(cur, safeRawUrl, curRenderKey, curDigest, slotIndex);
   }
   const displaySrc = verifiedBlobUrl || safeRawUrl;
-  const canShowImg = Boolean(displaySrc && !hasLoadErr && !cur?.renewing && !cur?.verifyingVersion && !hasVersionErr);
+  const isRetrying = Boolean(cur?.retrying);
+  const canShowImg = Boolean(displaySrc && !hasLoadErr && !cur?.renewing && !isRetrying && !cur?.verifyingVersion && !hasVersionErr);
   const statusText = cur?.renewing
     ? '⏳ 正在重新获取图片签名…'
-    : cur?.verifyingVersion
-      ? '⏳ 正在绕过缓存加载新版图片…'
-      : hasVersionErr
-        ? `⚠ 版本未确认：${cur.versionUnconfirmed}`
-        : hasLoadErr
-          ? `❌ ${cur.loadError}`
-          : !safeRawUrl
-            ? (cur?.error ? `❌ ${cur.error}` : '⏳ 正在加载图片…')
-            : '';
+    : isRetrying
+      ? `⏳ 图片加载重试中 (${cur.retrying.attempt}/${cur.retrying.maxAttempts})…`
+      : cur?.verifyingVersion
+        ? '⏳ 正在绕过缓存加载新版图片…'
+        : hasVersionErr
+          ? `⚠ 版本未确认：${cur.versionUnconfirmed}`
+          : hasLoadErr
+            ? `❌ ${cur.loadError}`
+            : !safeRawUrl
+              ? (cur?.error ? `❌ ${cur.error}` : '⏳ 正在加载图片…')
+              : '';
   const canRetry = Boolean(
+    isRetrying ||
     (hasLoadErr && (cur?.mediaId || safeRawUrl)) ||
     (hasVersionErr && safeRawUrl) ||
     (!safeRawUrl && cur?.error && cur?.mediaId),
@@ -6718,7 +7005,8 @@ function closeLightbox() {
   document.querySelector('#lightbox .lightbox-img-wrap')?.classList.remove('is-slider-mode');
   document.querySelector('#lightbox .lightbox-inner')?.classList.remove('is-slider-mode');
   revokeAllLightboxBlobUrls();
-  state.lightboxAutoRenewTried.clear();
+  cancelLightboxRetries();
+  state.lightboxAutoRetryCount.clear();
   syncModalInert();
   const insOpen = Boolean(document.getElementById('inspector-backdrop') && !document.getElementById('inspector-backdrop').hidden);
   const ret = state.lightboxReturnFocusEl;
@@ -7434,7 +7722,11 @@ function handleLightboxSlotImgLoad(slotIndex = null) {
   const cur = getLiveLightboxSlotItem(slotIndex);
   if (!cur) return;
   const budgetKey = lightboxItemIdentityKey(cur) || cur.mediaId;
-  if (budgetKey) state.lightboxAutoRenewTried.delete(budgetKey);
+  if (budgetKey) {
+    cancelLightboxRetries(budgetKey);
+    state.lightboxAutoRetryCount.delete(budgetKey);
+  }
+  cur.retrying = null;
 }
 
 function handleLightboxSlotImgError(slotIndex = null, imgEl = null) {
@@ -7447,49 +7739,75 @@ function handleLightboxSlotImgError(slotIndex = null, imgEl = null) {
   if (!failedSrc || failedSrc !== curUrl) return;
   const myOpenSeq = state.lightboxOpenSeq;
   const expectedKey = lightboxItemIdentityKey(cur);
-  const budgetKey = expectedKey || cur.mediaId;
-  if (cur.mediaId && budgetKey && !state.lightboxAutoRenewTried.has(budgetKey)) {
-    state.lightboxAutoRenewTried.add(budgetKey);
-    cur.renewing = true;
+  const budgetKey = expectedKey || cur.mediaId || curUrl;
+  const prevAttempts = budgetKey ? (state.lightboxAutoRetryCount.get(budgetKey) || 0) : LIGHTBOX_AUTO_RETRY_DELAYS_MS.length;
+  const maxAuto = LIGHTBOX_AUTO_RETRY_DELAYS_MS.length;
+
+  if (budgetKey && prevAttempts < maxAuto && (cur.mediaId || curUrl)) {
+    const nextAttempt = prevAttempts + 1;
+    state.lightboxAutoRetryCount.set(budgetKey, nextAttempt);
+    cancelLightboxRetries(budgetKey);
+    cur.retrying = { attempt: nextAttempt, maxAttempts: maxAuto };
     cur.loadError = '';
     cur.loadErrorUrl = '';
     renderLightboxCurrent();
-    const targetMid = cur.mediaId;
-    void resolveMediaForActive([targetMid]).then(() => {
-      if (myOpenSeq !== state.lightboxOpenSeq || lbEl.hidden) return;
-      const liveCur = getLiveLightboxSlotItem(slotIndex);
-      if (!liveCur) return;
-      if (lightboxItemIdentityKey(liveCur) !== expectedKey) return;
-      // Guard against signed->direct URL transitions during in-flight renewal: only mutate if still bound to this signed mediaId
-      if (!liveCur.mediaId || liveCur.mediaId !== targetMid) return;
-      liveCur.renewing = false;
-      const rawLatest = state.mediaMap[targetMid];
-      const latest = rawLatest && domKeyMatchesVersionHash(liveCur.key || '', rawLatest.versionHash) ? rawLatest : null;
-      if (latest?.url && latest.url !== failedSrc) {
-        liveCur.url = latest.url;
-        liveCur.error = '';
+    const targetMid = cur.mediaId || '';
+    const delayMs = computeRetryDelayMs(prevAttempts, LIGHTBOX_AUTO_RETRY_DELAYS_MS);
+    const handle = imgRetryQueue.enqueue({
+      delayMs,
+      isAlive: () => myOpenSeq === state.lightboxOpenSeq && Boolean(lbEl) && !lbEl.hidden,
+      task: async () => {
+        state.lightboxRetryHandles.delete(budgetKey);
+        if (myOpenSeq !== state.lightboxOpenSeq || lbEl.hidden) return;
+        const liveCur = getLiveLightboxSlotItem(slotIndex);
+        if (!liveCur || lightboxItemIdentityKey(liveCur) !== expectedKey) return;
+        liveCur.retrying = null;
+        if (targetMid && liveCur.mediaId === targetMid) {
+          liveCur.renewing = true;
+          renderLightboxCurrent();
+          await resolveMediaForActive([targetMid], { forceRefresh: true });
+          if (myOpenSeq !== state.lightboxOpenSeq || lbEl.hidden) return;
+          const afterCur = getLiveLightboxSlotItem(slotIndex);
+          if (!afterCur || lightboxItemIdentityKey(afterCur) !== expectedKey) return;
+          if (!afterCur.mediaId || afterCur.mediaId !== targetMid) return;
+          afterCur.renewing = false;
+          const rawLatest = state.mediaMap[targetMid];
+          const latest = rawLatest && domKeyMatchesVersionHash(afterCur.key || '', rawLatest.versionHash) ? rawLatest : null;
+          if (latest?.url) {
+            afterCur.url = latest.url;
+            afterCur.error = '';
+            afterCur.loadError = '';
+            afterCur.loadErrorUrl = '';
+            renderLightboxCurrent(slotIndex != null ? { forceReloadSlot: slotIndex } : { forceReload: true });
+            return;
+          }
+          if (latest?.error) {
+            afterCur.url = '';
+            afterCur.error = latest.error;
+            afterCur.loadError = '';
+            afterCur.loadErrorUrl = '';
+          } else if (state.mediaConflictingIds?.has(targetMid) && !safeHttpHref(afterCur.url)) {
+            afterCur.url = '';
+            afterCur.error = '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析';
+            afterCur.loadError = '';
+            afterCur.loadErrorUrl = '';
+          } else {
+            afterCur.loadError = '图片加载失败（签名可能已过期）';
+            afterCur.loadErrorUrl = latest?.url || curUrl;
+          }
+          renderLightboxCurrent();
+          return;
+        }
+        // Direct URL auto-retry
         liveCur.loadError = '';
         liveCur.loadErrorUrl = '';
-      } else if (latest?.error) {
-        liveCur.url = '';
-        liveCur.error = latest.error;
-        liveCur.loadError = '';
-        liveCur.loadErrorUrl = '';
-      } else if (state.mediaConflictingIds?.has(targetMid) && !safeHttpHref(liveCur.url)) {
-        liveCur.url = '';
-        liveCur.error = '同一媒体 ID 存在多个内容版本，无法按 ID 唯一解析';
-        liveCur.loadError = '';
-        liveCur.loadErrorUrl = '';
-      } else {
-        liveCur.loadError = '图片加载失败（签名可能已过期）';
-        liveCur.loadErrorUrl = latest?.url || curUrl;
-      }
-      if (myOpenSeq === state.lightboxOpenSeq && !lbEl.hidden && getLiveLightboxSlotItem(slotIndex) === liveCur) {
-        renderLightboxCurrent();
-      }
+        renderLightboxCurrent(slotIndex != null ? { forceReloadSlot: slotIndex } : { forceReload: true });
+      },
     });
+    state.lightboxRetryHandles.set(budgetKey, handle);
     return;
   }
+  cur.retrying = null;
   cur.loadError = cur.mediaId ? '图片加载失败（签名可能已过期）' : '图片加载失败';
   cur.loadErrorUrl = curUrl;
   renderLightboxCurrent();
@@ -7556,7 +7874,11 @@ function resetTargetStateForReplacement() {
   state.mediaInFlightById = new Map();
   state.mediaMetaMap = {};
   state.mediaMetaInFlight = new Set();
-  state.lightboxAutoRenewTried = new Set();
+  imgRetryQueue.cancelAll();
+  cancelInlineCompareRetries();
+  inlineCompareSlotRetryCount = [0, 0];
+  cancelLightboxRetries();
+  state.lightboxAutoRetryCount = new Map();
   state.selectedTraceId = '';
   state.selectedTurnId = '';
   state.traceSelectionPinned = false;

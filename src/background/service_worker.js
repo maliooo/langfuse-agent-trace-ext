@@ -99,7 +99,7 @@ const resolvedProjectIdCache = new Map(); // `${ver}|${normBase}|${publicKey}` -
 const sidepanelStorageQueues = new Map(); // windowId -> Promise queue
 const SESSION_TTL_MS = 10_000;
 const SESSION_CACHE_MAX = 200;
-const MEDIA_TTL_MS = 30 * 60_000;
+const MEDIA_TTL_MS = 15 * 60_000;
 const MEDIA_CACHE_MAX = 500;
 const MEDIA_META_HIT_TTL_MS = 30 * 60_000;
 const MEDIA_META_MISS_TTL_MS = 5 * 60_000;
@@ -1354,6 +1354,7 @@ async function resolveMedia({
   projectId,
   projectSlotIdx = null,
   mediaIds,
+  forceRefresh = false,
   configVersion: expectedConfigVer = null,
 }) {
   const { config: preloadedConfig, revision: reqConfigVer } = await loadAtomicConfig();
@@ -1368,10 +1369,16 @@ async function resolveMedia({
   const results = {};
   const missing = [];
   const now = Date.now();
+  const bypassCache = Boolean(forceRefresh);
 
   for (const id of mediaIds || []) {
     if (!id) continue;
     const key = `${credScope}|media:${id}`;
+    if (bypassCache) {
+      mediaCache.delete(key);
+      missing.push(id);
+      continue;
+    }
     const hit = mediaCache.get(key);
     if (hit && now - hit.ts < MEDIA_TTL_MS && hit.data?.url) {
       results[id] = hit.data;
@@ -1388,10 +1395,14 @@ async function resolveMedia({
       mediaIds: missing,
     });
     assertConfigVersion(reqConfigVer);
+    const cacheTs = Date.now();
     for (const [id, item] of Object.entries(fresh)) {
       results[id] = item;
+      const cacheKey = `${credScope}|media:${id}`;
       if (item?.url) {
-        setBoundedCache(mediaCache, `${credScope}|media:${id}`, { ts: now, data: item }, MEDIA_CACHE_MAX);
+        setBoundedCache(mediaCache, cacheKey, { ts: cacheTs, data: item }, MEDIA_CACHE_MAX);
+      } else {
+        mediaCache.delete(cacheKey);
       }
     }
   }
